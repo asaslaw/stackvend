@@ -5,7 +5,7 @@
 
 > **Full Stack IaC and Software Vending Engine** for Google Cloud, with AI agents across the whole software delivery lifecycle
 
-[![Version](https://img.shields.io/badge/version-v0.9.1--preview.3-orange.svg)](VERSION)
+[![Version](https://img.shields.io/badge/version-v0.9.1--preview.4-orange.svg)](VERSION)
 [![Status](https://img.shields.io/badge/status-public_preview-orange.svg)](#project-status)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/downloads/)
@@ -21,7 +21,7 @@
 > * **Review generated infrastructure.** StackVend uses LLMs to generate application code and infrastructure-as-code and can create projects, IAM bindings and billable resources. Read what it produces before it is applied, and keep budgets and billing limits in place.
 > * Documentation is verified against the code on a best-effort basis; where they differ, the code wins.
 > * **Read the [known limitations](documentation/known-limitations.md)** first: regulated compliance profiles and Helm charts are not supported yet, each workload runs in one region from an administrator-approved list (the platform itself is installed in `us-central1`), a new install runs each workload's Terraform as that workload's own deployer (an existing install keeps running it with the platform's own account until an administrator moves it to the per-workload runner identity), some Terraform operations are not available with the per-workload runner identity yet, StackVend creates no billing budgets for workloads, and running workloads are not repaired automatically.
-> * **Releases.** From `0.9.1-preview.3` on, releases are planned for Tuesdays, at most once a week, as numbered preview steps (`X.Y.Z-preview.N`) with occasional roll-ups (`X.Y.Z`), each with a signed tag and its own section in [`CHANGELOG.md`](CHANGELOG.md). A week with nothing ready is skipped, and security fixes can ship on any day. See [Updating an installation](#updating-an-installation).
+> * **Releases.** Releases come as numbered preview steps (`X.Y.Z-preview.N`, since `0.9.1-preview.1`) with occasional roll-ups (`X.Y.Z`), each with a signed tag and its own section in [`CHANGELOG.md`](CHANGELOG.md). There are at most two releases a week, at least three full days apart; a release ships when its content is ready and checked, not on a fixed day, and security fixes can ship on any day. See [Updating an installation](#updating-an-installation).
 
 ## What it is
 
@@ -118,27 +118,26 @@ The installer prints the Control Center URL (also available as the `control_cent
 
 ### Updating an installation
 
-To a release tag, in one guided run (fetch the tag and verify its signature, read-only plan, confirm, `apply.sh apply`, `deploy-services.sh --all-jobs`, smoke check; it refuses a working tree with changes):
+Each release's section in [`CHANGELOG.md`](CHANGELOG.md) says whether it needs `apply.sh` (**requires apply.sh: yes/no**) and how to install it. A release that changes only services and jobs installs with the **Update StackVend** button.
+
+**With the Update StackVend button (recommended).** On an install that runs `0.9.1-preview.2` or later:
+
+1. In the Control Center open **Settings ▸ Upgrades** and press **Check again**. The card shows the newest release, its notes and whether it needs `apply.sh`.
+2. Press **Update StackVend** and type the install's project id. It is refused while workload runs are in progress unless you tick **Upgrade anyway if workload runs are in progress**. New workload runs are refused (maintenance mode) until the update ends; runs already in progress continue.
+3. By default, approve the build in the Google Cloud console, **Cloud Build ▸ History**, **within 60 minutes**: pressing the button alone deploys nothing. Approve only the build whose `_REQUEST_ID` substitution matches the request you just made. A build approved later refuses to start; then clear the stale lease on the card and press the button again.
+4. The card shows each service and job as it is built, deployed and checked. When it succeeds, the **Platform version** card shows every component on the new release.
+
+The button never runs Terraform. A release that changes platform Terraform stops with `NEEDS_APPLY_SH` and shows the terminal steps: use `upgrade.sh` (below). After your **first** button update, do not use **Roll back services**: jobs cannot be rolled back yet; go back with `scripts/upgrade.sh <previous tag>` instead. The console approval is a second check, in your own Google account, so that a taken-over Control Center cannot deploy on its own; an operator can turn it off in the install's tfvars (`platform_upgrade_approval_required = false`, then `PROJECT_ID=<your-project-id> bash scripts/apply.sh apply`). If Settings ▸ Upgrades shows no **Update StackVend** card, the upgrader is not installed or the update check is off; see [Settings reference, Upgrades](documentation/settings-reference.md#upgrades), which also covers maintenance mode, retries and stale leases.
+
+**With `upgrade.sh` (terminal).** For a release that needs `apply.sh`, an install older than `0.9.1-preview.2`, or an install without the upgrader or with the update check off. **On `0.9.0-preview` or `0.9.1-preview.1`, check the tag yourself first** (see "Updating from `0.9.0-preview` or `0.9.1-preview.1`" at the end of this section). From the checkout you installed from, in one guided run (fetch the tag and verify its signature, read-only plan, confirm, `apply.sh apply`, `deploy-services.sh --all-jobs`, smoke check; it refuses a working tree with changes):
 
 ```bash
-PROJECT_ID=<your-project-id> bash scripts/upgrade.sh <tag>      # for example v0.9.1
+PROJECT_ID=<your-project-id> bash scripts/upgrade.sh <tag>      # for example v0.9.1-preview.3
 ```
-
-An install on `0.9.0-preview` or `0.9.1-preview.1` must update this way: the Control Center's **Update StackVend** button of those releases cannot resolve a release tag (it stops with `TAG_UNRESOLVED` and changes nothing). The button works on an install that already runs `0.9.1-preview.2` or later, for the releases after it.
 
 In a fork, the release tags are on the official repository, not on your `origin`: add it as a remote (for example `git remote add upstream https://github.com/asaslaw/stackvend.git`) and pass `--remote=upstream`; this applies the upstream release, not your fork's `main`. Before anything of the release runs, `upgrade.sh` verifies the tag's SSH signature against `scripts/release/allowed_signers` of the checkout you installed from, and refuses an unsigned tag or one signed by another key; for your own unsigned tags pass `--trust-unsigned` (it prints a red warning). From `0.9.1-preview.2` on it also refuses an annotated tag whose own name is not the tag you asked for (an older signed release published under a newer name), with or without `--trust-unsigned`. Never pass `--trust-unsigned` for an official release. See [Known Limitations](documentation/known-limitations.md).
 
-**On `0.9.0-preview` or `0.9.1-preview.1`, check the tag yourself first.** The `upgrade.sh` that runs is the one of the release you installed, and those releases do not check the name inside the tag. Before you run it, from the checkout you installed from (in a fork, `<remote>` is the official repository's remote):
-
-```bash
-git fetch --no-tags <remote> refs/tags/<tag>:refs/tags/<tag>
-git cat-file tag refs/tags/<tag> | sed -n 's/^tag //p'     # must print exactly one line: <tag>
-git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile=scripts/release/allowed_signers verify-tag refs/tags/<tag>
-```
-
-Run `upgrade.sh` only when the name line is exactly the tag and `verify-tag` reports a good signature with the `allowed_signers` of the checkout you are on.
-
-Or step by step, from a clean checkout. Verify the tag before you check it out: the release's scripts run with your credentials.
+**Step by step (without `upgrade.sh`),** from a clean checkout. Verify the tag before you check it out: the release's scripts run with your credentials.
 
 ```bash
 git fetch --no-tags origin refs/tags/<tag>:refs/tags/<tag>   # in a fork: the official repository instead of origin
@@ -147,12 +146,22 @@ git for-each-ref --format='%(tag)' refs/tags/<tag>           # must print <tag> 
 git -c gpg.format=ssh -c gpg.ssh.program=ssh-keygen -c gpg.program=false -c gpg.openpgp.program=false \
     -c gpg.x509.program=false -c gpg.ssh.allowedSignersFile=scripts/release/allowed_signers verify-tag refs/tags/<tag>
 git checkout --detach 'refs/tags/<tag>^{commit}'             # only after all three checks passed
-bash scripts/apply.sh apply                        # first, only if files under infra/platform/ changed
-bash scripts/deploy-services.sh                    # all services (add --all-jobs for batch jobs)
-bash scripts/deploy-services.sh control-center     # or one service
+PROJECT_ID=<your-project-id> bash scripts/apply.sh apply                     # first, only if the release says requires apply.sh: yes
+PROJECT_ID=<your-project-id> bash scripts/deploy-services.sh --all-jobs      # all services and batch jobs
+PROJECT_ID=<your-project-id> bash scripts/deploy-services.sh control-center  # instead of the line above, to deploy one service
 ```
 
 `verify-tag` must report a good signature from the key in `scripts/release/allowed_signers` of the checkout you are on (the one you installed from), never the release's own copy. It checks the signature only, not that the tag object was made for the name you fetched: that is what the `%(tag)` line checks.
+
+**Updating from `0.9.0-preview` or `0.9.1-preview.1`: check the tag yourself first.** The button of those releases cannot resolve a release tag (it stops with `TAG_UNRESOLVED` and changes nothing), so update them with `upgrade.sh`. The `upgrade.sh` that runs is the one of the release you installed, and those releases do not check the name inside the tag. Before you run it, from the checkout you installed from (in a fork, `<remote>` is the official repository's remote):
+
+```bash
+git fetch --no-tags <remote> refs/tags/<tag>:refs/tags/<tag>
+git cat-file tag refs/tags/<tag> | sed -n 's/^tag //p'     # must print exactly one line: <tag>
+git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile=scripts/release/allowed_signers verify-tag refs/tags/<tag>
+```
+
+Run `upgrade.sh` only when the name line is exactly the tag and `verify-tag` reports a good signature with the `allowed_signers` of the checkout you are on.
 
 ### Your configuration is backed up automatically
 

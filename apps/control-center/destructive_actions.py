@@ -23,13 +23,17 @@ MCP action approvals (register row APPROVAL-CONSUME-VIA-VENDING, owner 11-07; do
 HELM_UNINSTALL, AGENT_ENGINE_DEPLOY and DATASTORE_CREATE are minted the same way from an MCP_ACTION approval card
 (routes/approvals.py) and additionally carry `binding` (the exact tool arguments, MCP_ACTION_BINDING_KEYS),
 `binding_digest` and `request_id`. The MCP server consumes them through project-vending, never through the CC.
+PRC-07 (register row PRC-07-REJECT-REVOKES, owner 2026-11-22): an issued MCP action approval can be withdrawn before it
+is used. Rejecting a card voids every unused approval for exactly the same action, workload and arguments
+(revoke_mcp_approvals, void_reason CARD_REJECTED); an administrator can revoke the approvals of one card directly
+(revoke_card_approvals, ADMIN_REVOKED). One guard-database transaction per approval; failure is RevokeFailed.
 """
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import logging
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Tuple
 import uuid
 
 from authz import PRINCIPAL_USER, principal_type
@@ -251,6 +255,233 @@ def void_approval(approval_id: Optional[str], outcome: "VendingOutcome", *, now:
     except Exception as e:  # noqa: BLE001 - best effort; the approval expires on its own after 15 minutes
         logger.warning(f"Could not void approval {approval_id}: {e}")
         return False
+
+
+# ---------------------------------------------------------------- PRC-07: withdrawing issued MCP action approvals
+# Plan docs/implemented/prc07-reject-revokes-approval-plan.md (owner-approved 2026-11-22, register row
+# PRC-07-REJECT-REVOKES). Rejecting an MCP_ACTION card voids every unused approval for exactly the same action,
+# workload and arguments (revoke_mcp_approvals); an administrator can also revoke the approvals issued from one card
+# directly (revoke_card_approvals). Both go through ONE guard-database transaction per approval (_void_one), which
+# re-reads the record and writes `status VOID` only while it is still APPROVED and unconsumed; vending's consume is a
+# transaction on the same document, so Firestore serializes the two (whichever commits first wins). Any guard-database
+# problem is a typed RevokeFailed (the caller answers 503 APPROVAL_REVOKE_FAILED; fail closed, invariant 8).
+VOID_REASON_CARD_REJECTED = "CARD_REJECTED"
+VOID_REASON_ADMIN_REVOKED = "ADMIN_REVOKED"
+SPENT_STATUSES = frozenset({"CONSUMED", "EXECUTED", "EXECUTION_FAILED"})   # vending's spent vocabulary
+
+
+class RevokeFailed(Exception):
+    """The approvals could not be read or voided (guard database missing, or a Firestore error). `revoked` is how many
+    were already voided (committed) before the failure; they stay VOID (safe), a retry is idempotent."""
+
+    def __init__(self, detail: str, revoked: int = 0):
+        super().__init__(detail)
+        self.detail, self.revoked = detail, revoked
+
+
+@dataclass
+class RevokeOutcome:
+    revoked_count: int = 0
+    consumed_count: int = 0                      # used (consumed) records inside their window: the action may have run
+    consumed_at: Optional[str] = None            # the latest such consume time
+
+
+def _parse_iso(value: Any) -> Optional[datetime]:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+def _str_field(rec: Dict[str, Any], key: str) -> Optional[str]:
+    value = rec.get(key)
+    return value if isinstance(value, str) else None
+
+
+def _is_mcp_record(rec: Any) -> bool:
+    """A dict whose `action` is a string naming an MCP action (a malformed field never reaches a set lookup)."""
+    return isinstance(rec, dict) and _str_field(rec, "action") in MCP_ACTION_BINDING_KEYS
+
+
+def _is_spent(rec: Dict[str, Any]) -> bool:
+    return bool(rec.get("consumed_at")) or _str_field(rec, "status") in SPENT_STATUSES
+
+
+def _recently_approved(rec: Dict[str, Any], now: datetime) -> bool:
+    approved = _parse_iso(rec.get("approved_at"))
+    return approved is not None and abs(now - approved) <= APPROVAL_LIFETIME
+
+
+def _plain_record_runner(ref, body):
+    """Unit-test fakes only (production references are real Firestore DocumentReferences, see _run_record_txn):
+    the same read-check-write body without a transaction. Tests replace it (RECORD_TXN_RUNNER) to serialize or fail."""
+    def read():
+        snap = ref.get()
+        return snap.to_dict() if getattr(snap, "exists", False) is True else None
+    return body(read, ref.update)
+
+
+RECORD_TXN_RUNNER: Callable[[Any, Callable], Any] = _plain_record_runner
+
+
+def _run_record_txn(ref, body):
+    """Runs body(read, write) in ONE Firestore transaction on `ref` (the isinstance pattern of
+    routes/approvals.py::_cas_claim: a real DocumentReference takes firestore_v1.transactional, whose retry loop
+    re-runs the body when the document changed since it was read)."""
+    try:
+        from google.cloud.firestore_v1.document import DocumentReference as _FirestoreDocRef
+    except ImportError:  # pragma: no cover - the CC image always ships google-cloud-firestore
+        _FirestoreDocRef = None
+    if _FirestoreDocRef is not None and isinstance(ref, _FirestoreDocRef):
+        from google.cloud.firestore_v1 import transactional
+
+        @transactional
+        def _txn(txn):
+            def read():
+                snap = ref.get(transaction=txn)
+                return snap.to_dict() if getattr(snap, "exists", False) is True else None
+            return body(read, lambda fields: txn.update(ref, fields))
+
+        return _txn(ref._client.transaction())
+    return RECORD_TXN_RUNNER(ref, body)
+
+
+def _void_one(gdb, approval_id: str, matches: Callable[[Dict[str, Any]], bool], void_fields: Dict[str, Any]
+              ) -> Tuple[str, Dict[str, Any]]:
+    """ONE transaction: re-read the approval; VOID it only while it is an MCP action approval that still matches, is
+    APPROVED and has no consumed_at. Returns (outcome, record as read): "VOIDED", "SPENT" (consumed first: kept) or
+    "SKIPPED" (gone, not an MCP action, no longer matching, or already VOID / other). Firestore errors propagate."""
+    ref = gdb.collection(APPROVALS).document(approval_id)
+
+    def body(read, write):
+        rec = read()
+        if not _is_mcp_record(rec) or not matches(rec):
+            return "SKIPPED", rec if isinstance(rec, dict) else {}
+        if _is_spent(rec):
+            return "SPENT", rec
+        if rec.get("status") != "APPROVED":
+            return "SKIPPED", rec
+        write(dict(void_fields))
+        return "VOIDED", rec
+
+    return _run_record_txn(ref, body)
+
+
+@dataclass
+class _RevokeRun:
+    """One revoke (reject or direct): what every per-record step needs, and the outcome it builds."""
+    gdb: Any
+    matches: Callable[[Dict[str, Any]], bool]
+    void_fields: Dict[str, Any]
+    void_reason: str
+    admin: str
+    card_id: str
+    now: datetime
+    what: str
+    outcome: RevokeOutcome = field(default_factory=RevokeOutcome)
+
+
+def _count_spent(run: _RevokeRun, approval_id: str, rec: Dict[str, Any]) -> None:
+    if not _recently_approved(rec, run.now):
+        return
+    outcome = run.outcome
+    outcome.consumed_count += 1
+    used = rec.get("consumed_at") if isinstance(rec.get("consumed_at"), str) else None
+    if used and (outcome.consumed_at is None or used > outcome.consumed_at):
+        outcome.consumed_at = used
+    logger.warning(f"PRC-07: approval {approval_id} ({rec.get('action')}, '{rec.get('product_id')}', request "
+                   f"{rec.get('request_id')}) was already used at {used or 'an unknown time'} before card "
+                   f"{run.card_id} was {run.what} by {run.admin}: the action may have run")
+
+
+def _prefilter(rec: Any, matches: Callable[[Dict[str, Any]], bool], now: datetime) -> str:
+    """M1 prefilter (no transaction): only APPROVED records are candidates, an approval expired more than one
+    lifetime ago is left alone, and a used record counts only while it is recent. A malformed record (not a dict,
+    or an `action` that is not an MCP action string) is never consumable by vending and is skipped."""
+    if not _is_mcp_record(rec) or not matches(rec):
+        return "SKIP"
+    if _is_spent(rec):
+        return "SPENT"
+    if rec.get("status") != "APPROVED":
+        return "SKIP"
+    expires = _parse_iso(rec.get("expires_at"))
+    if expires is not None and expires < now - APPROVAL_LIFETIME:
+        return "SKIP"
+    return "CANDIDATE"
+
+
+def _revoke_snapshot(run: _RevokeRun, snap) -> None:
+    """One matched snapshot: prefilter (a used record is counted), then the per-record transaction."""
+    outcome = run.outcome
+    try:
+        rec = snap.to_dict()
+        kind = _prefilter(rec, run.matches, run.now)
+        if kind == "SPENT":
+            _count_spent(run, snap.id, rec)
+    except Exception as e:  # noqa: BLE001 - typed (invariant 8); nothing written for this record
+        raise RevokeFailed(f"could not read an approval ({type(e).__name__}); {outcome.revoked_count} voided "
+                           "before the failure", revoked=outcome.revoked_count) from None
+    if kind != "CANDIDATE":
+        return
+    try:
+        result, seen = _void_one(run.gdb, snap.id, run.matches, run.void_fields)
+    except Exception as e:  # noqa: BLE001 - typed; voids already committed stay VOID (safe)
+        raise RevokeFailed(f"could not void an approval ({type(e).__name__}); {outcome.revoked_count} voided "
+                           "before the failure", revoked=outcome.revoked_count) from None
+    if result == "VOIDED":
+        outcome.revoked_count += 1
+        logger.warning(f"PRC-07: voided approval {snap.id} ({seen.get('action')}, '{seen.get('product_id')}', "
+                       f"request {seen.get('request_id')}): card {run.card_id} {run.what} by {run.admin} "
+                       f"({run.void_reason})")
+    elif result == "SPENT":
+        _count_spent(run, snap.id, seen)
+
+
+def _revoke(snaps_query: Callable[[Any], list], matches: Callable[[Dict[str, Any]], bool], *, void_reason: str,
+            admin: str, card_id: str, now: datetime, what: str) -> RevokeOutcome:
+    gdb = get_guard_db()
+    if not gdb:
+        raise RevokeFailed("the guard database is unavailable")
+    try:
+        snaps = list(snaps_query(gdb))
+    except Exception as e:  # noqa: BLE001 - fail closed: it cannot prove that no approval exists
+        raise RevokeFailed(f"could not read the approvals ({type(e).__name__})") from None
+    void_fields = {"status": "VOID", "void_reason": void_reason, "voided_at": now.isoformat(), "voided_by": admin,
+                   "voided_by_card": card_id}
+    run = _RevokeRun(gdb=gdb, matches=matches, void_fields=void_fields, void_reason=void_reason, admin=admin,
+                     card_id=card_id, now=now, what=what)
+    for snap in snaps:
+        _revoke_snapshot(run, snap)
+    return run.outcome
+
+
+def revoke_mcp_approvals(action: str, product_id: str, digest: str, card_id: str, *, admin: str,
+                         now: datetime) -> RevokeOutcome:
+    """PRC-07 §2.2: on the REJECTED decision of card `card_id`, void every unused approval for exactly this action,
+    workload and arguments. Matched by the CC-computed digest of the displayed arguments (guard-database equality
+    query on binding_digest), then the same action and product_id in code; the project is not matched (the card's
+    project field is agent-writable) and the card's stored digest is never used. Only byte-identical arguments match.
+    Raises RevokeFailed."""
+    def matches(rec: Dict[str, Any]) -> bool:
+        return rec.get("binding_digest") == digest and rec.get("action") == action \
+            and rec.get("product_id") == product_id
+
+    return _revoke(lambda gdb: gdb.collection(APPROVALS).where("binding_digest", "==", digest).stream(), matches,
+                   void_reason=VOID_REASON_CARD_REJECTED, admin=admin, card_id=card_id, now=now, what="rejected")
+
+
+def revoke_card_approvals(card_id: str, *, admin: str, now: datetime) -> RevokeOutcome:
+    """PRC-07 §2.1: an administrator revokes every unused MCP action approval minted from card `card_id` (guard
+    database `request_id == card_id`). Reads and writes nothing in the default-database card, so a rewritten or
+    deleted card cannot block or redirect it. Raises RevokeFailed."""
+    def matches(rec: Dict[str, Any]) -> bool:
+        return rec.get("request_id") == card_id
+
+    return _revoke(lambda gdb: gdb.collection(APPROVALS).where("request_id", "==", card_id).stream(), matches,
+                   void_reason=VOID_REASON_ADMIN_REVOKED, admin=admin, card_id=card_id, now=now, what="revoked")
 
 
 def sandbox_display_fields(data: Dict[str, Any]) -> Dict[str, Any]:

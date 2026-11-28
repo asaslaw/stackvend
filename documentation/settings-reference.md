@@ -1049,7 +1049,7 @@ in the README's "Updating an installation"), and never pass `--trust-unsigned` f
 works on an install that already runs `0.9.1-preview.2` or later, for the releases after it.
 
 * **When it is shown.** Only on an install whose platform Terraform includes the upgrader (the Control Center then
-  has `STACKVEND_PLATFORM_UPGRADE_TOPIC`); otherwise the card says the upgrader is not installed and updates are manual.
+  has `STACKVEND_PLATFORM_UPGRADE_TOPIC`); otherwise the card is hidden and updates are manual.
   A new install made with `scripts/bootstrap.sh` has the upgrader (`enable_platform_upgrader = true`); an existing
   install has it once that variable is set and `scripts/apply.sh apply` has run ([Configuration](configuration.md)).
   It is also hidden while the update check is off. It is enabled only when the last check found a newer release, its
