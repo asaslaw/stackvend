@@ -19,6 +19,7 @@ import ast
 import importlib
 import json
 import os
+import re
 import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -148,7 +149,11 @@ def test_cc_create_toggle_changes_nothing_else_in_the_record(cc, monkeypatch):
     assert resp_on.pop("code_freeze") is True and resp_off.pop("code_freeze") is False
     assert resp_on == resp_off
     assert on[2] is not None and off[2] is not None
-    event_volatile = volatile | {"trace_id", "sandbox_expires_at"}
+    # request_id is spec-<id>-<int(time.time())> (routes/workloads.py): the two creates can straddle a second boundary
+    event_volatile = volatile | {"trace_id", "sandbox_expires_at", "request_id"}
+    for ev, store in ((on[2], on[1]), (off[2], off[1])):   # the id this create stored, in spec-<id>-<seconds> form
+        assert re.fullmatch(r"spec-shop-app-\d+", ev["request_id"]), ev["request_id"]
+        assert store[f"feature_requests/{ev['request_id']}"]["request_id"] == ev["request_id"]
     assert ({k: v for k, v in on[2].items() if k not in event_volatile}
             == {k: v for k, v in off[2].items() if k not in event_volatile})
 

@@ -362,6 +362,32 @@ def _harness():  # noqa: C901 - one linear scenario script
         probs.append(["viewer decision on own approval", r.status_code])
     record("h8_pseudo_workloads_and_orphans_admin_only", probs)
 
+    # ------------------------------------------------------------------ PRC-07 (code RT M-3): the direct revoke route
+    probs = []
+    col("destructive_approvals").document("ap-prc07").set({
+        "status": "APPROVED", "action": "HELM_UNINSTALL", "product_id": "tenant-a", "request_id": "mcp-card-prc07"})
+    revoke_path = "/api/approvals/mcp-card-prc07/revoke"
+
+    def ap_status():
+        snap = col("destructive_approvals").document("ap-prc07").get()
+        return (snap.to_dict() or {}).get("status") if snap.exists else None
+
+    for who, ck, want in (("anonymous", {}, 401), ("viewer-b", cookie("viewer-b@example.com"), 403),
+                          ("mgr-b", ck_b, 403)):
+        r = client.post(revoke_path, cookies=ck)
+        if r.status_code != want or ap_status() != "APPROVED":
+            probs.append([who, r.status_code, ap_status(), r.text[:200]])
+    r = client.post(revoke_path, cookies=cookie("owner@example.com"), headers={"Sec-Fetch-Site": "cross-site"})
+    body = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+    if r.status_code != 403 or body.get("error_class") != "CSRF_CROSS_SITE_REFUSED" or ap_status() != "APPROVED":
+        probs.append(["cross-site admin", r.status_code, ap_status(), r.text[:200]])
+    r = client.post(revoke_path, cookies=cookie("owner@example.com"))
+    if r.status_code not in (200, 503):
+        probs.append(["admin", r.status_code, r.text[:200]])
+    elif r.status_code == 200 and (r.json().get("revoked_count") != 1 or ap_status() != "VOID"):
+        probs.append(["admin 200 without the void", r.text[:200], ap_status()])
+    record("prc07_revoke_route_roles_and_csrf", probs)
+
     # ------------------------------------------------------------------ 6. B12/B13 assistant canary (LLM + fallback)
     probs = []
     for who in ("viewer-b@example.com", "viewer-none@example.com", "mgr-b@example.com"):
@@ -499,6 +525,7 @@ CASES = [
     "h1_retrigger_and_deploy_targets_from_workload_doc_only",
     "b2_platform_sa_no_session_and_confined_bearer",
     "h8_pseudo_workloads_and_orphans_admin_only",
+    "prc07_revoke_route_roles_and_csrf",
     "b12_assistant_scoped_prompt_and_fallbacks",
     "h12_settings_audit_log_admin_only",
     "fd25_10_test_mode_never_disables_rbac",
@@ -530,7 +557,7 @@ def test_harness_is_hermetic_and_complete(harness):
     # +6 SELFUP-B /api/settings/platform-upgrade routes (all ADMIN; writes need a human principal)
     # +1 CC-NETWORK-POSTURE GET /api/settings/network-posture (ADMIN, read-only)
     # +1 DELETION-TAG-BANNER GET /api/deletion-safety/status (AUTHENTICATED, read-only)
-    assert harness["route_count"] == 139  # RT14-31 / D4: + POST /api/settings/cc-log-reader/backfill (ADMIN); DELETION-TAG-BANNER: + GET /api/deletion-safety/status; CC-NETWORK-POSTURE: + GET /api/settings/network-posture; SELFUP-B: + 6 platform-upgrade routes; SELFUP-OFF: + PUT /api/settings/update-check; FD-7L-F4: + POST .../runner-identity/mode; SAT-11: + 6 Settings > Upgrades routes; GHA-DEPLOY-SWITCH: + PATCH .../github-actions-deploy; FD-4CI-b: + PUT /api/settings/vcs-provider; FD-4CI-b-3c: + GET /api/users/access-audit
+    assert harness["route_count"] == 140  # PRC-07: + POST /api/approvals/{card_id}/revoke (ADMIN); RT14-31 / D4: + POST /api/settings/cc-log-reader/backfill (ADMIN); DELETION-TAG-BANNER: + GET /api/deletion-safety/status; CC-NETWORK-POSTURE: + GET /api/settings/network-posture; SELFUP-B: + 6 platform-upgrade routes; SELFUP-OFF: + PUT /api/settings/update-check; FD-7L-F4: + POST .../runner-identity/mode; SAT-11: + 6 Settings > Upgrades routes; GHA-DEPLOY-SWITCH: + PATCH .../github-actions-deploy; FD-4CI-b: + PUT /api/settings/vcs-provider; FD-4CI-b-3c: + GET /api/users/access-audit
     assert sorted(harness["results"]) == sorted(CASES)
 
 

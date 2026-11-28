@@ -118,15 +118,18 @@ class _Doc:
         return _Snap(self.id, self.db.docs.get(self.path))
 
     def set(self, data, merge=False):
+        self.db.check_write(self.path)
         cur = self.db.docs.get(self.path) if merge else None
         self.db.docs[self.path] = {**(cur or {}), **copy.deepcopy(data)}
 
     def create(self, data):
+        self.db.check_write(self.path)
         if self.path in self.db.docs:
             raise RuntimeError("409 AlreadyExists")
         self.db.docs[self.path] = copy.deepcopy(data)
 
     def update(self, fields):
+        self.db.check_write(self.path)
         if self.path not in self.db.docs:
             raise RuntimeError("404 NotFound")
         self.db.docs[self.path] = {**self.db.docs[self.path], **copy.deepcopy(fields)}
@@ -157,10 +160,15 @@ class _Coll:
 
 class FakeDB:
     def __init__(self):
-        self.docs, self.down = {}, False
+        # PRC-07: fail_writes = paths whose next write raises (a Firestore write error on exactly that document)
+        self.docs, self.down, self.fail_writes = {}, False, set()
 
     def collection(self, name):
         return _Coll(self, name)
+
+    def check_write(self, path):
+        if path in self.fail_writes:
+            raise RuntimeError("503 Firestore write failed")
 
 
 class Store(dg.FirestoreGuardStore):
@@ -555,8 +563,11 @@ def decide(request, decision=ApprovalStatus.APPROVED, seen=None, card_id="mcp-re
 
 def shown(db, card_id="mcp-req-1"):
     """What the dashboard echoes: the action and the fingerprint the CC's view computed (absent when malformed)."""
-    view = appr_routes._mcp_action_view(db.docs.get(f"approval_requests/{card_id}") or {}, ApprovalType.MCP_ACTION)
-    return {"mcp_action": view.get("mcp_action"), "mcp_binding_digest": view.get("mcp_binding_digest")}
+    data = db.docs.get(f"approval_requests/{card_id}") or {}
+    view = appr_routes._mcp_action_view(data, ApprovalType.MCP_ACTION)
+    pid = data.get("product_id")   # PRC-07 H2: the dashboard echoes the card's product_id as listed
+    return {"mcp_action": view.get("mcp_action"), "mcp_binding_digest": view.get("mcp_binding_digest"),
+            "mcp_product_id": pid if isinstance(pid, str) else ""}
 
 
 def minted(w):
@@ -880,6 +891,9 @@ def test_malformed_card_is_rejectable_but_not_approvable(world, over):
     assert "APPROVAL_CARD_MALFORMED" in str(ei.value.detail) and minted(world) == {}
     res = decide(human(), ApprovalStatus.REJECTED, db=world.db)
     assert res.status == ApprovalStatus.REJECTED and minted(world) == {}
+    # PRC-07 M8: the decision text says nothing could be matched or revoked
+    assert res.decision_reason.endswith("arguments invalid: no approvals could be matched or revoked.")
+    assert res.mcp_revoked_count is None
 
 
 def test_card_without_a_stored_digest_can_be_rejected(world):
@@ -890,3 +904,528 @@ def test_card_without_a_stored_digest_can_be_rejected(world):
     assert "APPROVAL_CARD_MALFORMED" in str(ei.value.detail)
     assert decide(human(), ApprovalStatus.REJECTED, db=world.db).status == ApprovalStatus.REJECTED
     assert minted(world) == {}
+
+
+
+# ============================================================================================ PRC-07 reject revokes
+# Plan docs/implemented/prc07-reject-revokes-approval-plan.md §4 (register row PRC-07-REJECT-REVOKES).
+SEAM_KW = dict(action="HELM_UNINSTALL", product_id=PID, project_id=CHILD, binding=BINDING,
+               requested_by="mcp-kubernetes-server", reason="drift")
+OUTCOME_1 = "1 approval(s) for exactly these arguments revoked."
+
+
+def open_card(w, suffix="abcdef1234"):
+    """A tool call without approval_id: the seam opens (or finds) the PENDING card for these exact arguments."""
+    return seam.record_approval_request(w.db, **SEAM_KW, new_id=lambda: suffix)
+
+
+def approve_card(w, suffix="abcdef1234"):
+    card_id = open_card(w, suffix)
+    return card_id, decide(human(), card_id=card_id, db=w.db).mcp_approval_id
+
+
+def listed(card_id, request=None):
+    [item] = [i for i in appr_routes.list_pending_approvals(request or human()) if i.approval_id == card_id]
+    return item
+
+
+def prc07_warnings(caplog):
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith("PRC-07")]
+
+
+def test_reject_of_a_sibling_card_revokes_the_issued_approval(world, caplog):
+    """§4.1 flipped + §4.2: card A approved (X), a repeat call opens B, B rejected -> X VOID, unusable everywhere."""
+    a, x = approve_card(world)
+    b = open_card(world, "b0b0b0b0b0")
+    assert b == f"{a}-b0b0b0b0"
+    with caplog.at_level("WARNING"):
+        res = decide(human(), ApprovalStatus.REJECTED, card_id=b, db=world.db)
+    rec = world.guard.docs[f"destructive_approvals/{x}"]
+    assert rec["status"] == "VOID" and rec["void_reason"] == "CARD_REJECTED"
+    assert (rec["voided_by"], rec["voided_by_card"]) == (ADMIN, b) and rec["voided_at"]
+    assert "consumed_at" not in rec
+    # the decision: counts on the answer and on the stored card; the text names the outcome; no approval id on it
+    assert (res.status, res.mcp_revoked_count, res.mcp_consumed_before_reject) == (ApprovalStatus.REJECTED, 1, 0)
+    assert res.decision_reason.endswith(OUTCOME_1)
+    stored = world.db.docs[f"approval_requests/{b}"]
+    assert (stored["status"], stored["mcp_revoked_count"], stored["mcp_consumed_before_reject"]) == ("REJECTED", 1, 0)
+    assert x not in str(stored) and x not in str(world.db.docs[f"approval_requests/{a}"])
+    assert (listed(b).mcp_revoked_count, listed(b).mcp_consumed_before_reject) == (1, 0)
+    # card A still APPROVED, its minted approval listed VOID (the dashboard's neutral "no longer usable" line)
+    assert (listed(a).status, listed(a).mcp_approval_id, listed(a).mcp_approval_status) == (
+        ApprovalStatus.APPROVED, x, "VOID")
+    # logged after the commit, with the approval, action, product, request and card
+    [msg] = prc07_warnings(caplog)
+    assert all(s in msg for s in (x, "HELM_UNINSTALL", PID, a, b, ADMIN))
+    # vending refuses it, and so does the seam's local check
+    r = consume(world, approval_id=x)
+    assert (r.status_code, code_of(r)) == (409, "APPROVAL_NOT_APPROVED")
+    with pytest.raises(seam.ApprovalRefused) as ei:
+        seam.check_approval(world.guard, x, action="HELM_UNINSTALL", product_id=PID, project_id=CHILD, binding=BINDING)
+    assert ei.value.code == "APPROVAL_NOT_APPROVED"
+    assert world.guard.docs[f"destructive_approvals/{x}"]["status"] == "VOID"
+
+
+def test_reject_reason_is_kept_and_followed_by_the_outcome(world):
+    a, x = approve_card(world)
+    b = open_card(world, "b0b0b0b0b0")
+    seen = shown(world.db, b)
+    with patch.object(appr_routes, "verify_workload_access", return_value=True):
+        res = appr_routes.decide_approval_request(
+            b, ApprovalDecisionRequest(decision=ApprovalStatus.REJECTED, reason="x", **seen), human())
+    assert res.decision_reason == f"x | {OUTCOME_1}"
+    assert world.db.docs[f"approval_requests/{b}"]["decision_reason"] == f"x | {OUTCOME_1}"
+
+
+def test_reject_revokes_end_to_end_the_helm_uninstall_never_runs(world):
+    def post(url, body, headers, timeout):
+        r = world.client.post(url[len(AUD):], json=body, headers={"Authorization": headers["Authorization"]})
+        return r.status_code, r.json()
+
+    runner = Runner()
+    svc = helm.HelmService(
+        db_factory=lambda: world.db, guard_db_factory=lambda: world.guard,
+        cluster_access=lambda p, c, l: (helm.ClusterAccess("https://10.0.0.1", "tok", "Y2E="), {"location": l}),
+        runner=runner, env={"PROJECT_ID": "mock-stackvend-project"}, clock=now,
+        approval_consumer=lambda a, **kw: seam.consume_approval(a, post=post, id_token=lambda aud: "dev-token", **kw))
+    args = dict(product_id=PID, cluster_name="claims-gke", location="us-east4-b", namespace="claims",
+                release="claims-api")
+    with pytest.raises(helm.HelmRefused) as ei:
+        svc.uninstall(**args, approval_id=None)
+    a = ei.value.extra["approval_request_id"]
+    x = decide(human(), card_id=a, db=world.db).mcp_approval_id
+    with pytest.raises(helm.HelmRefused) as ei:            # the repeat call opens card B
+        svc.uninstall(**args, approval_id=None)
+    b = ei.value.extra["approval_request_id"]
+    assert b != a
+    decide(human(), ApprovalStatus.REJECTED, card_id=b, db=world.db)
+    with pytest.raises(helm.HelmRefused) as ei:
+        svc.uninstall(**args, approval_id=x)
+    assert ei.value.code == "REFUSED:APPROVAL_NOT_APPROVED" and runner.calls == []
+
+
+# ---------------------------------------------------------------------------------------------- negative (§4.3)
+def test_reject_leaves_unrelated_approvals_byte_identical(world, caplog):
+    other_release = dict(BINDING, release="other-api")
+    digest = seam.binding_digest(BINDING)
+    world.guard.docs.update({
+        "destructive_approvals/u-release": approval(binding=other_release,
+                                                    binding_digest=seam.binding_digest(other_release)),
+        "destructive_approvals/u-product": approval(product_id="other"),
+        "destructive_approvals/u-action": approval(action="DATASTORE_CREATE"),          # forged: same digest
+        "destructive_approvals/u-decom": approval(action="PROJECT_DECOMMISSION"),       # forged: same digest
+        "destructive_approvals/u-void": approval(status="VOID", void_reason="OTHER"),
+        # M1: thirty days old, same digest: a used one and an expired, never used one
+        "destructive_approvals/u-old-consumed": approval(
+            status="CONSUMED", consumed_at=(now() - timedelta(days=30)).isoformat(),
+            approved_at=(now() - timedelta(days=30, minutes=1)).isoformat(),
+            expires_at=(now() - timedelta(days=30) + timedelta(minutes=14)).isoformat()),
+        "destructive_approvals/u-old-expired": approval(
+            approved_at=(now() - timedelta(days=30, minutes=1)).isoformat(),
+            expires_at=(now() - timedelta(days=30) + timedelta(minutes=14)).isoformat()),
+    })
+    assert all(v["binding_digest"] == digest for k, v in world.guard.docs.items()
+               if k != "destructive_approvals/u-release")
+    before = copy.deepcopy(world.guard.docs)
+    card(world)
+    with caplog.at_level("WARNING"):
+        res = decide(human(), ApprovalStatus.REJECTED, db=world.db)
+    assert world.guard.docs == before
+    assert (res.mcp_revoked_count, res.mcp_consumed_before_reject) == (0, 0)
+    assert res.decision_reason.endswith("0 approval(s) for exactly these arguments revoked.")
+    assert prc07_warnings(caplog) == []
+
+
+def test_reject_without_any_approval_changes_nothing_in_the_guard_db(world):
+    card(world)
+    res = decide(human(), ApprovalStatus.REJECTED, db=world.db)
+    assert minted(world) == {} and world.guard.docs == {}
+    assert (res.status, res.mcp_revoked_count, res.mcp_consumed_before_reject) == (ApprovalStatus.REJECTED, 0, 0)
+
+
+# ---------------------------------------------------------------------------------------------- orderings (§4.4)
+def test_consume_then_reject_keeps_the_used_approval_and_warns(world, caplog):
+    a, x = approve_card(world)
+    assert consume(world, approval_id=x).status_code == 200
+    used_at = world.guard.docs[f"destructive_approvals/{x}"]["consumed_at"]
+    b = open_card(world, "b0b0b0b0b0")
+    with caplog.at_level("WARNING"):
+        res = decide(human(), ApprovalStatus.REJECTED, card_id=b, db=world.db)
+    assert world.guard.docs[f"destructive_approvals/{x}"]["status"] == "CONSUMED"
+    assert (res.mcp_revoked_count, res.mcp_consumed_before_reject) == (0, 1)
+    assert res.decision_reason.endswith(f"0 approval(s) for exactly these arguments revoked. An approval for these "
+                                        f"arguments was already used at {used_at}: the action may have run.")
+    [msg] = prc07_warnings(caplog)
+    assert x in msg and "may have run" in msg and b in msg
+    item = listed(b, human(role=UserRole.WORKLOAD_MANAGER))   # persistent in history, for every viewer of the card
+    assert (item.status, item.mcp_consumed_before_reject) == (ApprovalStatus.REJECTED, 1)
+    assert "may have run" in item.decision_reason
+
+
+def test_double_reject_is_refused_and_leaves_the_guard_db_alone(world):
+    a, x = approve_card(world)
+    b = open_card(world, "b0b0b0b0b0")
+    decide(human(), ApprovalStatus.REJECTED, card_id=b, db=world.db)
+    after_first = copy.deepcopy(world.guard.docs)
+    with pytest.raises(HTTPException) as ei:
+        decide(human(), ApprovalStatus.REJECTED, card_id=b, db=world.db)
+    assert ei.value.status_code == 409 and world.guard.docs == after_first
+
+
+def test_approving_a_sibling_after_a_reject_mints_a_fresh_usable_approval(world):
+    a, x = approve_card(world)
+    b = open_card(world, "b0b0b0b0b0")
+    decide(human(), ApprovalStatus.REJECTED, card_id=b, db=world.db)
+    c = open_card(world, "c0c0c0c0c0")
+    assert c not in (a, b)
+    fresh = decide(human(), card_id=c, db=world.db).mcp_approval_id
+    assert fresh != x and world.guard.docs[f"destructive_approvals/{x}"]["status"] == "VOID"
+    assert consume(world, approval_id=fresh).status_code == 200
+
+
+def test_two_earlier_approvals_are_both_voided(world):
+    a, x1 = approve_card(world)
+    b, x2 = approve_card(world, "b0b0b0b0b0")
+    c = open_card(world, "c0c0c0c0c0")
+    res = decide(human(), ApprovalStatus.REJECTED, card_id=c, db=world.db)
+    assert res.mcp_revoked_count == 2
+    assert {world.guard.docs[f"destructive_approvals/{i}"]["status"] for i in (x1, x2)} == {"VOID"}
+
+
+# ---------------------------------------------------------------------------------------------- fail closed (§4.6)
+def _revoke_failed(ei):
+    return ei.value.status_code == 503 and str(ei.value.detail).startswith("APPROVAL_REVOKE_FAILED:") \
+        and "the card was not rejected" in str(ei.value.detail)
+
+
+@pytest.mark.parametrize("breakage", ["no-guard-db", "guard-down"])
+def test_reject_fails_closed_when_the_guard_db_is_unusable(world, monkeypatch, breakage):
+    a, x = approve_card(world)
+    b = open_card(world, "b0b0b0b0b0")
+    if breakage == "no-guard-db":
+        monkeypatch.setattr(da, "get_guard_db", lambda: None)
+    else:
+        world.guard.down = True
+    with pytest.raises(HTTPException) as ei:
+        decide(human(), ApprovalStatus.REJECTED, card_id=b, db=world.db)
+    assert _revoke_failed(ei)
+    world.guard.down = False
+    assert world.db.docs[f"approval_requests/{b}"]["status"] == "PENDING"
+    assert world.guard.docs[f"destructive_approvals/{x}"]["status"] == "APPROVED"
+
+
+def test_write_error_on_the_second_void_fails_closed_and_a_retry_finishes(world):
+    a, x1 = approve_card(world)
+    b, x2 = approve_card(world, "b0b0b0b0b0")
+    c = open_card(world, "c0c0c0c0c0")
+    first, second = sorted((x1, x2))                       # the fake streams in document-id order
+    world.guard.fail_writes = {f"destructive_approvals/{second}"}
+    with pytest.raises(HTTPException) as ei:
+        decide(human(), ApprovalStatus.REJECTED, card_id=c, db=world.db)
+    assert _revoke_failed(ei) and "1 voided before the failure" in str(ei.value.detail)
+    assert world.db.docs[f"approval_requests/{c}"]["status"] == "PENDING"
+    assert world.guard.docs[f"destructive_approvals/{first}"]["status"] == "VOID"       # partial revoke is safe
+    assert world.guard.docs[f"destructive_approvals/{second}"]["status"] == "APPROVED"
+    world.guard.fail_writes = set()
+    res = decide(human(), ApprovalStatus.REJECTED, card_id=c, db=world.db)              # idempotent retry
+    assert res.mcp_revoked_count == 1
+    assert {world.guard.docs[f"destructive_approvals/{i}"]["status"] for i in (x1, x2)} == {"VOID"}
+
+
+def test_failed_final_card_write_after_the_voids_is_logged(world, caplog):
+    """M3: the approvals stay VOID (safe); the card stays DECIDING; the ERROR log names the card and the count."""
+    a, x = approve_card(world)
+    b = open_card(world, "b0b0b0b0b0")
+    real_set = _Doc.set
+
+    def failing_set(self, data, merge=False):
+        if self.path == f"approval_requests/{b}" and data.get("status") == "REJECTED":
+            raise RuntimeError("503")
+        return real_set(self, data, merge)
+
+    with patch.object(_Doc, "set", failing_set), caplog.at_level("ERROR"):
+        with pytest.raises(Exception):
+            decide(human(), ApprovalStatus.REJECTED, card_id=b, db=world.db)
+    assert world.guard.docs[f"destructive_approvals/{x}"]["status"] == "VOID"
+    assert world.db.docs[f"approval_requests/{b}"]["status"] == "DECIDING"
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert any(b in m and "1 approval(s) voided" in m for m in errors), errors
+    assert not any(x in m for m in errors)
+
+
+# ---------------------------------------------------------------------------------------------- card swap (§4.7)
+@pytest.mark.parametrize("decision", [ApprovalStatus.APPROVED, ApprovalStatus.REJECTED])
+@pytest.mark.parametrize("echo", [{"mcp_product_id": "other"}, {"mcp_product_id": None}, {"mcp_product_id": ""}])
+def test_echoed_product_must_match_the_card(world, decision, echo):
+    """H2 (a): a different or missing (stale dashboard tab) workload echo is refused before any guard read."""
+    a, x = approve_card(world)
+    b = open_card(world, "b0b0b0b0b0")
+    world.guard.down = True                                 # never read
+    with pytest.raises(HTTPException) as ei:
+        decide(human(), decision, card_id=b, seen={**shown(world.db, b), **echo})
+    assert ei.value.status_code == 409 and "APPROVAL_CARD_CHANGED" in str(ei.value.detail)
+    world.guard.down = False
+    assert world.db.docs[f"approval_requests/{b}"]["status"] == "PENDING"
+    assert world.guard.docs[f"destructive_approvals/{x}"]["status"] == "APPROVED" and len(minted(world)) == 1
+
+
+@pytest.mark.parametrize("card_type", ["PULL_REQUEST", "COMPLIANCE_PROFILE_DOWNGRADE", "BUDGET_BREACH"])
+@pytest.mark.parametrize("decision", [ApprovalStatus.APPROVED, ApprovalStatus.REJECTED])
+def test_mcp_echo_on_a_card_of_another_type_is_refused(world, card_type, decision):
+    """H2 (b): the card was swapped for another type after it was shown as a platform action."""
+    a, x = approve_card(world)
+    b = open_card(world, "b0b0b0b0b0")
+    seen = shown(world.db, b)
+    world.db.docs[f"approval_requests/{b}"] = {"approval_type": card_type, "status": "PENDING", "product_id": PID,
+                                               "callback_url": "https://example.invalid/cb"}
+    before_guard = copy.deepcopy(world.guard.docs)
+    with pytest.raises(HTTPException) as ei:
+        decide(human(), decision, card_id=b, seen=seen)
+    assert ei.value.status_code == 409 and "APPROVAL_CARD_CHANGED" in str(ei.value.detail)
+    assert world.db.docs[f"approval_requests/{b}"]["status"] == "PENDING"
+    assert world.guard.docs == before_guard
+
+
+# ---------------------------------------------------------------------------------------------- direct revoke (§4.8)
+def revoke(request, card_id):
+    return appr_routes.revoke_card_approval(card_id, request)
+
+
+def _revoke_route():
+    return next(r for r in appr_routes.router.routes if getattr(r, "path", "") == "/api/approvals/{card_id}/revoke")
+
+
+def test_revoke_route_is_admin_policy_and_refuses_a_bearer():
+    route = _revoke_route()
+    assert authz.policy_of(route).kind == "ADMIN" and route.methods == {"POST"}
+    bearer = human(method="bearer", email="sa-castor-finops@mock-stackvend-project.iam.gserviceaccount.com")
+    with pytest.raises(HTTPException) as ei:
+        authz._check(authz.policy_of(route), bearer)
+    assert ei.value.status_code in (401, 403)
+
+
+def test_direct_revoke_voids_every_unused_approval_of_the_card(world, caplog):
+    a, x = approve_card(world)
+    world.guard.docs["destructive_approvals/x-second"] = approval(request_id=a)
+    world.guard.docs["destructive_approvals/x-other-card"] = approval(request_id="another-card")
+    world.guard.docs["destructive_approvals/x-decom"] = approval(request_id=a, action="PROJECT_DECOMMISSION")
+    untouched = ("destructive_approvals/x-other-card", "destructive_approvals/x-decom")
+    before_other = copy.deepcopy({k: world.guard.docs[k] for k in untouched})
+    before_default = copy.deepcopy(world.db.docs)
+    world.db.down = True                                     # the default database is never read
+    with caplog.at_level("WARNING"):
+        res = revoke(human(), a)
+    world.db.down = False
+    assert (res.card_id, res.revoked_count, res.consumed_before_revoke) == (a, 2, 0)
+    for i in (x, "x-second"):
+        rec = world.guard.docs[f"destructive_approvals/{i}"]
+        assert (rec["status"], rec["void_reason"], rec["voided_by"], rec["voided_by_card"]) == (
+            "VOID", "ADMIN_REVOKED", ADMIN, a)
+    assert {k: world.guard.docs[k] for k in untouched} == before_other
+    assert world.db.docs == before_default                   # nor written
+    assert len(prc07_warnings(caplog)) == 2
+    assert revoke(human(), a).revoked_count == 0             # second call: nothing left
+    r = consume(world, approval_id=x)
+    assert (r.status_code, code_of(r)) == (409, "APPROVAL_NOT_APPROVED")
+
+
+@pytest.mark.parametrize("change", ["rewritten", "deleted"])
+def test_direct_revoke_works_whatever_the_card_says(world, change):
+    a, x = approve_card(world)
+    if change == "deleted":
+        del world.db.docs[f"approval_requests/{a}"]
+    else:
+        world.db.docs[f"approval_requests/{a}"].update(status="PENDING", approval_type="PULL_REQUEST",
+                                                        product_id="other", mcp_binding={"cluster": "x"})
+    assert revoke(human(), a).revoked_count == 1
+    assert world.guard.docs[f"destructive_approvals/{x}"]["status"] == "VOID"
+
+
+def test_direct_revoke_keeps_a_used_approval_and_says_so(world):
+    a, x = approve_card(world)
+    assert consume(world, approval_id=x).status_code == 200
+    used_at = world.guard.docs[f"destructive_approvals/{x}"]["consumed_at"]
+    res = revoke(human(), a)
+    assert (res.revoked_count, res.consumed_before_revoke, res.consumed_at) == (0, 1, used_at)
+    assert world.guard.docs[f"destructive_approvals/{x}"]["status"] == "CONSUMED"
+
+
+@pytest.mark.parametrize("request_,status,code", [
+    (human(role=UserRole.WORKLOAD_MANAGER), 403, "APPROVAL_NOT_ADMIN"),
+    (human(role=UserRole.VIEWER), 403, "APPROVAL_NOT_ADMIN"),
+    (human(method="bearer", email="sa-castor-finops@mock-stackvend-project.iam.gserviceaccount.com"), 403,
+     "APPROVAL_NOT_HUMAN"),
+    (human(method=""), 403, "APPROVAL_NOT_HUMAN"),
+    (human(email=""), 401, "APPROVAL_NOT_HUMAN"),
+    (human(email=None), 401, "APPROVAL_NOT_HUMAN"),
+])
+def test_direct_revoke_refusals_write_nothing(world, request_, status, code):
+    a, x = approve_card(world)
+    before = copy.deepcopy(world.guard.docs)
+    with pytest.raises(HTTPException) as ei:
+        revoke(request_, a)
+    assert (ei.value.status_code, str(ei.value.detail).split(":", 1)[0]) == (status, code)
+    assert world.guard.docs == before
+
+
+@pytest.mark.parametrize("breakage", ["no-guard-db", "guard-down", "write-error"])
+def test_direct_revoke_fails_closed(world, monkeypatch, breakage):
+    a, x = approve_card(world)
+    if breakage == "no-guard-db":
+        monkeypatch.setattr(da, "get_guard_db", lambda: None)
+    elif breakage == "guard-down":
+        world.guard.down = True
+    else:
+        world.guard.fail_writes = {f"destructive_approvals/{x}"}
+    with pytest.raises(HTTPException) as ei:
+        revoke(human(), a)
+    assert ei.value.status_code == 503 and str(ei.value.detail).startswith("APPROVAL_REVOKE_FAILED:")
+    world.guard.down = False
+    assert world.guard.docs[f"destructive_approvals/{x}"]["status"] == "APPROVED"
+
+
+def test_dashboard_wires_the_echo_the_revoke_and_the_unusable_line():
+    with open(os.path.join(CC_DIR, "templates", "dashboard.html"), encoding="utf-8") as fh:
+        html = fh.read()
+    assert '"APPROVAL_REVOKE_FAILED": {"explanation"' in html
+    assert "payload.mcp_product_id = shown.product_id" in html
+    assert "/revoke`" in html and 'data-testid="approval-mcp-revoke"' in html
+    assert 'data-testid="approval-mcp-minted-unusable"' in html
+    assert 'data-testid="approval-history-consumed-before-reject"' in html
+
+
+# ---------------------------------------------------------------------------------------------- code RT fixes (Fable)
+@pytest.mark.parametrize("request_,status", [
+    (human(method=""), 403),                    # no human principal (ADMIN role, but not an IAP / session identity)
+    (human(email=""), 401),
+    (human(email=None), 401),
+])
+def test_reject_needs_a_human_session_with_a_verified_email(world, request_, status):
+    """M-1: the reject path applies the direct revoke's identity rules before anything is voided."""
+    a, x = approve_card(world)
+    b = open_card(world, "b0b0b0b0b0")
+    with pytest.raises(HTTPException) as ei:
+        decide(request_, ApprovalStatus.REJECTED, card_id=b, db=world.db)
+    assert (ei.value.status_code, str(ei.value.detail).split(":", 1)[0]) == (status, "APPROVAL_NOT_HUMAN")
+    assert world.guard.docs[f"destructive_approvals/{x}"]["status"] == "APPROVED"
+    assert world.db.docs[f"approval_requests/{b}"]["status"] == "PENDING"
+
+
+def test_reject_records_the_verified_email_never_a_default(world):
+    a, x = approve_card(world)
+    b = open_card(world, "b0b0b0b0b0")
+    decide(human(email="  Owner@Example.COM "), ApprovalStatus.REJECTED, card_id=b, db=world.db)
+    assert world.guard.docs[f"destructive_approvals/{x}"]["voided_by"] == ADMIN
+
+
+@pytest.mark.parametrize("rewrite", [{"status": "PENDING"}, {"status": "REJECTED"}, {"status": None}])
+def test_minted_approval_is_shown_whatever_the_card_status_says(world, rewrite):
+    """M-2: an agent that rewrites the approved card's status cannot hide the live approval (and its Revoke)."""
+    a, x = approve_card(world)
+    world.db.docs[f"approval_requests/{a}"].update(rewrite)
+    item = listed(a)
+    assert (item.mcp_approval_id, item.mcp_approval_status) == (x, "APPROVED")
+    assert listed(a, human(role=UserRole.WORKLOAD_MANAGER)).mcp_approval_id is None   # administrators only
+
+
+def test_card_type_rewritten_leaves_the_revoke_reachable_by_api(world):
+    """M-2 residual (plan §4 row): a card whose type is rewritten no longer lists the approval; the card id still
+    revokes it."""
+    a, x = approve_card(world)
+    world.db.docs[f"approval_requests/{a}"]["approval_type"] = "PULL_REQUEST"
+    assert listed(a).mcp_approval_id is None
+    assert revoke(human(), a).revoked_count == 1
+
+
+def test_used_approval_lists_when_it_was_used(world):
+    """L-3: the neutral line says when a used approval ran."""
+    a, x = approve_card(world)
+    assert consume(world, approval_id=x).status_code == 200
+    item = listed(a)
+    assert (item.mcp_approval_status, item.mcp_approval_consumed_at) == (
+        "CONSUMED", world.guard.docs[f"destructive_approvals/{x}"]["consumed_at"])
+
+
+@pytest.mark.parametrize("forged", [
+    {"action": ["HELM_UNINSTALL"]}, {"action": {"HELM_UNINSTALL": 1}}, {"status": ["APPROVED"]},
+    {"status": {"x": 1}, "consumed_at": None},
+])
+def test_malformed_guard_record_is_skipped_never_a_raw_type_error(world, forged):
+    """L-1: a malformed record with the same digest (unhashable action / status) is never consumable by vending; it
+    is skipped and left unchanged, and the valid approval next to it is still voided."""
+    a, x = approve_card(world)
+    world.guard.docs["destructive_approvals/forged"] = approval(**forged)
+    before = copy.deepcopy(world.guard.docs["destructive_approvals/forged"])
+    b = open_card(world, "b0b0b0b0b0")
+    res = decide(human(), ApprovalStatus.REJECTED, card_id=b, db=world.db)
+    assert res.mcp_revoked_count == 1 and world.guard.docs[f"destructive_approvals/{x}"]["status"] == "VOID"
+    assert world.guard.docs["destructive_approvals/forged"] == before
+
+
+def test_unreadable_guard_record_is_a_typed_revoke_failure(world):
+    """L-1: anything unexpected while reading a record is RevokeFailed (503), never a raw error."""
+    a, x = approve_card(world)
+    b = open_card(world, "b0b0b0b0b0")
+
+    def broken(self):
+        raise TypeError("unreadable record")
+
+    with patch.object(_Snap, "to_dict", broken):
+        with pytest.raises(da.RevokeFailed):
+            da.revoke_mcp_approvals("HELM_UNINSTALL", PID, seam.binding_digest(BINDING), b, admin=ADMIN, now=now())
+        with pytest.raises(HTTPException) as ei:      # the direct revoke reads no card, only the guard records
+            revoke(human(), a)
+    assert ei.value.status_code == 503 and str(ei.value.detail).startswith("APPROVAL_REVOKE_FAILED:")
+    assert world.guard.docs[f"destructive_approvals/{x}"]["status"] == "APPROVED"
+
+
+def test_spent_statuses_match_vending():
+    """L-6: the CC's 'already used' vocabulary is vending's (apps/project-vending/mcp_approvals.py)."""
+    assert da.SPENT_STATUSES == mcp_approvals._SPENT_STATUSES
+
+
+@pytest.mark.parametrize("card_id", ["c" * 201, "mcp-card\n", "mcp\x00card", "mcp\tcard"])
+def test_revoke_refuses_a_malformed_card_id_before_any_read(world, card_id):
+    """L-7: 422 before the guard database is touched."""
+    world.guard.down = True
+    with pytest.raises(HTTPException) as ei:
+        revoke(human(), card_id)
+    assert ei.value.status_code == 422 and str(ei.value.detail).startswith("INVALID_REQUEST")
+
+
+def test_revoke_accepts_a_card_id_of_exactly_200_characters(world):
+    assert revoke(human(), "c" * 200).revoked_count == 0
+
+
+@pytest.mark.parametrize("status", ["VOID", "PENDING", "EXPIRED", None])
+def test_prefilter_opens_no_transaction_for_a_record_that_is_not_approved(world, monkeypatch, status):
+    """The M1 prefilter itself (not only the per-record transaction's re-check) skips every non-APPROVED record:
+    no transaction is opened for it."""
+    world.guard.docs["destructive_approvals/not-approved"] = approval(status=status)
+    before = copy.deepcopy(world.guard.docs)
+    opened = []
+
+    def counting_runner(ref, body):
+        opened.append(ref.path)
+        return da._plain_record_runner(ref, body)
+
+    monkeypatch.setattr(da, "RECORD_TXN_RUNNER", counting_runner)
+    card(world)
+    res = decide(human(), ApprovalStatus.REJECTED, db=world.db)
+    assert opened == [] and res.mcp_revoked_count == 0 and world.guard.docs == before
+
+
+def test_prefilter_opens_no_transaction_for_an_old_expired_approval(world, monkeypatch):
+    world.guard.docs["destructive_approvals/old"] = approval(
+        approved_at=(now() - timedelta(hours=2)).isoformat(), expires_at=(now() - timedelta(minutes=105)).isoformat())
+    opened = []
+    monkeypatch.setattr(da, "RECORD_TXN_RUNNER", lambda ref, body: opened.append(ref.path))
+    card(world)
+    assert decide(human(), ApprovalStatus.REJECTED, db=world.db).mcp_revoked_count == 0 and opened == []
+
+
+def test_dashboard_revoke_failure_text_is_its_own():
+    with open(os.path.join(CC_DIR, "templates", "dashboard.html"), encoding="utf-8") as fh:
+        html = fh.read()
+    assert "The approval could not be revoked; it may still be usable. Try again." in html
+    assert "the action may have run') : ' (revoked): no longer usable'" in html

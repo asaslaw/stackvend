@@ -1295,10 +1295,29 @@
                                         </template>
                                         <p class="text-[10px] text-slate-500 font-mono" x-show="item.mcp_binding_digest" x-text="'Arguments fingerprint: ' + (item.mcp_binding_digest || '').slice(0, 16)"></p>
                                         <p class="text-[11px] text-rose-300" x-show="item.mcp_card_malformed" data-testid="approval-mcp-malformed">The card's arguments are invalid: it cannot be approved. Reject it, then call the tool again for a new card.</p>
-                                        <template x-if="item.status === 'APPROVED' && item.mcp_approval_id">
+                                        <template x-if="item.mcp_approval_id && item.mcp_approval_status === 'APPROVED'">
                                             <p class="text-[11px] text-emerald-300 font-mono break-words" data-testid="approval-mcp-minted" x-text="'approval_id ' + item.mcp_approval_id + ' · ' + (item.mcp_approval_status || '') + ' · valid until ' + (item.mcp_approval_expires_at || '').slice(0,19).replace('T',' ') + ' UTC · pass it to the tool (single use)'"></p>
                                         </template>
-                                        <p class="text-[10px] text-slate-500">Administrators only. Approving mints a single-use approval for exactly these arguments; the requesting server consumes it through project-vending.</p>
+                                        <!-- PRC-07 M7: a revoked or used approval is shown as no longer usable (neutral, never "pass it to the tool") -->
+                                        <template x-if="item.mcp_approval_id && item.mcp_approval_status !== 'APPROVED'">
+                                            <p class="text-[11px] text-slate-400 font-mono break-words" data-testid="approval-mcp-minted-unusable" x-text="'approval ' + item.mcp_approval_id + ' · ' + (item.mcp_approval_status || 'unknown') + ((item.mcp_approval_consumed_at || ['CONSUMED', 'EXECUTED', 'EXECUTION_FAILED'].includes(item.mcp_approval_status)) ? (' · used at ' + (item.mcp_approval_consumed_at || 'an unknown time').slice(0,19).replace('T',' ') + ' UTC: the action may have run') : ' (revoked): no longer usable')"></p>
+                                        </template>
+                                        <!-- PRC-07 §2.1: an administrator withdraws the approval issued from this card before it is used -->
+                                        <template x-if="userRole === 'ADMIN' && item.mcp_approval_id && item.mcp_approval_status === 'APPROVED'">
+                                            <div class="flex justify-end">
+                                                <button @click="revokeMcpApproval(item)" :disabled="isDecidingApproval" data-testid="approval-mcp-revoke" class="px-3 py-1.5 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/30 text-xs font-semibold rounded-lg transition disabled:opacity-50">
+                                                    <span>Revoke</span>
+                                                </button>
+                                            </div>
+                                        </template>
+                                        <!-- PRC-07 M2: what rejecting this card revoked, kept in history -->
+                                        <template x-if="item.status === 'REJECTED' && item.mcp_revoked_count != null">
+                                            <p class="text-[11px] text-slate-400" data-testid="approval-mcp-revoked" x-text="item.mcp_revoked_count + ' approval(s) for exactly these arguments revoked by this reject.'"></p>
+                                        </template>
+                                        <template x-if="item.status === 'REJECTED' && item.mcp_consumed_before_reject > 0">
+                                            <p class="text-[11px] text-amber-300" data-testid="approval-mcp-consumed-before-reject">An approval for these arguments was already used before this reject: the action may have run. See the decision text for when.</p>
+                                        </template>
+                                        <p class="text-[10px] text-slate-500">Administrators only. Approving mints a single-use approval for exactly these arguments; the requesting server consumes it through project-vending. Rejecting first revokes every unused approval already issued for exactly these arguments; Revoke withdraws the approval issued from an approved card.</p>
                                     </div>
                                 </template>
 
@@ -1481,6 +1500,9 @@
                                         <td class="py-3 px-3 font-semibold text-amber-400" x-text="item.cost_delta_monthly"></td>
                                         <td class="py-3 px-3">
                                             <span class="px-2 py-0.5 text-[9px] font-bold rounded-full uppercase" :class="item.status === 'APPROVED' ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/30' : (item.status === 'REJECTED' ? 'bg-rose-500/10 text-rose-400 border border-rose-500/30' : 'bg-amber-500/10 text-amber-400 border border-amber-500/30')" x-text="item.status"></span>
+                                            <!-- PRC-07 M2: a rejected platform action whose approval was already used stays flagged in history -->
+                                            <div class="text-[10px] text-amber-300 font-sans mt-1" x-show="item.status === 'REJECTED' && item.mcp_consumed_before_reject > 0" data-testid="approval-history-consumed-before-reject">already used before the reject: the action may have run</div>
+                                            <div class="text-[10px] text-slate-500 font-sans mt-1" x-show="item.status === 'REJECTED' && item.mcp_revoked_count > 0" x-text="item.mcp_revoked_count + ' approval(s) revoked'"></div>
                                         </td>
                                         <td class="py-3 px-3 text-slate-300 font-sans" x-text="item.decided_by || 'Pending'"></td>
                                         <td class="py-3 px-3 text-slate-500" x-text="item.decided_at || item.requested_at"></td>
@@ -9498,10 +9520,12 @@
         // commas): tests/test_cc_destructive_error_surface.py parses it and checks it covers every code.
         // APPROVAL-CONSUME-VIA-VENDING: refusals of a platform-action (MCP_ACTION) card decision (routes/approvals.py).
         const MCP_CARD_REFUSAL_GUIDE = {
-            "APPROVAL_CARD_CHANGED": {"explanation": "The card changed after it was shown to you, so nothing was approved.", "next_step": "Check the reloaded card and decide again."},
+            "APPROVAL_CARD_CHANGED": {"explanation": "The card changed after it was shown to you, so nothing was approved.", "next_step": "Reload the page, check the card and decide again."},
+            "APPROVAL_NOT_HUMAN": {"explanation": "Platform-action decisions need a signed-in person (IAP or Google sign-in); this request came from a service identity or had no verified email.", "next_step": "Sign in to the Control Center as yourself and decide again."},
             "APPROVAL_CARD_MALFORMED": {"explanation": "The card's action, workload or arguments are invalid, so no approval was issued.", "next_step": "Reject it and call the tool again to get a new card."},
             "APPROVAL_TARGET_MISMATCH": {"explanation": "The card names a different project than the workload's record, so no approval was issued.", "next_step": "Reject it and call the tool again to get a new card."},
-            "APPROVAL_TARGET_UNKNOWN": {"explanation": "The workload is not an active tenant workload with its own project, so no approval was issued.", "next_step": "Check the workload record, then call the tool again."}
+            "APPROVAL_TARGET_UNKNOWN": {"explanation": "The workload is not an active tenant workload with its own project, so no approval was issued.", "next_step": "Check the workload record, then call the tool again."},
+            "APPROVAL_REVOKE_FAILED": {"explanation": "StackVend could not check or withdraw the approvals already issued for this action (the approvals database could not be read or written), so nothing was rejected or revoked. Any approval it did withdraw stays withdrawn.", "next_step": "Wait a minute and try again; the card is still pending."}
         };
         const DESTRUCTIVE_REFUSAL_GUIDE = {
             "DECOMMISSION_STATE_ARCHIVE_FAILED": {"explanation": "The workload's OpenTofu state lives in a bucket inside its own project, and StackVend could not copy it into the platform archive before deleting the project, so it stopped (the project was not deleted).", "next_step": "Check that project-vending can read the workload's state bucket, then try again. To delete without the archive, start the decommission again with \"Delete without a state archive\" ticked; the state is then lost with the project."},
@@ -12430,6 +12454,7 @@
                         if (shown && shown.approval_type === 'MCP_ACTION') {
                             payload.mcp_action = shown.mcp_action;
                             payload.mcp_binding_digest = shown.mcp_binding_digest;
+                            payload.mcp_product_id = shown.product_id;  // PRC-07 H2: and the workload it showed
                         }
                         const res = await fetch(`/api/approvals/${approvalId}/decision`, {
                             method: 'POST',
@@ -12440,6 +12465,9 @@
                             const decided = await res.json().catch(() => ({}));
                             if (decided && decided.approval_type === 'MCP_ACTION' && decided.mcp_approval_id) {
                                 this.showToast(`Approved: approval_id ${decided.mcp_approval_id} (single use, until ${(decided.mcp_approval_expires_at || '').slice(0,19).replace('T',' ')} UTC). Pass it to the tool.`);
+                            } else if (decided && decided.approval_type === 'MCP_ACTION' && decided.status === 'REJECTED') {
+                                // PRC-07: the reject says what it revoked (or that an approval was already used)
+                                this.showToast(`Rejected. ${decided.decision_reason || ''}`, decided.mcp_consumed_before_reject > 0 ? 'error' : 'success');
                             } else {
                             this.showToast(`Approval decision '${decision}' successfully applied!`);
                             }
@@ -12458,6 +12486,40 @@
                     } catch (e) {
                         console.error('Failed to submit approval decision:', e);
                         this.showToast('Network error applying decision', 'error');
+                    } finally {
+                        this.isDecidingApproval = false;
+                    }
+                },
+
+                // PRC-07 §2.1: withdraw the approval issued from an approved platform-action card (POST .../revoke).
+                async revokeMcpApproval(item) {
+                    if (!confirm(`Revoke the approval issued from this card (${item.mcp_action || 'platform action'})? It can then no longer be used.`)) return;
+                    this.isDecidingApproval = true;
+                    try {
+                        const res = await fetch(`/api/approvals/${encodeURIComponent(item.approval_id)}/revoke`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                        });
+                        const body = await res.json().catch(() => ({}));
+                        if (res.ok) {
+                            const used = body.consumed_before_revoke > 0
+                                ? ` An approval of this card was already used at ${(body.consumed_at || 'an unknown time')}: the action may have run.` : '';
+                            this.showToast(`${body.revoked_count || 0} approval(s) revoked.${used}`, body.consumed_before_revoke > 0 ? 'error' : 'success');
+                        } else {
+                            const errCode = (typeof body.detail === 'string') ? body.detail.split(':', 1)[0] : '';
+                            // Code RT L-2: the reject guide text ("the card is still pending") is wrong for a revoke
+                            if (errCode === 'APPROVAL_REVOKE_FAILED') {
+                                this.showToast('The approval could not be revoked; it may still be usable. Try again.', 'error');
+                            } else {
+                                const guide = Object.prototype.hasOwnProperty.call(MCP_CARD_REFUSAL_GUIDE, errCode) ? MCP_CARD_REFUSAL_GUIDE[errCode]
+                                    : (Object.prototype.hasOwnProperty.call(DESTRUCTIVE_REFUSAL_GUIDE, errCode) ? DESTRUCTIVE_REFUSAL_GUIDE[errCode] : null);
+                                this.showToast(guide ? `${guide.explanation} ${guide.next_step}` : (body.detail || 'Failed to revoke the approval'), 'error');
+                            }
+                        }
+                        await this.fetchApprovals();
+                    } catch (e) {
+                        console.error('Failed to revoke the approval:', e);
+                        this.showToast('Network error revoking the approval', 'error');
                     } finally {
                         this.isDecidingApproval = false;
                     }

@@ -32,6 +32,13 @@ FD-4N hardening (docs/planning/wave1-lane4-plan-red-team.md B4/B6/B7, H4-H7):
   binding no longer matches (409, re-decidable) and mints a single-use `destructive_approvals` record bound to the
   card's exact action, target and binding (destructive_actions.mint_approval); the card then shows its id and expiry.
   The MCP server consumes it through project-vending; the CC never executes the action.
+- PRC-07 (register row PRC-07-REJECT-REVOKES, owner 2026-11-22; docs/implemented/prc07-reject-revokes-approval-plan.md):
+  REJECTED on an MCP_ACTION card first voids every unused approval for exactly the same action, workload and arguments
+  (destructive_actions.revoke_mcp_approvals; the decision text says how many, or that one was already used); if the
+  approvals cannot be read or voided the decision is refused 503 APPROVAL_REVOKE_FAILED and the card stays decidable.
+  POST /api/approvals/{card_id}/revoke lets a human ADMIN revoke the approvals issued from one card directly (guard
+  database only). A decision must echo the card's workload (mcp_product_id) as well as its action and fingerprint, and
+  MCP echo fields on a card of another type are refused (409 APPROVAL_CARD_CHANGED).
 """
 
 from datetime import datetime, timezone
@@ -40,7 +47,8 @@ import os
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, HTTPException, Request
-from authz import APPROVAL, PLATFORM_PSEUDO_WORKLOADS, SCOPED, require, workload_scope
+from authz import (ADMIN, APPROVAL, PLATFORM_PSEUDO_WORKLOADS, PRINCIPAL_USER, SCOPED, principal_type, require,
+                   workload_scope)
 
 from auth import verify_workload_access
 from config import PROJECT_ID
@@ -52,6 +60,7 @@ from routes.settings import make_vending_request
 from schemas import (
     ApprovalDecisionRequest,
     ApprovalRequestRecord,
+    ApprovalRevokeResponse,
     ApprovalStatus,
     ApprovalType,
     ComplianceProfile,
@@ -320,13 +329,20 @@ def _mcp_action_view(data: Dict[str, Any], appr_type) -> Dict[str, Any]:
         if isinstance(details.get(k), str) and len(details[k]) <= MCP_DETAIL_MAX_URI_LENGTH:
             typed[k] = details[k]
     view["mcp_details"] = typed
+    # PRC-07: what rejecting this card revoked (counts the CC wrote at the decision; typed, else dropped).
+    for k in ("mcp_revoked_count", "mcp_consumed_before_reject"):
+        v = data.get(k)
+        if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+            view[k] = v
     return view
 
 
 def _mcp_minted_view(card_id: str, data: Dict[str, Any], appr_type, request) -> Dict[str, Any]:
     """RT F2: the minted approval id is never stored on the card (default database); administrators see it, read
-    from the guard database by the card id. Display only: a read failure shows nothing."""
-    if appr_type != ApprovalType.MCP_ACTION or data.get("status") != "APPROVED" \
+    from the guard database by the card id. Display only: a read failure shows nothing. Code RT M-2 (PRC-07): read
+    whatever the card's own status says (an agent-writable field), so a card rewritten after its approval still shows
+    the approval and its Revoke button."""
+    if appr_type != ApprovalType.MCP_ACTION \
             or getattr(getattr(request, "state", None), "user_role", None) != UserRole.ADMIN:
         return {}
     try:
@@ -344,6 +360,8 @@ def _mcp_minted_view(card_id: str, data: Dict[str, Any], appr_type, request) -> 
         view["mcp_approval_status"] = rec["status"]
     if isinstance(rec.get("expires_at"), str):
         view["mcp_approval_expires_at"] = rec["expires_at"]
+    if isinstance(rec.get("consumed_at"), str):   # code RT L-3: a used approval says when
+        view["mcp_approval_consumed_at"] = rec["consumed_at"]
     return view
 
 
@@ -504,7 +522,7 @@ def _release(doc_ref, prior_status: str) -> None:
     try:
         doc_ref.set({"status": prior_status}, merge=True)
     except Exception as e:  # noqa: BLE001
-        logger.error(f"Could not release approval claim: {e}")
+        logger.error(f"Could not release approval claim of {getattr(doc_ref, 'id', '?')}: {e}")
 
 
 def _deliver_workflow_callback(callback_url: str, payload: Dict[str, Any]) -> Tuple[bool, str]:
@@ -633,12 +651,50 @@ def decide_approval_request(approval_id: str, req: ApprovalDecisionRequest, requ
         if record.get("mcp_approval_id"):
             logger.error(f"MCP approval {record['mcp_approval_id']} minted for card {approval_id} but the card could "
                          f"not be updated ({type(e).__name__}); it expires unused unless the id is passed to the tool")
+        if isinstance(final.get("mcp_revoked_count"), int):
+            # PRC-07 M3: the voids are committed (safe); the card stays DECIDING (no stale-claim recovery yet).
+            logger.error(f"PRC-07: card {approval_id} rejected and {final['mcp_revoked_count']} approval(s) voided, "
+                         f"but the card could not be updated ({type(e).__name__}); it stays DECIDING. Recovery: "
+                         f"the direct revoke of the card")
         raise
     record.update(final)
     _record_release_stage(approval_id, record, admin_email, now_iso)
     if final.get("status") in FAILED_STATUSES or final.get("status") in RUN_ENDED_STATUSES:
         raise HTTPException(status_code=502, detail=f"{final['status']}: {final.get('failure_reason', '')}")
     return _record_response(approval_id, record, now_iso, admin_email)
+
+
+# ---------------------------------------------------------------- PRC-07 §2.1: direct revoke
+REVOKE_CARD_ID_MAX = 200
+
+
+@router.post("/api/approvals/{card_id}/revoke", response_model=ApprovalRevokeResponse, dependencies=[require(ADMIN)])
+def revoke_card_approval(card_id: str, request: Request):
+    """A human ADMIN revokes every unused MCP action approval issued from card `card_id` (guard database
+    `request_id == card_id`, one transaction each, `void_reason ADMIN_REVOKED`). Reads and writes nothing in the
+    default-database card, so a rewritten or deleted card cannot block or redirect it. 503 APPROVAL_REVOKE_FAILED when
+    the approvals cannot be read or voided (retry; voids already committed stay VOID)."""
+    # Code RT L-7: a card id is a Firestore document id the seam wrote (`mcp-<action>-<hex>[-<hex>]`); anything
+    # longer than REVOKE_CARD_ID_MAX or carrying control characters is refused before any read.
+    if len(card_id) > REVOKE_CARD_ID_MAX or any(not ch.isprintable() for ch in card_id):
+        raise HTTPException(status_code=422, detail="INVALID_REQUEST: card_id is malformed; nothing revoked.")
+    if principal_type(request) != PRINCIPAL_USER:
+        raise HTTPException(status_code=403, detail=(
+            "APPROVAL_NOT_HUMAN: revoking an approval needs a human session (IAP or sign-in); nothing revoked."))
+    if getattr(getattr(request, "state", None), "user_role", None) != UserRole.ADMIN:
+        raise HTTPException(status_code=403, detail=(
+            "APPROVAL_NOT_ADMIN: only an administrator can revoke an approval; nothing revoked."))
+    email = getattr(request.state, "user_email", None)
+    if not isinstance(email, str) or not email.strip():
+        raise HTTPException(status_code=401, detail="APPROVAL_NOT_HUMAN: no verified email on this session; nothing revoked.")
+    try:
+        res = destructive_actions.revoke_card_approvals(card_id, admin=email.strip().lower(),
+                                                        now=datetime.now(timezone.utc))
+    except destructive_actions.RevokeFailed as e:
+        logger.error(f"PRC-07: approvals of card {card_id} not revoked: {e.detail} ({e.revoked} voided before the failure)")
+        raise HTTPException(status_code=503, detail=f"APPROVAL_REVOKE_FAILED: {e.detail}; retry.")
+    return ApprovalRevokeResponse(card_id=card_id, revoked_count=res.revoked_count,
+                                  consumed_before_revoke=res.consumed_count, consumed_at=res.consumed_at)
 
 
 # RELEASE-STAGE-OUTCOME (FD-4DT): the workflow marks pipeline_executions/{trace}.stages.release PAUSED_FOR_APPROVAL
@@ -699,6 +755,12 @@ def _decide(approval_id: str, record: Dict[str, Any], req: ApprovalDecisionReque
     """Runs the side effects of a claimed decision and returns the FINAL fields to write."""
     target_pid = record.get("product_id")
     appr_type = record.get("approval_type", "PR_MERGE")
+    # PRC-07 H2 (b): a platform-action decision (it carries the MCP echo fields) on a card that is not an MCP_ACTION
+    # card (swapped since it was displayed) is refused before anything runs.
+    if appr_type != ApprovalType.MCP_ACTION.value and any(
+            v is not None for v in (req.mcp_action, req.mcp_binding_digest, req.mcp_product_id)):
+        raise HTTPException(status_code=409, detail=(
+            "APPROVAL_CARD_CHANGED: the card changed since it was displayed; reload and decide again."))
     base = {"decided_at": now_iso, "decided_by": admin_email, "decision_reason": req.reason or req.feedback,
             "failure_reason": None, "error_class": None}
     if req.feedback:
@@ -1038,14 +1100,50 @@ def _decide_mcp_action(approval_id: str, record: Dict[str, Any], req: ApprovalDe
     binding = destructive_actions.clean_mcp_binding(action, record.get("mcp_binding"))
     shown_digest = destructive_actions.binding_digest(binding) if binding is not None else None
     seen = req.mcp_binding_digest if isinstance(req.mcp_binding_digest, str) and req.mcp_binding_digest else None
-    if req.mcp_action != action or seen != shown_digest:
+    # PRC-07 H2 (a): the decision also names the workload the card showed (the list view's product_id: the stored
+    # value when it is a string, else ""). A missing echo (a dashboard tab from before PRC-07) is a mismatch too.
+    pid = record.get("product_id")
+    shown_pid = pid if isinstance(pid, str) else ""
+    if req.mcp_action != action or seen != shown_digest or not isinstance(req.mcp_product_id, str) \
+            or req.mcp_product_id != shown_pid:
         raise HTTPException(status_code=409, detail=(
             "APPROVAL_CARD_CHANGED: the card changed since it was displayed; reload and decide again."))
     if req.decision == ApprovalStatus.REJECTED:
-        return {**base, "status": "REJECTED", "decision_reason": req.reason or f"{action} rejected; nothing minted."}
+        # PRC-07 §2.2: before the card is rejected, every unused approval for exactly these arguments is voided (guard
+        # database; the voids commit first, the card is written REJECTED after). The outcome is always appended to the
+        # decision text. Guard database missing or any Firestore error: 503 APPROVAL_REVOKE_FAILED (the 5xx path of
+        # decide_approval_request releases the card to its decidable status; a retry is idempotent).
+        prefix = req.reason or f"{action} rejected."
+        if binding is None or not (isinstance(pid, str) and pid):
+            return {**base, "status": "REJECTED",
+                    "decision_reason": f"{prefix} | arguments invalid: no approvals could be matched or revoked."}
+        # Code RT M-1: the same identity rules as the direct revoke; `voided_by` is the session's verified email,
+        # never the "admin-console" default of decide_approval_request.
+        if principal_type(request) != PRINCIPAL_USER:
+            raise HTTPException(status_code=403, detail=(
+                "APPROVAL_NOT_HUMAN: rejecting a platform action needs a human session (IAP or sign-in); nothing "
+                "rejected."))
+        email = getattr(request.state, "user_email", None)
+        if not isinstance(email, str) or not email.strip():
+            raise HTTPException(status_code=401, detail=(
+                "APPROVAL_NOT_HUMAN: no verified email on this session; nothing rejected."))
+        try:
+            revoked = destructive_actions.revoke_mcp_approvals(
+                action, pid, shown_digest, approval_id, admin=email.strip().lower(),
+                now=datetime.fromisoformat(now_iso))
+        except destructive_actions.RevokeFailed as e:
+            logger.error(f"PRC-07: card {approval_id} not rejected, its approvals could not be revoked: {e.detail} "
+                         f"({e.revoked} voided before the failure)")
+            raise HTTPException(status_code=503, detail=(
+                f"APPROVAL_REVOKE_FAILED: {e.detail}; the card was not rejected, retry."))
+        outcome = f"{revoked.revoked_count} approval(s) for exactly these arguments revoked."
+        if revoked.consumed_count > 0:
+            outcome += (f" An approval for these arguments was already used at "
+                        f"{revoked.consumed_at or 'an unknown time'}: the action may have run.")
+        return {**base, "status": "REJECTED", "decision_reason": f"{prefix} | {outcome}",
+                "mcp_revoked_count": revoked.revoked_count, "mcp_consumed_before_reject": revoked.consumed_count}
     if req.decision != ApprovalStatus.APPROVED:
         raise HTTPException(status_code=400, detail="A platform action approval is APPROVED or REJECTED.")
-    pid = record.get("product_id")
     if not (isinstance(pid, str) and pid) or pid in PLATFORM_PSEUDO_WORKLOADS or binding is None \
             or record.get("mcp_binding_digest") != shown_digest:
         raise HTTPException(status_code=409, detail="APPROVAL_CARD_MALFORMED: the card's action, workload or binding is invalid.")

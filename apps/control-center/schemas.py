@@ -773,6 +773,13 @@ class ApprovalRequestRecord(BaseModel):
         "never stored on the card"))
     mcp_approval_status: Optional[str] = Field(default=None, description="Status of the minted approval (administrators)")
     mcp_approval_expires_at: Optional[str] = Field(default=None, description="Expiry of the minted approval")
+    mcp_approval_consumed_at: Optional[str] = Field(default=None, description=(
+        "When the minted approval was used (administrators; the action may have run)"))
+    # PRC-07: what rejecting this card revoked (counts only; approval ids never go on the default-database card).
+    mcp_revoked_count: Optional[int] = Field(default=None, description=(
+        "Unused approvals for exactly these arguments voided when this card was rejected"))
+    mcp_consumed_before_reject: Optional[int] = Field(default=None, description=(
+        "Approvals for these arguments already used before the reject (the action may have run)"))
 
 
 class ApprovalDecisionRequest(BaseModel):
@@ -785,6 +792,16 @@ class ApprovalDecisionRequest(BaseModel):
     # (409 APPROVAL_CARD_CHANGED) when the card changed since it was displayed.
     mcp_action: Optional[str] = None
     mcp_binding_digest: Optional[str] = None
+    # PRC-07 H2: the workload the card showed; a different (or missing) one is refused 409 APPROVAL_CARD_CHANGED.
+    mcp_product_id: Optional[str] = None
+
+
+class ApprovalRevokeResponse(BaseModel):
+    """PRC-07 §2.1: the answer of POST /api/approvals/{card_id}/revoke."""
+    card_id: str
+    revoked_count: int = Field(description="Unused approvals of this card voided now")
+    consumed_before_revoke: int = Field(description="Approvals of this card already used (the action may have run)")
+    consumed_at: Optional[str] = Field(default=None, description="When the latest of those was used")
 
 
 class EmergencyStopRequest(BaseModel):

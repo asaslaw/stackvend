@@ -11,6 +11,7 @@ The C901 ratchet (FD-85, docs/planning/code-readability-plan.md section 2) and t
 
 import hermetic_guard  # noqa: F401,E402  (must stay the first import: tests/hermetic_guard.py)
 
+import ast
 import importlib.util
 import json
 import os
@@ -191,6 +192,9 @@ def _run_main(monkeypatch, tmp_path, findings, baseline, doc=None, update=False)
         return types.SimpleNamespace(stdout="x.py\0" if cmd[0] == "git" else json.dumps(findings))
 
     monkeypatch.setattr(ratchet.subprocess, "run", fake_run)
+    # FD-162: the tracked-file checks have their own tests (canned `git ls-files -s` below, a scratch repository for
+    # --list-files); here the file list is given. raising=False: the same fixture also runs on the pre-FD-162 script.
+    monkeypatch.setattr(ratchet, "tracked_py_files", lambda: ["x.py"], raising=False)
     monkeypatch.setattr(ratchet.sys, "argv", ["ruff_ratchet.py", "--baseline", str(base), *(["--update"] if update
                                                                                             else [])])
     monkeypatch.setattr(ratchet, "ROOT", str(tmp_path))
@@ -310,8 +314,16 @@ def _complex_source(name, branches=16, noqa=False):
     return f"def {name}(x):{'  # noqa: C901' if noqa else ''}\n{body}    return -1\n"
 
 
+def _ls_files_stdout(cmd, modes):
+    """What `git ls-files` prints for ``modes`` ({path: mode}): the index format for `-s`, plain names otherwise."""
+    if "-s" in cmd:
+        return "".join(f"{mode} {'0' * 40} 0\t{rel}\0" for rel, mode in sorted(modes.items()))
+    return "".join(f"{rel}\0" for rel in sorted(modes))
+
+
 def _run_main_real_ruff(monkeypatch, tmp_path, ruff, files, baseline):
-    """main() with the real ruff over ``files`` (written under tmp_path): only `git ls-files` is canned."""
+    """main() with the real ruff over ``files`` (written under tmp_path): only `git ls-files` is canned (FD-162: in the
+    index format for `git ls-files -s`, plain names for the bytecode check's `git ls-files -z`)."""
     for rel, source in files.items():
         _write(tmp_path, source, name=rel)
     base = tmp_path / "baseline.json"
@@ -320,7 +332,8 @@ def _run_main_real_ruff(monkeypatch, tmp_path, ruff, files, baseline):
 
     def fake_run(cmd, **kwargs):
         if cmd[0] == "git":
-            return types.SimpleNamespace(stdout="".join(f"{rel}\0" for rel in sorted(files)))
+            return types.SimpleNamespace(stdout=_ls_files_stdout(cmd, {rel: "100644" for rel in files}),
+                                         returncode=0)
         return real_run(cmd, **kwargs)
 
     monkeypatch.setattr(ratchet.subprocess, "run", fake_run)
@@ -548,3 +561,427 @@ def test_guard_refuses_a_base_that_is_not_a_commit(monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["allowlist_guard.py", "--base", "0000000000000000000000000000000000000bad"])
     assert guard.main() == 2
     assert "BASE_NOT_FOUND" in capsys.readouterr().out
+
+
+# ------------------------------------------------------------------------------------------------ FD-162: CI hardening
+# docs/implemented/fd162-ci-hardening-plan.md section 2: the ratchet's file list and ruff call, the guard's base reads,
+# the known-leaks file's data-only shape and the lint job's isolated Python.
+def test_ruff_option_shaped_filename_is_linted_as_a_path(monkeypatch, tmp_path, capsys):
+    """FD-162 test 1 (L1): a tracked file named like a ruff option goes after `--`: it cannot redirect ruff's JSON to a
+    file (which emptied stdout, read as zero findings) and another file's finding is still reported."""
+    ruff = _pinned_ruff_or_skip()
+    files = {"a.py": "x = undefined_name\n", "--output-file=x.py": "y = 1\n"}
+    assert _run_main_real_ruff(monkeypatch, tmp_path, ruff, files, {}) == 1
+    assert "+ a.py|F821|undefined_name" in capsys.readouterr().out
+    assert not (tmp_path / "x.py").exists()
+
+
+def test_ruff_output_file_variable_is_ignored(monkeypatch, tmp_path, capsys):
+    """FD-162 test 2: RUFF_OUTPUT_FILE (which `--` does not stop) is removed from ruff's environment."""
+    ruff = _pinned_ruff_or_skip()
+    redirected = tmp_path / "redirected.json"
+    monkeypatch.setenv("RUFF_OUTPUT_FILE", str(redirected))
+    assert _run_main_real_ruff(monkeypatch, tmp_path, ruff, {"a.py": "x = undefined_name\n"}, {}) == 1
+    assert "+ a.py|F821|undefined_name" in capsys.readouterr().out
+    assert not redirected.exists()
+
+
+def _run_main_canned(monkeypatch, tmp_path, modes, ruff_out="[]"):
+    """main() with `git ls-files` answering ``modes`` ({path: index mode}, each written under tmp_path as a regular
+    file) and ruff printing ``ruff_out``. Returns (exit code, [(argv, kwargs) of every subprocess call])."""
+    for rel in modes:
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        _write(tmp_path, "x = 1\n", name=rel)
+    base = tmp_path / "baseline.json"
+    base.write_text(json.dumps(_baseline_doc({})), encoding="utf-8")
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((list(cmd), kwargs))
+        out = _ls_files_stdout(cmd, modes) if cmd[0] == "git" else ruff_out
+        return types.SimpleNamespace(stdout=out, returncode=0)
+
+    monkeypatch.setattr(ratchet.subprocess, "run", fake_run)
+    monkeypatch.setattr(ratchet.sys, "argv", ["ruff_ratchet.py", "--ruff", "fake-ruff", "--baseline", str(base)])
+    monkeypatch.setattr(ratchet, "ROOT", str(tmp_path))
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    return ratchet.main(), calls
+
+
+def _ruff_calls(calls):
+    return [c for c in calls if c[0][0] == "fake-ruff"]
+
+
+def test_ruff_printing_nothing_fails_closed(monkeypatch, tmp_path, capsys):
+    """FD-162 test 3: ruff's JSON is never empty (`[]` for no findings), so empty stdout is an error, not zero."""
+    rc, _calls = _run_main_canned(monkeypatch, tmp_path, {"a.py": "100644"}, ruff_out="")
+    assert rc == 2
+    assert "RUFF_NO_OUTPUT" in capsys.readouterr().err
+
+
+def test_no_tracked_files_fails_closed(monkeypatch, tmp_path, capsys):
+    """FD-162 test 3: ruff given no paths would lint `.` (untracked files too); an empty list is an error."""
+    rc, calls = _run_main_canned(monkeypatch, tmp_path, {})
+    assert rc == 2
+    assert "NO_TRACKED_FILES" in capsys.readouterr().err
+    assert _ruff_calls(calls) == []
+
+
+@pytest.mark.parametrize("mode", ["120000", "160000"], ids=["symlink", "submodule"])
+def test_tracked_py_that_is_not_a_regular_file_fails_closed(monkeypatch, tmp_path, capsys, mode):
+    """FD-162 test 3: a symlink or submodule entry named *.py is refused (ruff and py_compile would follow it)."""
+    rc, calls = _run_main_canned(monkeypatch, tmp_path, {"a.py": "100644", "link.py": mode})
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "TRACKED_PY_NOT_REGULAR" in err and "link.py" in err
+    assert _ruff_calls(calls) == []
+
+
+def test_tracked_py_regular_in_the_index_but_a_symlink_on_disk_fails_closed(monkeypatch, tmp_path, capsys):
+    """FD-162 review: the index says 100644 but the work tree holds a symlink (lstat): refused."""
+    os.symlink("a.py", tmp_path / "link.py")
+    rc, calls = _run_main_canned(monkeypatch, tmp_path, {"a.py": "100644", "link.py": "100644"})
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "TRACKED_PY_NOT_REGULAR" in err and "link.py" in err
+    assert _ruff_calls(calls) == []
+
+
+def test_failing_git_ls_files_is_a_typed_refusal(monkeypatch, tmp_path, capsys):
+    """FD-162 review (invariant 8): a failing `git ls-files` is RatchetError GIT_LS_FILES_FAILED, exit 2, not a
+    traceback."""
+    base = tmp_path / "baseline.json"
+    base.write_text(json.dumps(_baseline_doc({})), encoding="utf-8")
+
+    def fake_run(cmd, **kwargs):
+        result = subprocess.CompletedProcess(cmd, 128, "", "fatal: not a git repository")
+        if kwargs.get("check"):
+            result.check_returncode()
+        return result
+
+    monkeypatch.setattr(ratchet.subprocess, "run", fake_run)
+    monkeypatch.setattr(ratchet.sys, "argv", ["ruff_ratchet.py", "--ruff", "fake-ruff", "--baseline", str(base)])
+    monkeypatch.setattr(ratchet, "ROOT", str(tmp_path))
+    assert ratchet.main() == 2
+    assert "GIT_LS_FILES_FAILED" in capsys.readouterr().err
+
+
+def test_regular_files_reach_ruff_after_end_of_options_without_ruff_variables(monkeypatch, tmp_path, capsys):
+    """FD-162 test 3 (negative test): regular entries and canned `[]` pass; ruff's argv ends `--` then the files, and
+    its environment holds no RUFF_* variable (the rest of the environment is kept)."""
+    monkeypatch.setenv("RUFF_OUTPUT_FILE", str(tmp_path / "redirected.json"))
+    monkeypatch.setenv("RUFF_NO_CACHE", "false")
+    rc, calls = _run_main_canned(monkeypatch, tmp_path, {"a.py": "100644", "pkg/b.py": "100755"})
+    assert rc == 0
+    assert "new 0" in capsys.readouterr().out
+    [(argv, kwargs)] = _ruff_calls(calls)
+    end = argv.index("--")
+    assert argv[end + 1:] == ["a.py", "pkg/b.py"]
+    assert all(arg.startswith("-") or argv[i - 1].startswith("-") for i, arg in enumerate(argv[2:end], 2)), argv
+    env = kwargs.get("env")
+    assert env is not None and not [k for k in env if k.startswith("RUFF_")], env
+    assert env["PATH"] == os.environ["PATH"]
+
+
+def _scratch_env():
+    """git for the scratch repositories below: no user or system configuration (no signing, no excludes file)."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="t",
+               GIT_AUTHOR_EMAIL="t@example.invalid", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+    return env
+
+
+def _sgit(repo, *args):
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, env=_scratch_env(),
+                          timeout=60).stdout.decode()
+
+
+def _scratch_files(repo, files):
+    """Write ``files`` under ``repo``: {path: str | bytes} for a file, {path: ("link", target)} for a symlink."""
+    for rel, content in files.items():
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(content, tuple):
+            os.symlink(content[1], path)
+        else:
+            path.write_bytes(content.encode() if isinstance(content, str) else content)
+
+
+def _scratch_repo(tmp_path, files):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _sgit(repo, "init", "-q")
+    _scratch_files(repo, files)
+    _sgit(repo, "add", "-f", "-A")
+    return repo
+
+
+def _list_files(monkeypatch, capsysbinary, repo):
+    monkeypatch.setattr(ratchet, "ROOT", str(repo))
+    monkeypatch.setattr(ratchet.sys, "argv", ["ruff_ratchet.py", "--list-files"])
+    rc = ratchet.main()
+    captured = capsysbinary.readouterr()
+    return rc, captured.out, captured.err.decode()
+
+
+def test_list_files_prints_the_regular_py_files(monkeypatch, tmp_path, capsysbinary):
+    """FD-162 test 4: --list-files prints the tracked regular .py files, NUL-separated (the py_compile step's input)."""
+    repo = _scratch_repo(tmp_path, {"a.py": "x = 1\n", "pkg/b.py": "y = 2\n", "README.md": "r\n"})
+    assert _list_files(monkeypatch, capsysbinary, repo) == (0, b"a.py\0pkg/b.py\0", "")
+
+
+@pytest.mark.parametrize("files, code", [
+    pytest.param({"a.py": "x = 1\n", "leak.py": ("link", "a.py")}, "TRACKED_PY_NOT_REGULAR", id="symlink"),
+    pytest.param({"a.py": "x = 1\n", "__pycache__/x.txt": "t\n"}, "TRACKED_BYTECODE", id="pycache-any-file"),
+    pytest.param({"a.py": "x = 1\n", "tests/__pycache__/x.cpython-312.pyc": b"\0"}, "TRACKED_BYTECODE",
+                 id="pycache"),
+    pytest.param({"a.py": "x = 1\n", "x.pyc": b"\0"}, "TRACKED_BYTECODE", id="root-pyc"),
+    pytest.param({"a.py": "x = 1\n", "tests/__PYCACHE__/x.cpython-312.PYC": b"\0"}, "TRACKED_BYTECODE",
+                 id="mixed-case"),
+])
+def test_list_files_refuses_links_and_bytecode(monkeypatch, tmp_path, capsysbinary, files, code):
+    """FD-162 test 4: a tracked .py symlink or any tracked bytecode: exit 2, nothing printed."""
+    repo = _scratch_repo(tmp_path, files)
+    rc, out, err = _list_files(monkeypatch, capsysbinary, repo)
+    assert (rc, out) == (2, b"")
+    assert code in err
+
+
+def test_list_files_refuses_a_path_resolving_outside_the_repository(monkeypatch, tmp_path, capsysbinary):
+    """FD-162 test 4: a path that resolves outside the checkout (a symlinked directory earlier in the path, possible
+    on a case-insensitive file system) is refused; simulated through os.path.realpath."""
+    repo = _scratch_repo(tmp_path, {"a.py": "x = 1\n", "sub/b.py": "y = 2\n"})
+    real = os.path.realpath
+    monkeypatch.setattr(ratchet.os.path, "realpath",
+                        lambda p, **kw: "/outside/b.py" if str(p).endswith("sub/b.py") else real(p, **kw))
+    rc, out, err = _list_files(monkeypatch, capsysbinary, repo)
+    assert (rc, out) == (2, b"")
+    assert "TRACKED_PY_NOT_REGULAR" in err and "sub/b.py" in err
+
+
+# ------------------------------------------------------------------------------------------------ FD-162: guard reads
+LEAKS_TODAY = open(os.path.join(REPO, "tests", "hermetic_known_leaks.py"), "rb").read()
+LINT_DOC = _doc(LISTED)
+
+
+def _guard_repo(tmp_path, base_files, head_files=None):
+    """A scratch repository with one commit holding ``base_files`` (see _scratch_files; a "dir/x" key makes "dir" a
+    directory), then a work tree holding ``head_files`` (default: both guarded files as in LINT_DOC / LEAKS_TODAY)."""
+    repo = _scratch_repo(tmp_path, base_files)
+    _sgit(repo, "commit", "-q", "-m", "base")
+    for top in {repo / rel.split("/")[0] for rel in base_files}:
+        if top.is_dir() and not top.is_symlink():
+            shutil.rmtree(top)
+        else:
+            top.unlink()
+    _scratch_files(repo, {guard.LINT: LINT_DOC, guard.LEAKS: LEAKS_TODAY} if head_files is None else head_files)
+    return repo
+
+
+def _guard_main(monkeypatch, repo, *argv):
+    monkeypatch.setattr(guard, "ROOT", str(repo))
+    monkeypatch.setattr(sys, "argv", ["allowlist_guard.py", *argv])
+    return guard.main()
+
+
+BOTH = {guard.LINT: LINT_DOC, guard.LEAKS: LEAKS_TODAY}
+
+
+def test_guard_base_shaped_like_an_option_is_not_found(monkeypatch, tmp_path, capsys):
+    """FD-162 test 5 (regression check): a --base that git would read as an option writes nothing, exit 2."""
+    repo = _guard_repo(tmp_path, BOTH)
+    leak = tmp_path / "leak"
+    assert _guard_main(monkeypatch, repo, f"--base=--output={leak}") == 2
+    assert "BASE_NOT_FOUND" in capsys.readouterr().out
+    assert not leak.exists() and not list(tmp_path.glob("leak*"))
+
+
+def test_guard_unchanged_files_pass_and_later_reads_use_the_sha(monkeypatch, tmp_path, capsys):
+    """FD-162 test 5 (negative test): base with both files, unchanged head: exit 0; the git calls after the base is
+    resolved name the commit's SHA, never the ref the caller passed."""
+    repo = _guard_repo(tmp_path, BOTH)
+    sha = _sgit(repo, "rev-parse", "HEAD").strip()
+    real_run, calls = subprocess.run, []
+
+    def recording_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(guard.subprocess, "run", recording_run)
+    assert _guard_main(monkeypatch, repo, "--base", "HEAD") == 0
+    assert "allow-lists OK" in capsys.readouterr().out
+    [rev_parse] = [c for c in calls if "rev-parse" in c]
+    assert rev_parse[rev_parse.index("--end-of-options") + 1] == "HEAD^{commit}", rev_parse
+    later = [c for c in calls if "rev-parse" not in c]
+    assert later and all("HEAD" not in arg for c in later for arg in c), later
+    assert any(sha in c for c in later)
+
+
+def test_guard_base_without_a_guarded_file_fails_closed(monkeypatch, tmp_path, capsys):
+    """FD-162 test 5: a base lacking the lint baseline was read as "first introduction" (every check skipped)."""
+    repo = _guard_repo(tmp_path, {guard.LEAKS: LEAKS_TODAY})
+    assert _guard_main(monkeypatch, repo, "--base", "HEAD") == 2
+    assert "BASE_FILE_MISSING" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("base_files", [
+    pytest.param({guard.LINT: LINT_DOC, guard.LEAKS: ("link", "elsewhere.py")}, id="leaks-symlink"),
+    pytest.param({guard.LINT + "/inner": LINT_DOC, guard.LEAKS: LEAKS_TODAY}, id="lint-directory"),
+])
+def test_guard_base_entry_that_is_not_a_regular_blob_fails_closed(monkeypatch, tmp_path, capsys, base_files):
+    """FD-162 test 5: at the base, a guarded path that is a symlink or a directory is refused."""
+    repo = _guard_repo(tmp_path, base_files)
+    assert _guard_main(monkeypatch, repo, "--base", "HEAD") == 2
+    assert "BASE_READ_FAILED" in capsys.readouterr().out
+
+
+def _guard_with_faked_git(monkeypatch, tmp_path, subcommand, answer):
+    repo = _guard_repo(tmp_path, BOTH)
+    real_run = subprocess.run
+
+    def fake_run(cmd, **kwargs):
+        if cmd[:2] == ["git", subcommand]:
+            return answer(real_run(cmd, **kwargs))
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(guard.subprocess, "run", fake_run)
+    return _guard_main(monkeypatch, repo, "--base", "HEAD")
+
+
+def test_guard_ls_tree_entry_for_another_path_fails_closed(monkeypatch, tmp_path, capsys):
+    """FD-162 test 5: the base entry must be exactly the requested path."""
+    def other_path(real):
+        meta = real.stdout.split(b"\t", 1)[0]
+        return subprocess.CompletedProcess(real.args, 0, meta + b"\t.github/other.json\0", b"")
+
+    assert _guard_with_faked_git(monkeypatch, tmp_path, "ls-tree", other_path) == 2
+    assert "BASE_READ_FAILED" in capsys.readouterr().out
+
+
+def test_guard_failing_ls_tree_fails_closed(monkeypatch, tmp_path, capsys):
+    """FD-162 review: a failing ls-tree is BASE_READ_FAILED, never "first introduction"."""
+    def failing(real):
+        return subprocess.CompletedProcess(real.args, 128, b"", b"fatal: simulated")
+
+    assert _guard_with_faked_git(monkeypatch, tmp_path, "ls-tree", failing) == 2
+    assert "BASE_READ_FAILED" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("lint", [b"\xff\xfe not UTF-8", b"not json", b"[]"],
+                         ids=["non-utf8", "not-json", "not-object"])
+def test_guard_unreadable_base_lint_baseline_is_a_typed_refusal(monkeypatch, tmp_path, capsys, lint):
+    """FD-162 review (invariant 8): a base lint baseline that is not a UTF-8 JSON object is BASE_READ_FAILED, exit 2."""
+    repo = _guard_repo(tmp_path, {guard.LINT: lint, guard.LEAKS: LEAKS_TODAY})
+    assert _guard_main(monkeypatch, repo, "--base", "HEAD") == 2
+    assert "BASE_READ_FAILED" in capsys.readouterr().out
+
+
+def test_guard_base_known_leaks_must_be_data_only(monkeypatch, tmp_path, capsys):
+    """FD-162 review: the base version of the known-leaks file is checked as data only too."""
+    repo = _guard_repo(tmp_path, {guard.LINT: LINT_DOC, guard.LEAKS: LEAKS_TODAY + b"\nOTHER = 1\n"})
+    assert _guard_main(monkeypatch, repo, "--base", "HEAD") == 2
+    assert "LEAKS_NOT_DATA_ONLY" in capsys.readouterr().out
+
+
+def test_guard_failing_cat_file_fails_closed(monkeypatch, tmp_path, capsys):
+    """FD-162 test 5: a base read that fails is an error, never "first introduction"."""
+    def failing(real):
+        return subprocess.CompletedProcess(real.args, 128, b"", b"fatal: simulated")
+
+    assert _guard_with_faked_git(monkeypatch, tmp_path, "cat-file", failing) == 2
+    assert "BASE_READ_FAILED" in capsys.readouterr().out
+
+
+# ------------------------------------------------------------------------------------------------ FD-162: known leaks
+_FROZENSET_END = LEAKS_TODAY.rindex(b"\n})")
+# UTF-7, written by hand: +AAo- is a newline, +AFs- and +AF0- are [ and ]. Python (coding line honoured) runs
+# `KNOWN_LEAKS['x::t'] = 1` after PREAMBLE_EXEMPT; a UTF-8 reading sees one comment.
+_UTF7_PAYLOAD = b"  #+AAo-KNOWN_LEAKS+AFs-'x::t'+AF0- = 1+AAo-"
+_UTF7_HEAD = b"# coding: utf-7\n" + LEAKS_TODAY.rstrip(b"\n") + _UTF7_PAYLOAD + b"\n"
+# A bare CR first: tokenize.detect_encoding splits on \n only (reports utf-8), Python reads the cookie on line 2.
+_CR_HIDDEN = b'# coding: utf-7\n"""d"""\nKNOWN_LEAKS = {}' + _UTF7_PAYLOAD + b"\n"
+
+
+@pytest.mark.parametrize("head", [
+    pytest.param(LEAKS_TODAY + b"\nKNOWN_LEAKS['x::t'] = {'expires': '2099-01-01'}\n", id="subscript"),
+    pytest.param(LEAKS_TODAY + b"\nKNOWN_LEAKS: dict = {**KNOWN_LEAKS, 'x::t': {}}\n", id="annotated"),
+    pytest.param(LEAKS_TODAY.replace(b"KNOWN_LEAKS = {", b"KNOWN_LEAKS: dict = {", 1), id="annotated-literal"),
+    pytest.param(LEAKS_TODAY + b"\nOTHER = 1\n", id="non-guarded-name"),
+    pytest.param(LEAKS_TODAY + b"\nFIRESTORE_ALLOWANCE |= {'tests/test_x.py': 99}\n", id="augmented"),
+    pytest.param(LEAKS_TODAY + b"\nif True:\n    PREAMBLE_EXEMPT = PREAMBLE_EXEMPT | {'tests/test_x.py'}\n",
+                 id="inside-if"),
+    pytest.param(LEAKS_TODAY + b"\nKNOWN_LEAKS = {}\n", id="repeated-name"),
+    pytest.param(LEAKS_TODAY.replace(b"KNOWN_LEAKS = {", b"KNOWN_LEAKS = {**__import__('os').environ, ", 1),
+                 id="non-literal"),
+    pytest.param(LEAKS_TODAY[:_FROZENSET_END] + b"\n}, key=None)" + LEAKS_TODAY[_FROZENSET_END + 3:],
+                 id="frozenset-keyword"),
+    pytest.param(LEAKS_TODAY[:_FROZENSET_END] + b"\n}, ())" + LEAKS_TODAY[_FROZENSET_END + 3:],
+                 id="frozenset-two-arguments"),
+    pytest.param(b"0\n" + LEAKS_TODAY, id="non-string-first-expression"),
+    pytest.param(_UTF7_HEAD, id="utf-7"),
+    pytest.param(b"\r" + _CR_HIDDEN, id="cr-then-utf-7"),
+    pytest.param(b" \r" + _CR_HIDDEN, id="space-cr-then-utf-7"),
+    pytest.param(b"\x0c\r" + _CR_HIDDEN, id="formfeed-cr-then-utf-7"),
+    # Code review confirm: the hidden text is an extra entry inside a literal, so the bytes' tree is itself data only
+    # ({"a.py": 1, "g.py": 9}); only the bytes-tree == UTF-8-tree check refuses it.
+    pytest.param(b'\r# coding: utf-7\nFIRESTORE_ALLOWANCE = {"a.py": 1,  #+AAo- "g.py": 9,\n}\n',
+                 id="cr-utf-7-literal-entry"),
+    pytest.param(b"# coding: utf8\n" + LEAKS_TODAY, id="utf8-spelling"),
+    pytest.param(b"\xef\xbb\xbf" + LEAKS_TODAY, id="utf-8-sig"),
+])
+def test_guard_known_leaks_must_be_data_only(monkeypatch, tmp_path, capsys, head):
+    """FD-162 test 6: conftest.py executes the whole known-leaks file, so anything the guard does not parse as data
+    (another statement shape, a repeated name, a non-literal value, another encoding) is refused, exit 2."""
+    repo = _guard_repo(tmp_path, BOTH, {guard.LINT: LINT_DOC, guard.LEAKS: head})
+    assert _guard_main(monkeypatch, repo, "--base", "HEAD") == 2
+    assert "LEAKS_NOT_DATA_ONLY" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("head", [_UTF7_HEAD, b"\r" + _CR_HIDDEN, b" \r" + _CR_HIDDEN, b"\x0c\r" + _CR_HIDDEN],
+                         ids=["utf-7", "cr", "space-cr", "formfeed-cr"])
+def test_hidden_assignment_premise(tmp_path, head):
+    """The premise of the encoding cases above: importing the file (as conftest.py does) yields the hidden key, while
+    the UTF-8 reading has no subscript and passes the data-only statement check, so only the encoding checks refuse
+    these heads."""
+    path = tmp_path / "hermetic_known_leaks_probe.py"
+    path.write_bytes(head)
+    spec = importlib.util.spec_from_file_location("hermetic_known_leaks_probe", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.KNOWN_LEAKS.get("x::t") == 1
+    utf8_tree = ast.parse(head.decode("utf-8"))
+    assert not [n for n in ast.walk(utf8_tree) if isinstance(n, ast.Subscript)]
+    guard._check_data_only(utf8_tree)  # does not raise
+
+
+def test_known_leaks_source_accepts_today_s_file():
+    """FD-162 test 6 (negative test): today's file is UTF-8 data only (docstring + four assignments)."""
+    text = guard.leaks_source(LEAKS_TODAY)
+    assert text == LEAKS_TODAY.decode("utf-8")
+    assert guard.leaks_problems(text, text) == []
+
+
+# ------------------------------------------------------------------------------------------------ FD-162: ci.yml
+def _lint_steps():
+    import yaml
+
+    with open(os.path.join(REPO, ".github", "workflows", "ci.yml"), encoding="utf-8") as fh:
+        return yaml.safe_load(fh)["jobs"]["lint"]["steps"]
+
+
+def test_lint_job_runs_python_isolated_from_the_checkout():
+    """FD-162 test 7 (security review S1): `python -m x` from the checkout root runs a tracked root x.py; every
+    Python call of the lint job is isolated (-I), py_compile's file list comes from --list-files and ends options."""
+    steps = _lint_steps()
+    lines = [ln.strip() for s in steps for ln in s.get("run", "").splitlines() if ln.strip()]
+    python = [ln for ln in lines if ln.startswith("python")]
+    assert len(python) >= 4 and all(ln.startswith("python -I ") for ln in python), python
+    scripts = [ln for ln in python if ".github/scripts/" in ln]
+    assert len(scripts) == 3 and all(ln.startswith("python -I -B .github/scripts/") for ln in scripts), scripts
+    [listing] = [ln for ln in lines if "--list-files" in ln]
+    assert listing == 'python -I -B .github/scripts/ruff_ratchet.py --list-files > "$RUNNER_TEMP/py-files"'
+    [compile_line] = [ln for ln in lines if "py_compile" in ln]
+    assert compile_line.startswith('xargs -0 -a "$RUNNER_TEMP/py-files" python -I ')
+    assert compile_line.endswith(" -m py_compile --")
+    assert ' -X pycache_prefix="$RUNNER_TEMP/pyc" ' in compile_line
+    assert not [s for s in steps if "PYTHONPYCACHEPREFIX" in json.dumps(s)]

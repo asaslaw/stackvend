@@ -19,6 +19,30 @@ Changes that are not released yet are listed under `## [Unreleased]`, directly a
 
 ## [Unreleased]
 
+## [0.9.1-preview.4] - 2026-11-28
+
+Rejecting a platform-action card now revokes the approval already issued, CI lint checks harden against the code they check, and the README's update and release-cadence sections are corrected.
+
+**requires apply.sh: no**
+
+**Upgrading:** no platform Terraform change. On `0.9.1-preview.2` or `0.9.1-preview.3`, **Update StackVend** (Settings ▸ Upgrades) installs this release: it rebuilds every service and job from the signed release tag and moves them to the new version. By default an administrator then approves the build in the Google Cloud console (Cloud Build ▸ History) within 60 minutes; approve only the build whose `_REQUEST_ID` substitution matches your request. New workload runs are refused until the update ends (runs already started continue). Without the button, run `PROJECT_ID=<id> bash scripts/upgrade.sh v0.9.1-preview.4` from the checkout you installed from. Reload any open Approvals tab after the update.
+
+On `0.9.0-preview` or `0.9.1-preview.1` the button cannot install it (`TAG_UNRESOLVED`), and this release needs `0.9.1-preview.2`'s platform Terraform. Follow the **Upgrading** instructions of the `0.9.1-preview.2` section below (start no workload, check the tag, run `upgrade.sh`) with `v0.9.1-preview.4` in place of `v0.9.1-preview.2`; there `PROJECT_ID=<id> bash scripts/upgrade.sh v0.9.1-preview.4` runs `apply.sh apply` and then `deploy-services.sh --all-jobs`. Its Security notes (first-run sign-in client, upstream sync) apply to you too.
+
+### Security
+- **Rejecting a platform-action card now revokes the approval already issued.** Before, an approval an administrator had issued for a tool-server action (`helm_uninstall`, Agent Engine deploy, datastore create) stayed usable for its 15 minutes even after a later card for the same action was rejected. Rejecting a card now first voids every unused approval for exactly the same action, workload and arguments, and the decision says how many were revoked (or that one was already used and the action may have run); a new **Revoke** button on an approved card (`POST /api/approvals/{card_id}/revoke`, administrators only) withdraws the approval issued from it. If the approvals cannot be checked or voided, the reject is refused (`APPROVAL_REVOKE_FAILED`) and the card stays pending. Rejecting a platform-action card now needs a signed-in person, as approving already did (`APPROVAL_NOT_HUMAN`). A decision must also send the card's workload (`mcp_product_id`); one without it is refused (`APPROVAL_CARD_CHANGED`), so reload any Approvals tab opened before the update. Control Center deploy only.
+
+### Changed
+- **CI lint checks harden against the code they check.** The lint job runs Python isolated from the checkout (a file in the repository can no longer stand in for `pip` or `py_compile`), passes file lists after `--`, refuses tracked `.py` symlinks and committed bytecode, ignores `RUFF_*` environment variables and fails when ruff prints nothing; the allow-list guard fails instead of passing when it cannot read the base commit's lists, and requires `tests/hermetic_known_leaks.py` to hold UTF-8 data only. Nothing in how StackVend runs changes.
+
+### Documentation
+- **README, release cadence.** The README no longer says releases come on Tuesdays, at most once a week: there are now at most two a week, at least three full days apart, each shipping when its content is ready and checked; security fixes can still ship on any day.
+- **README, "Updating an installation".** It now starts with the **Update StackVend** button (Settings ▸ Upgrades: **Check again**, **Update StackVend**, then approve the build in Cloud Build ▸ History within 60 minutes), says when the button cannot be used (`NEEDS_APPLY_SH`, installs older than `0.9.1-preview.2`, no upgrader or the update check off) and why not to use **Roll back services** after the first button update, and keeps `upgrade.sh` and the step-by-step commands for the other cases. The step-by-step commands now pass `PROJECT_ID=` to `apply.sh` and `deploy-services.sh`, use `--all-jobs`, and run `apply.sh` only when the release's entry says it requires apply.sh.
+- **Other guides.** Known limitations, the quickstart, the settings reference, audit and roles, and the threat model are updated to match the button and the approval changes.
+
+### Known limitations
+- If your services and jobs were last deployed by the installer, `upgrade.sh` or `deploy-services.sh` (always true for your first button update: from `0.9.1-preview.2`, or from `0.9.1-preview.3` if you installed it with `upgrade.sh`), do not use **Roll back services** after this update: jobs cannot be rolled back yet (`ROLLBACK_UNAVAILABLE`, the result is partial). To go back, run `PROJECT_ID=<id> bash scripts/upgrade.sh <previous tag>` instead.
+
 ## [0.9.1-preview.3] - 2026-11-24
 
 Repository hardening (CI checks and GitHub settings) and corrected documentation. It changes nothing in how StackVend runs. It is the first release that the **Update StackVend** button can install.

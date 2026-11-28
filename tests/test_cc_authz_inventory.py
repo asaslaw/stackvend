@@ -27,7 +27,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, ".."))
 CC = os.path.join(REPO, "apps", "control-center")
 
-EXPECTED_ROUTE_COUNT = 139  # RT14-31 / D4: + POST /api/settings/cc-log-reader/backfill (ADMIN); DELETION-TAG-BANNER: + GET /api/deletion-safety/status (AUTHENTICATED, read-only); CC-NETWORK-POSTURE: + GET /api/settings/network-posture (ADMIN, read-only); SELFUP-B (P3b, CC side): + 6 /api/settings/platform-upgrade routes (ADMIN; writes human); SELFUP-OFF (P3a-OFF): + PUT /api/settings/update-check (ADMIN); FD-7L-F4: + POST /api/settings/runner-identity/mode (ADMIN); SAT-11 (FD-7C P3a + FD-4DA (3)): + 6 Settings > Upgrades routes (ADMIN); GHA-DEPLOY-SWITCH: + PATCH /api/workloads/{product_id}/github-actions-deploy (ADMIN); FD-7L Phase 3: + GET /api/settings/runner-identity, POST .../backfill (ADMIN); FD-4DT: + GET /api/workloads/{product_id}/access (ADMIN); FD-4CI-b-3c: + GET /api/users/access-audit (ADMIN); FD-4CI-b: + PUT /api/settings/vcs-provider (ADMIN); FD-4CV: + GET /api/guide (AUTHENTICATED); lane 18 S2: + POST /api/workloads/{product_id}/sandbox/confirm; lane 18 v3: + 2 Settings routes; +1 L19-11: PATCH /api/workloads/{product_id}/access (ADMIN)
+EXPECTED_ROUTE_COUNT = 140  # PRC-07: + POST /api/approvals/{card_id}/revoke (ADMIN; human ADMIN in-handler); RT14-31 / D4: + POST /api/settings/cc-log-reader/backfill (ADMIN); DELETION-TAG-BANNER: + GET /api/deletion-safety/status (AUTHENTICATED, read-only); CC-NETWORK-POSTURE: + GET /api/settings/network-posture (ADMIN, read-only); SELFUP-B (P3b, CC side): + 6 /api/settings/platform-upgrade routes (ADMIN; writes human); SELFUP-OFF (P3a-OFF): + PUT /api/settings/update-check (ADMIN); FD-7L-F4: + POST /api/settings/runner-identity/mode (ADMIN); SAT-11 (FD-7C P3a + FD-4DA (3)): + 6 Settings > Upgrades routes (ADMIN); GHA-DEPLOY-SWITCH: + PATCH /api/workloads/{product_id}/github-actions-deploy (ADMIN); FD-7L Phase 3: + GET /api/settings/runner-identity, POST .../backfill (ADMIN); FD-4DT: + GET /api/workloads/{product_id}/access (ADMIN); FD-4CI-b-3c: + GET /api/users/access-audit (ADMIN); FD-4CI-b: + PUT /api/settings/vcs-provider (ADMIN); FD-4CV: + GET /api/guide (AUTHENTICATED); lane 18 S2: + POST /api/workloads/{product_id}/sandbox/confirm; lane 18 v3: + 2 Settings routes; +1 L19-11: PATCH /api/workloads/{product_id}/access (ADMIN)
 EXPECTED_NON_API = {
     ("Route", "/openapi.json"),
     ("Route", "/docs"),
@@ -41,6 +41,7 @@ GOLDEN = {
     ("POST", "/api/alerts/billing"): "PUBSUB_PUSH path=/api/alerts/billing",
     ("GET", "/api/approvals"): "SCOPED",
     ("POST", "/api/approvals/{approval_id}/decision"): "APPROVAL param=approval_id manager",
+    ("POST", "/api/approvals/{card_id}/revoke"): "ADMIN",  # PRC-07: revoke an issued MCP action approval (human ADMIN)
     ("POST", "/api/assistant/chat"): "SCOPED",
     ("GET", "/api/build-plans/{trace_id}"): "TRACE param=trace_id collection=build_plans",
     ("GET", "/api/deletion-safety/status"): "AUTHENTICATED",  # DELETION-TAG-BANNER: global banner state, every user

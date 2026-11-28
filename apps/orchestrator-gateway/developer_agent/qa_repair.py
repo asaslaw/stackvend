@@ -761,6 +761,262 @@ def stop_error(plan: "QARepairPlan", product_id: str, feedback: Any, outcome: Op
         stage="qa", diagnostics=diags, details=dict(details, files=futile))
 
 
+@dataclass
+class _PlanAccumulator:
+    """FD-85: what plan_qa_repair accumulates over the findings of one dispatch (the field names are its old local
+    names)."""
+    seeds: List[Diagnostic] = field(default_factory=list)
+    seen: set = field(default_factory=set)
+    crash: bool = False
+    setup: bool = False                     # QA-REPAIR-SETUP-ERROR: a setup-error group was seeded
+    # ... service scope -> the number of its first finding (the group's name)
+    setup_groups: Dict[str, int] = field(default_factory=dict)
+    # QA-REPAIR-ON-IMPORT-FAILURE: only files an import failure offered
+    guard: Dict[str, FrozenSet[str]] = field(default_factory=dict)
+    # QA-REPAIR-CRASH-REQUIREMENTS-GUARD: the ones a crash offered
+    crash_guard: Dict[str, FrozenSet[str]] = field(default_factory=dict)
+    # QA-REPAIR-MISSING-MODULE: the facts, in finding order
+    missing: List[Dict[str, Any]] = field(default_factory=list)
+    # ... and the gatekeeper-written files they made repairable
+    platform_requirements: Dict[str, str] = field(default_factory=dict)
+    # QA-REPAIR-MISSING-MODULE-SETUP: (file, module, status) recorded
+    setup_facts: set = field(default_factory=set)
+    # ... RT F1: service scope -> its first reported value
+    setup_first_fact: Dict[str, Any] = field(default_factory=dict)
+    # ... written_by_requirements_contract, once per file
+    contract_written: Dict[str, bool] = field(default_factory=dict)
+
+
+def _regenerate(reason: str, attempt: Optional[int], sha: Any) -> QARepairPlan:
+    return QARepairPlan(REGENERATE, reason, attempt, sha if isinstance(sha, str) else None)
+
+
+# QA-JUDGE-FILE-MAPPING: a file the platform pins (runtime_pin.py, exact path and content) is not repairable: the
+# next assembly writes the pin again. Every other draft file is repairable exactly as before.
+# SAT-49 (Fable RT F1): a pin is the tested tree's (the platform writes it; it need not be a draft file).
+def _pinned(d: Mapping[str, Any], tree: Mapping[str, Any]) -> bool:
+    path = d.get("file")
+    return isinstance(path, str) and path in tree and is_platform_runtime_pin(path, tree[path])
+
+
+def _on_draft_file(d: Mapping[str, Any], tree: Mapping[str, Any], draft: Mapping[str, Any]) -> bool:
+    return isinstance(d.get("file"), str) and d.get("file") in draft and not _pinned(d, tree)
+
+
+# QA-STOP-RENDER-SOURCES: a finding on a render whose single source is a developer document of the draft is a
+# finding on that document (its repair target); every other finding's target is its own draft file (or none)
+def _target(d: Mapping[str, Any], tree: Mapping[str, Any], draft: Mapping[str, Any]) -> Optional[str]:
+    return d.get("file") if _on_draft_file(d, tree, draft) else render_repair_target(d.get("file"), tree, draft)
+
+
+def _on_draft(d: Mapping[str, Any], tree: Mapping[str, Any], draft: Mapping[str, Any]) -> bool:
+    return _target(d, tree, draft) is not None
+
+
+# QA-JUDGE-FILE-MAPPING: a judge finding on a pinned file also rides along as text when any finding is seeded
+# (no developer path, regeneration included, can change the pin, so it never decides the plan by itself).
+# QA-REPAIR-SETUP-ERROR: a setup error with test-setup targets is seeded like a crash
+def _grouped_seed(d: Mapping[str, Any], tree: Mapping[str, Any], draft: Mapping[str, Any]) -> bool:
+    return ((is_crash_finding(d) and bool(crash_targets(d, draft)))
+            or (is_setup_error(d) and bool(setup_error_targets(d, draft, tree))))
+
+
+def _seed_crash(acc: _PlanAccumulator, n: int, d: Mapping[str, Any], tree: Mapping[str, Any],
+                draft: Mapping[str, Any], attempt: Optional[int], sha: Any) -> Optional[QARepairPlan]:
+    targets = crash_targets(d, draft)
+    if not targets:
+        return _regenerate("CRASH_WITHOUT_TEST_SETUP_FILES", attempt, sha)
+    acc.crash = True
+    try:
+        group = [Diagnostic(tool=SEED_TOOL, code=d.get("code"), severity="error",
+                            error_class=ErrorClass.CODE_DEFECT, file=t, symbol=f"{CRASH_GROUP_PREFIX}{n}",
+                            message=f"QA finding {n} ({d.get('code')}): pytest crashed; this file is part of "
+                                    f"the test setup: see QA TEST OUTPUT finding {n}",
+                            hint=CRASH_SEED_HINT, source=SEED_SOURCE, iteration=attempt or 0)
+                 for t in targets]
+    except Exception:  # noqa: BLE001 - pydantic ValidationError (not expected for CRASH_CODES)
+        return _regenerate("FINDING_INVALID", attempt, sha)
+    for seed in group:
+        if fingerprint(seed) not in acc.seen:
+            acc.seen.add(fingerprint(seed))
+            acc.seeds.append(seed)
+    for t in targets:
+        parts = t.split("/")
+        if parts[-1] == REQUIREMENTS_NAME:
+            service = parts[1] if len(parts) == 3 and parts[0] == "apps" else ""
+            acc.crash_guard[t] = imported_names(tree, service) | QA_TEST_TOOL_NAMES
+
+
+def _seed_setup_error(acc: _PlanAccumulator, n: int, d: Mapping[str, Any], targets: List[str],
+                      tree: Mapping[str, Any], draft: Mapping[str, Any], attempt: Optional[int],
+                      sha: Any) -> Optional[QARepairPlan]:
+    # QA-REPAIR-SETUP-ERROR: one group per service (the first finding of the service names it), over the
+    # service's test setup plus each errored test file; the requirements file under the crash guard
+    acc.setup = True
+    group_n = acc.setup_groups.setdefault(setup_error_scope(d), n)
+    # QA-REPAIR-MISSING-MODULE-SETUP: the runner's typed missing module of the pytest run (its plugin), mapped
+    # only through the closed catalog, exactly as an import failure's (missing_module_of)
+    raw = d.get(MISSING_MODULE_FIELD)
+    setup_reqs = setup_error_requirements_path(d, tree) if raw is not None else None
+    fact = None
+    # RT F1: one fact per service (the runner sends one per run): the scope's first value decides; a later,
+    # different value widens nothing and is recorded as MISSING_MODULE_CONFLICT
+    scope = setup_error_scope(d)
+    conflict = raw is not None and scope in acc.setup_first_fact and acc.setup_first_fact[scope] != raw
+    if raw is not None:
+        acc.setup_first_fact.setdefault(scope, raw)
+    try:
+        if conflict and setup_reqs is not None:
+            fact = {"file": d.get("file") if isinstance(d.get("file"), str) else None,
+                    "module": raw if is_module_name(raw) else None, "status": MODULE_CONFLICT,
+                    "requirement": None, "requirements": None}
+        elif setup_reqs is not None:
+            fact = missing_module_of(d, tree, setup_reqs)
+    except Exception:  # noqa: BLE001 - "never raises": an unreadable fact widens nothing (today's path)
+        fact = None
+    catalog = fact is not None and fact["status"] == MODULE_IN_CATALOG
+    added = frozenset({requirement_name(fact["requirement"])}) if catalog else frozenset()
+    lent = None   # the requirements file this fact lends (gatekeeper-written: add-only, exactly that name)
+    if catalog and setup_reqs not in targets and setup_reqs not in draft:
+        if setup_reqs not in acc.contract_written:
+            acc.contract_written[setup_reqs] = written_by_requirements_contract(tree, setup_reqs)
+        lent = setup_reqs if acc.contract_written[setup_reqs] else None
+    if lent is not None:
+        targets = sorted(set(targets) | {setup_reqs})
+    if fact is not None:
+        fact["requirements"] = setup_reqs if catalog and (setup_reqs in targets) else None
+        if (setup_reqs, fact["module"], fact["status"]) not in acc.setup_facts:   # one record per service
+            acc.setup_facts.add((setup_reqs, fact["module"], fact["status"]))
+            acc.missing.append(fact)
+    message = (f"QA finding {n} ({d.get('code')}): a test errored outside its own call (fixture setup or "
+               f"teardown, or collection) because a module it loads is not installed; the platform's package "
+               f"catalog maps that module to the distribution `{fact['requirement']}`; this file is part of the "
+               f"test setup or is the test: see QA TEST OUTPUT finding {n}" if catalog and fact["requirements"]
+               else f"QA finding {n} ({d.get('code')}): a test errored outside its own call "
+                    f"(fixture setup or teardown, or collection); this file is part of the "
+                    f"test setup or is the test: see QA TEST OUTPUT finding {n}")
+    hint = MISSING_MODULE_SETUP_SEED_HINT if catalog and fact["requirements"] else SETUP_ERROR_SEED_HINT
+    plan = _seed_setup_error_group(acc, d, targets, group_n, message, hint, lent, added, setup_reqs, tree, attempt,
+                                   sha)
+    if plan is not None:
+        return plan
+
+
+def _seed_setup_error_group(acc: _PlanAccumulator, d: Mapping[str, Any], targets: List[str], group_n: int,
+                            message: str, hint: str, lent: Optional[str], added: FrozenSet[str],
+                            setup_reqs: Optional[str], tree: Mapping[str, Any], attempt: Optional[int],
+                            sha: Any) -> Optional[QARepairPlan]:
+    try:
+        group = [Diagnostic(tool=SEED_TOOL, code=d.get("code"), severity="error",
+                            error_class=ErrorClass.CODE_DEFECT, file=t, symbol=f"{SETUP_GROUP_PREFIX}{group_n}",
+                            message=message, hint=hint, source=SEED_SOURCE, iteration=attempt or 0)
+                 for t in targets]
+    except Exception:  # noqa: BLE001 - pydantic ValidationError (not expected for SETUP_ERROR_CODES)
+        return _regenerate("FINDING_INVALID", attempt, sha)
+    for seed in group:
+        if fingerprint(seed) not in acc.seen:
+            acc.seen.add(fingerprint(seed))
+            acc.seeds.append(seed)
+    for t in targets:
+        parts = t.split("/")
+        if t == lent:
+            acc.guard[t] = acc.guard.get(t, frozenset()) | added
+            acc.platform_requirements[t] = tree[t]
+        elif parts[-1] == REQUIREMENTS_NAME:
+            service = parts[1] if len(parts) == 3 and parts[0] == "apps" else ""
+            acc.crash_guard[t] = (acc.crash_guard.get(t, frozenset()) | imported_names(tree, service)
+                                  | QA_TEST_TOOL_NAMES | (added if t == setup_reqs else frozenset()))
+
+
+def _seed_import_failure(acc: _PlanAccumulator, n: int, d: Mapping[str, Any], path: Any, requirements: str,
+                         fact: Optional[Dict[str, Any]], catalog: bool, allowed: FrozenSet[str],
+                         attempt: Optional[int], sha: Any) -> Optional[QARepairPlan]:
+    message = (f"QA finding {n} ({d.get('code')}): importing this service failed because a module it loads "
+               f"is not installed; the platform's package catalog maps that module to the distribution "
+               f"`{fact['requirement']}`: see QA TEST OUTPUT finding {n}" if catalog else
+               f"QA finding {n} ({d.get('code')}): importing this service failed; this "
+               f"file may be the cause: see QA TEST OUTPUT finding {n}")
+    try:
+        group = [Diagnostic(tool=SEED_TOOL, code=d.get("code"), severity="error",
+                            error_class=ErrorClass.CODE_DEFECT, file=t, symbol=f"{IMPORT_GROUP_PREFIX}{n}",
+                            message=message, hint=MISSING_MODULE_SEED_HINT if catalog else IMPORT_SEED_HINT,
+                            source=SEED_SOURCE, iteration=attempt or 0)
+                 for t in sorted({requirements, path})]
+    except Exception:  # noqa: BLE001 - pydantic ValidationError (not expected for this code)
+        return _regenerate("FINDING_INVALID", attempt, sha)
+    for seed in group:
+        if fingerprint(seed) not in acc.seen:
+            acc.seen.add(fingerprint(seed))
+            acc.seeds.append(seed)
+    acc.guard[requirements] = acc.guard.get(requirements, frozenset()) | allowed
+
+
+def _off_draft_plan(errors: List[Mapping[str, Any]], tree: Mapping[str, Any], draft: Mapping[str, Any],
+                    draft_paths: FrozenSet[str], text_only_ok: bool, any_seed: bool, attempt: Optional[int],
+                    sha: Any) -> QARepairPlan:
+    # PLATFORM-RENDERED-FINDING / QA-FINDING-ON-UNOWNED-FILE: every finding that would force this regeneration
+    # (not seeded, not riding along), classified by the one ownership predicate
+    forced = [e for e in errors if not _on_draft(e, tree, draft) and not _grouped_seed(e, tree, draft)
+              and not (is_judge_finding(e) and (text_only_ok or (_pinned(e, tree) and any_seed)))]
+    owners = {e.get("file"): finding_owner(e.get("file"), tree, draft_paths) for e in forced
+              if isinstance(e.get("file"), str)}
+    rendered = tuple(sorted(f for f, o in owners.items() if o is Ownership.PLATFORM_RENDERED))
+    if rendered:
+        kinds = {f["file"]: f["kind"] for f in render_stop_facts(rendered, tree) if f["kind"]}
+        return QARepairPlan(STOP, PLATFORM_RENDERED_REASON, attempt, sha if isinstance(sha, str) else None,
+                            findings=len(errors), stop_files=rendered, stop_kinds=kinds)
+    off = tuple(sorted(f for f, o in owners.items() if o is not Ownership.LLM_DOCUMENT))
+    off_codes = {f: tuple(sorted({e.get("code") for e in forced if e.get("file") == f
+                                 and isinstance(e.get("code"), str)})) for f in off}
+    return QARepairPlan(REGENERATE, NOT_ON_A_DRAFT_FILE, attempt, sha if isinstance(sha, str) else None,
+                        off_draft_files=off, off_draft_codes=off_codes)
+
+
+def _seed_finding(acc: _PlanAccumulator, n: int, d: Mapping[str, Any], path: Any, tree: Mapping[str, Any],
+                  draft: Mapping[str, Any], attempt: Optional[int], sha: Any) -> Optional[QARepairPlan]:
+    line = d.get("line")
+    repair_file = _target(d, tree, draft)
+    redirected = repair_file != path   # QA-STOP-RENDER-SOURCES: a render's finding, seeded on its source document
+    try:
+        seed = Diagnostic(tool=SEED_TOOL, code=d.get("code"), severity="error",
+                          error_class=ErrorClass.CODE_DEFECT, file=repair_file,
+                          line=line if type(line) is int and line > 0 and not redirected else None,
+                          message=(f"QA finding {n} ({d.get('code')}) names {path}, which the platform renders "
+                                   f"from this file and platform tables: change this file if the finding is about "
+                                   f"what this file says: see QA TEST OUTPUT finding {n}"
+                                   if redirected else
+                                   f"QA finding {n} ({d.get('code')}) in this file: see QA TEST OUTPUT finding {n}"),
+                          hint=SEED_HINT, source=SEED_SOURCE, iteration=attempt or 0)
+    except Exception:  # noqa: BLE001 - pydantic ValidationError: a code outside the diagnostic grammar
+        return _regenerate("FINDING_INVALID", attempt, sha)
+    # JUDGE-NAMED-INTENT-REMOVAL: a judge finding on the intent that names exact entries of the tested intent is one
+    # seed per entry (block_address); without one the seed is exactly as before
+    named = judge_named_intent_removals(d, draft.get(INTENT_PATH)) if repair_file == INTENT_PATH else ()
+    for one in ([seed.model_copy(update={"block_address": a, "hint": JUDGE_REMOVAL_SEED_HINT}) for a in named]
+                or [seed]):
+        if fingerprint(one) not in acc.seen:
+            acc.seen.add(fingerprint(one))
+            acc.seeds.append(one)
+
+
+def _finish_plan(acc: _PlanAccumulator, errors: List[Mapping[str, Any]], tree: Mapping[str, Any],
+                 draft: Mapping[str, Any], attempt: Optional[int], sha: Any) -> QARepairPlan:
+    try:   # Fable RT F1: "never raises" holds for any value a future record field carries
+        framed = _frame(render_findings(errors))
+    except Exception:  # noqa: BLE001 - an unrenderable record is unusable feedback (today's path)
+        return _regenerate("FEEDBACK_INVALID", attempt, sha)
+    if framed is None:
+        return _regenerate("UNTRUSTED_FRAMING_UNAVAILABLE", attempt, sha)
+    reason = ("PYTEST_CRASH_ON_TEST_SETUP" if acc.crash else "PYTEST_SETUP_ERROR_ON_TEST_SETUP" if acc.setup
+              else "IMPORT_FAILURE_ON_SERVICE_DEPENDENCIES" if acc.guard else "CODE_DEFECT_ON_DRAFT_FILES")
+    # QA-REPAIR-MISSING-MODULE: a gatekeeper-written requirements file a fact made repairable joins the draft with its
+    # tested content (the repair loop's files; nothing else of the draft changes)
+    draft = {**draft, **acc.platform_requirements}
+    return QARepairPlan(QA_REPAIR, reason, attempt, sha, tuple(acc.seeds), {s.file: draft[s.file] for s in acc.seeds},
+                        draft, dict(tree), framed, len(errors), acc.guard, acc.crash_guard, tuple(acc.missing),
+                        frozenset(acc.platform_requirements))
+
+
 def plan_qa_repair(feedback: Any, *, stack_configured: bool) -> QARepairPlan:
     """The dispatch's plan (module docstring). Never raises."""
     if not isinstance(feedback, Mapping):
@@ -768,175 +1024,54 @@ def plan_qa_repair(feedback: Any, *, stack_configured: bool) -> QARepairPlan:
     attempt, sha = feedback.get("attempt"), feedback.get("commit_sha")
     attempt = attempt if type(attempt) is int else None
 
-    def regenerate(reason: str) -> QARepairPlan:
-        return QARepairPlan(REGENERATE, reason, attempt, sha if isinstance(sha, str) else None)
-
     if not stack_configured:
-        return regenerate("NO_REPAIR_LOOP")
+        return _regenerate("NO_REPAIR_LOOP", attempt, sha)
     tree = feedback.get("files")
     diags = feedback.get("diagnostics")
     if not isinstance(tree, Mapping) or not tree or not isinstance(diags, list):
-        return regenerate("FEEDBACK_INVALID")
+        return _regenerate("FEEDBACK_INVALID", attempt, sha)
     # QA-REPAIR-OWNERSHIP-PARITY (SAT-49): the draft is exactly the producing dispatch's own files (exact path set);
     # the tree's other files are the repository this dispatch starts from, owned as when the build was checked.
     draft_paths = draft_paths_of(feedback.get(DRAFT_PATHS_FIELD))
     if draft_paths is None:
-        return regenerate(DRAFT_PATHS_UNAVAILABLE)
+        return _regenerate(DRAFT_PATHS_UNAVAILABLE, attempt, sha)
     draft = repair_draft(tree, draft_paths)
     errors = [d for d in diags if isinstance(d, Mapping) and d.get("severity") == "error"]
     if not errors:
-        return regenerate("NO_ERROR_FINDINGS")
-    seeds: List[Diagnostic] = []
-    seen = set()
+        return _regenerate("NO_ERROR_FINDINGS", attempt, sha)
+    acc = _PlanAccumulator()
     # QA-STAGE2-ON-TEST-FAIL (owner 10-28): when the sandbox's own (non-judge) findings all name a draft file, a
     # Stage 2 judge finding whose file is not a draft file (none, or a platform file) is kept as text only: it is
     # rendered in the QA block (same numbering) without a seed. A Stage 2-only failure: QA-STAGE2-ONLY-REPAIR below.
     # With an unrepairable sandbox finding the rule is exactly as before (today's regeneration). "Judge finding" is
     # the gateway's stamp (is_judge_finding), never the `tool` string the sandbox can also write.
     # QA-REPAIR-ON-CRASH: a crash finding is repairable (on its service's test setup) when it has target files.
-    # QA-JUDGE-FILE-MAPPING: a file the platform pins (runtime_pin.py, exact path and content) is not repairable: the
-    # next assembly writes the pin again. Every other draft file is repairable exactly as before.
-    # SAT-49 (Fable RT F1): a pin is the tested tree's (the platform writes it; it need not be a draft file).
-    def pinned(d: Mapping[str, Any]) -> bool:
-        path = d.get("file")
-        return isinstance(path, str) and path in tree and is_platform_runtime_pin(path, tree[path])
-
-    def on_draft_file(d: Mapping[str, Any]) -> bool:
-        return isinstance(d.get("file"), str) and d.get("file") in draft and not pinned(d)
-
-    # QA-STOP-RENDER-SOURCES: a finding on a render whose single source is a developer document of the draft is a
-    # finding on that document (its repair target); every other finding's target is its own draft file (or none)
-    def target(d: Mapping[str, Any]) -> Optional[str]:
-        return d.get("file") if on_draft_file(d) else render_repair_target(d.get("file"), tree, draft)
-
-    def on_draft(d: Mapping[str, Any]) -> bool:
-        return target(d) is not None
-
-    # QA-JUDGE-FILE-MAPPING: a judge finding on a pinned file also rides along as text when any finding is seeded
-    # (no developer path, regeneration included, can change the pin, so it never decides the plan by itself).
-    # QA-REPAIR-SETUP-ERROR: a setup error with test-setup targets is seeded like a crash
-    def grouped_seed(d: Mapping[str, Any]) -> bool:
-        return ((is_crash_finding(d) and bool(crash_targets(d, draft)))
-                or (is_setup_error(d) and bool(setup_error_targets(d, draft, tree))))
-
     # QA-STOP-RENDER-SOURCES (RT F2): a routed render finding (REPAIR_THROUGH) is seeded, but never unlocks ride-along
     # for other findings: any_seed / text_only_ok read the finding's own draft file (on_draft_file), so a mix such as
     # custom.tf.json + topology.json judge findings on a Stage 2-only failure still stops exactly as before.
-    any_seed = any(on_draft_file(d) or grouped_seed(d) for d in errors)
+    any_seed = any(_on_draft_file(d, tree, draft) or _grouped_seed(d, tree, draft) for d in errors)
     # QA-STAGE2-ONLY-REPAIR (owner 11-02): on a Stage 2-only failure (the record's typed reason, no sandbox error
     # finding) the judge findings without a draft file ride along as text when another judge finding is seeded; with
     # no seed it is today's regeneration. With a sandbox finding this rule never applies (the sandbox rule decides).
     stage2_only = (feedback.get(QA_REASON_FIELD) == STAGE2_FAILED_REASON
                    and not any(not is_judge_finding(d) for d in errors))
     text_only_ok = (any(not is_judge_finding(d) for d in errors) and all(
-        on_draft_file(d) or grouped_seed(d) for d in errors
+        _on_draft_file(d, tree, draft) or _grouped_seed(d, tree, draft) for d in errors
         if not is_judge_finding(d))) or (stage2_only and any_seed)
-    crash = False
-    setup = False                           # QA-REPAIR-SETUP-ERROR: a setup-error group was seeded
-    setup_groups: Dict[str, int] = {}       # ... service scope -> the number of its first finding (the group's name)
-    guard: Dict[str, FrozenSet[str]] = {}   # QA-REPAIR-ON-IMPORT-FAILURE: only files an import failure offered
-    crash_guard: Dict[str, FrozenSet[str]] = {}   # QA-REPAIR-CRASH-REQUIREMENTS-GUARD: the ones a crash offered
-    missing: List[Dict[str, Any]] = []             # QA-REPAIR-MISSING-MODULE: the facts, in finding order
-    platform_requirements: Dict[str, str] = {}     # ... and the gatekeeper-written files they made repairable
-    setup_facts: set = set()                       # QA-REPAIR-MISSING-MODULE-SETUP: (file, module, status) recorded
-    setup_first_fact: Dict[str, Any] = {}          # ... RT F1: service scope -> its first reported value
-    contract_written: Dict[str, bool] = {}         # ... written_by_requirements_contract, once per file
     for n, d in enumerate(errors, 1):
         path = d.get("file")
         if is_crash_finding(d):
-            targets = crash_targets(d, draft)
-            if not targets:
-                return regenerate("CRASH_WITHOUT_TEST_SETUP_FILES")
-            crash = True
-            try:
-                group = [Diagnostic(tool=SEED_TOOL, code=d.get("code"), severity="error",
-                                    error_class=ErrorClass.CODE_DEFECT, file=t, symbol=f"{CRASH_GROUP_PREFIX}{n}",
-                                    message=f"QA finding {n} ({d.get('code')}): pytest crashed; this file is part of "
-                                            f"the test setup: see QA TEST OUTPUT finding {n}",
-                                    hint=CRASH_SEED_HINT, source=SEED_SOURCE, iteration=attempt or 0)
-                         for t in targets]
-            except Exception:  # noqa: BLE001 - pydantic ValidationError (not expected for CRASH_CODES)
-                return regenerate("FINDING_INVALID")
-            for seed in group:
-                if fingerprint(seed) not in seen:
-                    seen.add(fingerprint(seed))
-                    seeds.append(seed)
-            for t in targets:
-                parts = t.split("/")
-                if parts[-1] == REQUIREMENTS_NAME:
-                    service = parts[1] if len(parts) == 3 and parts[0] == "apps" else ""
-                    crash_guard[t] = imported_names(tree, service) | QA_TEST_TOOL_NAMES
+            plan = _seed_crash(acc, n, d, tree, draft, attempt, sha)
+            if plan is not None:
+                return plan
             continue
         targets = setup_error_targets(d, draft, tree) if is_setup_error(d) else []
         if targets:
-            # QA-REPAIR-SETUP-ERROR: one group per service (the first finding of the service names it), over the
-            # service's test setup plus each errored test file; the requirements file under the crash guard
-            setup = True
-            group_n = setup_groups.setdefault(setup_error_scope(d), n)
-            # QA-REPAIR-MISSING-MODULE-SETUP: the runner's typed missing module of the pytest run (its plugin), mapped
-            # only through the closed catalog, exactly as an import failure's (missing_module_of)
-            raw = d.get(MISSING_MODULE_FIELD)
-            setup_reqs = setup_error_requirements_path(d, tree) if raw is not None else None
-            fact = None
-            # RT F1: one fact per service (the runner sends one per run): the scope's first value decides; a later,
-            # different value widens nothing and is recorded as MISSING_MODULE_CONFLICT
-            scope = setup_error_scope(d)
-            conflict = raw is not None and scope in setup_first_fact and setup_first_fact[scope] != raw
-            if raw is not None:
-                setup_first_fact.setdefault(scope, raw)
-            try:
-                if conflict and setup_reqs is not None:
-                    fact = {"file": d.get("file") if isinstance(d.get("file"), str) else None,
-                            "module": raw if is_module_name(raw) else None, "status": MODULE_CONFLICT,
-                            "requirement": None, "requirements": None}
-                elif setup_reqs is not None:
-                    fact = missing_module_of(d, tree, setup_reqs)
-            except Exception:  # noqa: BLE001 - "never raises": an unreadable fact widens nothing (today's path)
-                fact = None
-            catalog = fact is not None and fact["status"] == MODULE_IN_CATALOG
-            added = frozenset({requirement_name(fact["requirement"])}) if catalog else frozenset()
-            lent = None   # the requirements file this fact lends (gatekeeper-written: add-only, exactly that name)
-            if catalog and setup_reqs not in targets and setup_reqs not in draft:
-                if setup_reqs not in contract_written:
-                    contract_written[setup_reqs] = written_by_requirements_contract(tree, setup_reqs)
-                lent = setup_reqs if contract_written[setup_reqs] else None
-            if lent is not None:
-                targets = sorted(set(targets) | {setup_reqs})
-            if fact is not None:
-                fact["requirements"] = setup_reqs if catalog and (setup_reqs in targets) else None
-                if (setup_reqs, fact["module"], fact["status"]) not in setup_facts:   # one record per service
-                    setup_facts.add((setup_reqs, fact["module"], fact["status"]))
-                    missing.append(fact)
-            message = (f"QA finding {n} ({d.get('code')}): a test errored outside its own call (fixture setup or "
-                       f"teardown, or collection) because a module it loads is not installed; the platform's package "
-                       f"catalog maps that module to the distribution `{fact['requirement']}`; this file is part of the "
-                       f"test setup or is the test: see QA TEST OUTPUT finding {n}" if catalog and fact["requirements"]
-                       else f"QA finding {n} ({d.get('code')}): a test errored outside its own call "
-                            f"(fixture setup or teardown, or collection); this file is part of the "
-                            f"test setup or is the test: see QA TEST OUTPUT finding {n}")
-            hint = MISSING_MODULE_SETUP_SEED_HINT if catalog and fact["requirements"] else SETUP_ERROR_SEED_HINT
-            try:
-                group = [Diagnostic(tool=SEED_TOOL, code=d.get("code"), severity="error",
-                                    error_class=ErrorClass.CODE_DEFECT, file=t, symbol=f"{SETUP_GROUP_PREFIX}{group_n}",
-                                    message=message, hint=hint, source=SEED_SOURCE, iteration=attempt or 0)
-                         for t in targets]
-            except Exception:  # noqa: BLE001 - pydantic ValidationError (not expected for SETUP_ERROR_CODES)
-                return regenerate("FINDING_INVALID")
-            for seed in group:
-                if fingerprint(seed) not in seen:
-                    seen.add(fingerprint(seed))
-                    seeds.append(seed)
-            for t in targets:
-                parts = t.split("/")
-                if t == lent:
-                    guard[t] = guard.get(t, frozenset()) | added
-                    platform_requirements[t] = tree[t]
-                elif parts[-1] == REQUIREMENTS_NAME:
-                    service = parts[1] if len(parts) == 3 and parts[0] == "apps" else ""
-                    crash_guard[t] = (crash_guard.get(t, frozenset()) | imported_names(tree, service)
-                                      | QA_TEST_TOOL_NAMES | (added if t == setup_reqs else frozenset()))
+            plan = _seed_setup_error(acc, n, d, targets, tree, draft, attempt, sha)
+            if plan is not None:
+                return plan
             continue
-        importing = is_import_failure(d) and on_draft_file(d)
+        importing = is_import_failure(d) and _on_draft_file(d, tree, draft)
         requirements = import_failure_requirements(d, draft) if importing else None
         # QA-REPAIR-MISSING-MODULE: the runner's typed missing module, mapped only through the closed catalog
         service_reqs = service_requirements_path(d) if importing else None
@@ -946,7 +1081,7 @@ def plan_qa_repair(feedback: Any, *, stack_configured: bool) -> QARepairPlan:
         except Exception:  # noqa: BLE001 - "never raises": an unreadable fact widens nothing (today's path)
             fact = None
         if fact is not None:
-            missing.append(fact)
+            acc.missing.append(fact)
         catalog = fact is not None and fact["status"] == MODULE_IN_CATALOG
         added = frozenset({requirement_name(fact["requirement"])}) if catalog else frozenset()
         allowed: FrozenSet[str] = frozenset()
@@ -955,85 +1090,22 @@ def plan_qa_repair(feedback: Any, *, stack_configured: bool) -> QARepairPlan:
         elif catalog and service_reqs not in draft and written_by_requirements_contract(tree, service_reqs):
             # the gatekeeper wrote this file (the developer wrote none): repairable, add-only, exactly this one name
             requirements, allowed = service_reqs, added
-            platform_requirements[service_reqs] = tree[service_reqs]
+            acc.platform_requirements[service_reqs] = tree[service_reqs]
         if fact is not None:   # the file whose guard gained the distribution (None: nothing was allowed)
             fact["requirements"] = requirements if catalog else None
         if requirements is not None:
-            message = (f"QA finding {n} ({d.get('code')}): importing this service failed because a module it loads "
-                       f"is not installed; the platform's package catalog maps that module to the distribution "
-                       f"`{fact['requirement']}`: see QA TEST OUTPUT finding {n}" if catalog else
-                       f"QA finding {n} ({d.get('code')}): importing this service failed; this "
-                       f"file may be the cause: see QA TEST OUTPUT finding {n}")
-            try:
-                group = [Diagnostic(tool=SEED_TOOL, code=d.get("code"), severity="error",
-                                    error_class=ErrorClass.CODE_DEFECT, file=t, symbol=f"{IMPORT_GROUP_PREFIX}{n}",
-                                    message=message, hint=MISSING_MODULE_SEED_HINT if catalog else IMPORT_SEED_HINT,
-                                    source=SEED_SOURCE, iteration=attempt or 0)
-                         for t in sorted({requirements, path})]
-            except Exception:  # noqa: BLE001 - pydantic ValidationError (not expected for this code)
-                return regenerate("FINDING_INVALID")
-            for seed in group:
-                if fingerprint(seed) not in seen:
-                    seen.add(fingerprint(seed))
-                    seeds.append(seed)
-            guard[requirements] = guard.get(requirements, frozenset()) | allowed
+            plan = _seed_import_failure(acc, n, d, path, requirements, fact, catalog, allowed, attempt, sha)
+            if plan is not None:
+                return plan
             continue
-        if not on_draft(d):
-            if is_judge_finding(d) and (text_only_ok or (pinned(d) and any_seed)):
+        if not _on_draft(d, tree, draft):
+            if is_judge_finding(d) and (text_only_ok or (_pinned(d, tree) and any_seed)):
                 continue
-            # PLATFORM-RENDERED-FINDING / QA-FINDING-ON-UNOWNED-FILE: every finding that would force this regeneration
-            # (not seeded, not riding along), classified by the one ownership predicate
-            forced = [e for e in errors if not on_draft(e) and not grouped_seed(e)
-                      and not (is_judge_finding(e) and (text_only_ok or (pinned(e) and any_seed)))]
-            owners = {e.get("file"): finding_owner(e.get("file"), tree, draft_paths) for e in forced
-                      if isinstance(e.get("file"), str)}
-            rendered = tuple(sorted(f for f, o in owners.items() if o is Ownership.PLATFORM_RENDERED))
-            if rendered:
-                kinds = {f["file"]: f["kind"] for f in render_stop_facts(rendered, tree) if f["kind"]}
-                return QARepairPlan(STOP, PLATFORM_RENDERED_REASON, attempt, sha if isinstance(sha, str) else None,
-                                    findings=len(errors), stop_files=rendered, stop_kinds=kinds)
-            off = tuple(sorted(f for f, o in owners.items() if o is not Ownership.LLM_DOCUMENT))
-            off_codes = {f: tuple(sorted({e.get("code") for e in forced if e.get("file") == f
-                                         and isinstance(e.get("code"), str)})) for f in off}
-            return QARepairPlan(REGENERATE, NOT_ON_A_DRAFT_FILE, attempt, sha if isinstance(sha, str) else None,
-                                off_draft_files=off, off_draft_codes=off_codes)
-        line = d.get("line")
-        repair_file = target(d)
-        redirected = repair_file != path   # QA-STOP-RENDER-SOURCES: a render's finding, seeded on its source document
-        try:
-            seed = Diagnostic(tool=SEED_TOOL, code=d.get("code"), severity="error",
-                              error_class=ErrorClass.CODE_DEFECT, file=repair_file,
-                              line=line if type(line) is int and line > 0 and not redirected else None,
-                              message=(f"QA finding {n} ({d.get('code')}) names {path}, which the platform renders "
-                                       f"from this file and platform tables: change this file if the finding is about "
-                                       f"what this file says: see QA TEST OUTPUT finding {n}"
-                                       if redirected else
-                                       f"QA finding {n} ({d.get('code')}) in this file: see QA TEST OUTPUT finding {n}"),
-                              hint=SEED_HINT, source=SEED_SOURCE, iteration=attempt or 0)
-        except Exception:  # noqa: BLE001 - pydantic ValidationError: a code outside the diagnostic grammar
-            return regenerate("FINDING_INVALID")
-        # JUDGE-NAMED-INTENT-REMOVAL: a judge finding on the intent that names exact entries of the tested intent is one
-        # seed per entry (block_address); without one the seed is exactly as before
-        named = judge_named_intent_removals(d, draft.get(INTENT_PATH)) if repair_file == INTENT_PATH else ()
-        for one in ([seed.model_copy(update={"block_address": a, "hint": JUDGE_REMOVAL_SEED_HINT}) for a in named]
-                    or [seed]):
-            if fingerprint(one) not in seen:
-                seen.add(fingerprint(one))
-                seeds.append(one)
-    try:   # Fable RT F1: "never raises" holds for any value a future record field carries
-        framed = _frame(render_findings(errors))
-    except Exception:  # noqa: BLE001 - an unrenderable record is unusable feedback (today's path)
-        return regenerate("FEEDBACK_INVALID")
-    if framed is None:
-        return regenerate("UNTRUSTED_FRAMING_UNAVAILABLE")
-    reason = ("PYTEST_CRASH_ON_TEST_SETUP" if crash else "PYTEST_SETUP_ERROR_ON_TEST_SETUP" if setup
-              else "IMPORT_FAILURE_ON_SERVICE_DEPENDENCIES" if guard else "CODE_DEFECT_ON_DRAFT_FILES")
-    # QA-REPAIR-MISSING-MODULE: a gatekeeper-written requirements file a fact made repairable joins the draft with its
-    # tested content (the repair loop's files; nothing else of the draft changes)
-    draft = {**draft, **platform_requirements}
-    return QARepairPlan(QA_REPAIR, reason, attempt, sha, tuple(seeds), {s.file: draft[s.file] for s in seeds}, draft,
-                        dict(tree), framed, len(errors), guard, crash_guard, tuple(missing),
-                        frozenset(platform_requirements))
+            return _off_draft_plan(errors, tree, draft, draft_paths, text_only_ok, any_seed, attempt, sha)
+        plan = _seed_finding(acc, n, d, path, tree, draft, attempt, sha)
+        if plan is not None:
+            return plan
+    return _finish_plan(acc, errors, tree, draft, attempt, sha)
 
 
 def budget_spent(ledger: Any, settings: Any, token_budget: int) -> Optional[str]:

@@ -9,6 +9,7 @@ one. The baseline may only shrink (.github/scripts/allowlist_guard.py compares i
 
   python .github/scripts/ruff_ratchet.py                 # check (exit 1 on new findings)
   python .github/scripts/ruff_ratchet.py --update        # rewrite the baseline (only ever to remove entries)
+  python .github/scripts/ruff_ratchet.py --list-files    # the checked file list, NUL-separated (CI's py_compile input)
 
 ruff runs with --isolated (no repo/user config can exclude files or disable rules), --no-cache and --ignore-noqa
 (code red-team finding 5: a `# noqa: F821` comment must not hide a new undefined name from the ratchet; the two test
@@ -28,6 +29,14 @@ import (the pytest pattern ``from support import gw`` then ``def test_x(gw)``). 
 That is decided from ruff's location and the file's AST, one finding at a time. Everything else stays reported:
 duplicate ``def test_x`` (the first one silently never runs), re-imports, module-level and class-level rebinding,
 ``global`` assignments. A file Python cannot parse keeps all its findings and is named on stderr.
+
+The file list and ruff's own input fail closed (FD-162, docs/implemented/fd162-ci-hardening-plan.md rows 2-3; exit 2 with
+a code): every tracked ``*.py`` must be a regular file inside the checkout (TRACKED_PY_NOT_REGULAR: ruff and py_compile
+follow a symlink or a submodule), no bytecode may be tracked (TRACKED_BYTECODE: Python loads a committed ``.pyc``
+instead of the reviewed source), the list may not be empty (NO_TRACKED_FILES: ruff given no paths lints ``.``), the
+files go after ``--`` (a file named ``--output-file=x.py`` is a path, not an option), ruff runs without any ``RUFF_*``
+variable (RUFF_OUTPUT_FILE would redirect its JSON), and empty ruff output is an error (RUFF_NO_OUTPUT), never zero
+findings.
 """
 import argparse
 import ast
@@ -36,6 +45,7 @@ import io
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tokenize
@@ -57,6 +67,15 @@ _SCOPES = _FUNCTIONS + (ast.ClassDef, ast.ListComp, ast.SetComp, ast.DictComp, a
 
 class BaselineMismatch(Exception):
     """The baseline was not written with this script's SELECT / MAX_COMPLEXITY (check mode refuses it)."""
+
+
+class RatchetError(Exception):
+    """A refusal with a code (AGENTS.md invariant 8: fail closed, never a pass on input the ratchet did not check);
+    main prints ``ERROR: <detail> (<code>)`` and exits 2."""
+
+    def __init__(self, code, detail):
+        super().__init__(f"{detail} ({code})")
+        self.code = code
 
 
 def _relpath(item):
@@ -173,15 +192,74 @@ def drop_import_shadows(items):
     return kept, skipped, unparseable
 
 
+_REGULAR_MODES = ("100644", "100755")
+
+
+def _git_z(*args):
+    """The NUL-separated entries git prints; surrogateescape keeps a non-UTF-8 name byte for byte. A failing git is
+    GIT_LS_FILES_FAILED (exit 2), not a traceback."""
+    try:
+        res = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, encoding="utf-8",
+                             errors="surrogateescape")
+    except OSError as exc:
+        raise RatchetError("GIT_LS_FILES_FAILED", f"git {' '.join(args)} could not run: {exc}") from exc
+    if res.returncode != 0:
+        raise RatchetError("GIT_LS_FILES_FAILED", f"git {' '.join(args)} failed (exit {res.returncode}): "
+                           f"{(res.stderr or '').strip()[:200]}")
+    return [entry for entry in res.stdout.split("\0") if entry]
+
+
+def _is_bytecode(path):
+    # lower-cased: on a case-insensitive file system (macOS, Windows defaults) a __PYCACHE__/x.PYC loads too
+    parts = path.lower().split("/")
+    return parts[-1].endswith(".pyc") or "__pycache__" in parts
+
+
+def _check_regular(path, mode, root):
+    """Refuse an index entry that is not a regular file (a symlink 120000 or submodule 160000 is followed by ruff and
+    py_compile), is not one on disk, or resolves outside the checkout (a symlinked directory earlier in the path)."""
+    full = os.path.join(ROOT, path)
+    try:
+        regular = stat.S_ISREG(os.lstat(full).st_mode)
+    except OSError:
+        regular = False
+    if mode not in _REGULAR_MODES or not regular or not os.path.realpath(full).startswith(root + os.sep):
+        raise RatchetError("TRACKED_PY_NOT_REGULAR", f"{path} (index mode {mode}) is not a regular file inside the "
+                           "checkout; ruff and py_compile would follow it")
+
+
+def tracked_py_files():
+    """The tracked ``*.py`` files ruff and CI's py_compile check, after the FD-162 checks (RatchetError otherwise)."""
+    bytecode = [p for p in _git_z("ls-files", "-z") if _is_bytecode(p)]
+    if bytecode:
+        raise RatchetError("TRACKED_BYTECODE", f"tracked bytecode {', '.join(bytecode[:5])}: Python can load it "
+                           "instead of the reviewed source; remove it from the repository")
+    root = os.path.realpath(ROOT)
+    files = []
+    for entry in _git_z("ls-files", "-s", "-z", "--", "*.py"):
+        meta, _, path = entry.partition("\t")
+        _check_regular(path, meta.split(" ")[0], root)
+        files.append(path)
+    if not files:
+        raise RatchetError("NO_TRACKED_FILES", "git lists no tracked *.py file; ruff given no paths would lint "
+                           "the whole directory, untracked files included")
+    return files
+
+
+def _ruff_env():
+    # RUFF_OUTPUT_FILE redirects the JSON (`--` does not stop it); --isolated --no-cache and the flags set the rest
+    return {k: v for k, v in os.environ.items() if not k.startswith("RUFF_")}
+
+
 def run_ruff(ruff):
-    files = subprocess.run(["git", "ls-files", "-z", "*.py"], cwd=ROOT, check=True, capture_output=True,
-                           text=True).stdout.split("\0")
-    files = [f for f in files if f]
+    files = tracked_py_files()
     out = subprocess.run([ruff, "check", "--isolated", "--no-cache", "--ignore-noqa", "--select", SELECT,
                           "--config", f"lint.mccabe.max-complexity={MAX_COMPLEXITY}",
-                          "--output-format", "json", "--exit-zero", *files],
-                         cwd=ROOT, check=True, capture_output=True, text=True).stdout
-    kept, excluded = drop_excluded_c901(json.loads(out or "[]"))
+                          "--output-format", "json", "--exit-zero", "--", *files],
+                         cwd=ROOT, check=True, capture_output=True, text=True, env=_ruff_env()).stdout
+    if not out.strip():  # ruff prints `[]` for no findings: nothing at all means its output went elsewhere
+        raise RatchetError("RUFF_NO_OUTPUT", "ruff printed nothing (its JSON is `[]` when there are no findings)")
+    kept, excluded = drop_excluded_c901(json.loads(out))
     kept, skipped, unparseable = drop_import_shadows(kept)
     for path, exc in unparseable:
         print(f"WARNING: cannot parse {os.path.relpath(path, ROOT)} ({type(exc).__name__}: {exc}); "
@@ -224,12 +302,28 @@ def save(path, counter):
         fh.write("\n")
 
 
+def _list_files_main():
+    """--list-files: the checked files, NUL-separated on stdout (nothing printed on a refusal)."""
+    try:
+        files = tracked_py_files()
+    except RatchetError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    sys.stdout.flush()
+    sys.stdout.buffer.write(b"".join(f.encode("utf-8", "surrogateescape") + b"\0" for f in files))
+    sys.stdout.buffer.flush()
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ruff", default="ruff")
     ap.add_argument("--baseline", default=BASELINE)
     ap.add_argument("--update", action="store_true")
+    ap.add_argument("--list-files", action="store_true", help="print the checked files NUL-separated and exit")
     args = ap.parse_args()
+    if args.list_files:
+        return _list_files_main()
     try:
         baseline = load(args.baseline, strict=not args.update)
     except BaselineMismatch as exc:
@@ -237,7 +331,11 @@ def main():
               "owner-approved re-seed (docs/planning/behavior-change-register.md, FD-85-READABILITY)",
               file=sys.stderr)
         return 2
-    current, skipped, excluded = run_ruff(args.ruff)
+    try:
+        current, skipped, excluded = run_ruff(args.ruff)
+    except RatchetError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     new = current - baseline
     fixed = baseline - current
     fixed_c901 = collections.Counter({k: n for k, n in fixed.items() if k.split("|")[1:2] == ["C901"]})
