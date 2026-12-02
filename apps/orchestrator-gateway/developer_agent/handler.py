@@ -307,7 +307,7 @@ except ImportError:
         )
     except ImportError:
         def get_model_cascade_for_agent(agent_name, project_id=None):
-            return [os.getenv("GEMINI_MODEL") or "gemini-4-carbon", "gemini-4-argon"]
+            return [os.getenv("GEMINI_MODEL") or "gemini-4-neon", "gemini-4-hydrogen"]
         def is_rate_limit_error(e):
             return "429" in str(e) or "resource_exhausted" in str(e).lower()
         def is_model_deprecated_error(e):

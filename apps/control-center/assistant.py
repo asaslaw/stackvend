@@ -29,7 +29,7 @@ except ImportError:
         from ..shared.settings import get_model_cascade_for_agent
     except ImportError:
         def get_model_cascade_for_agent(agent_name, project_id=None):
-            return [os.getenv("GEMINI_MODEL") or "gemini-4-carbon", "gemini-4-argon"]
+            return [os.getenv("GEMINI_MODEL") or "gemini-4-neon", "gemini-4-hydrogen"]
 
 ASSISTANT_SYSTEM_PROMPT = """You are **StackVend Assistant**, the intelligent AI Solutions Architect and operational co-pilot embedded in the StackVend Product Control Center.
 

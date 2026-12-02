@@ -202,7 +202,7 @@ def test_rt_r3_negative_numeric_migration_unchanged():
     for tokens in (4096, 4096.0):
         assert S.PlatformSettings(models={"max_output_tokens": tokens}).models.max_output_tokens == 4096
     assert S.PlatformSettings(models={"fallback_models": ["gemini-2.5-flash"]}).models.fallback_models == \
-        ["gemini-4-argon", "gemini-3.8-flash", "gemini-3.7-flash"]   # nothing left: the default fallback (DEFAULT-FALLBACK-CHAIN)
+        ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-4-carbon"]   # nothing left: default fallback (FALLBACK-NEWEST-MODELS)
 
 
 def test_client_construction_failure_is_a_read_failure(monkeypatch):

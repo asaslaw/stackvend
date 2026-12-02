@@ -183,8 +183,8 @@ class FinopsAdvisor:
         return self._session
 
     def _endpoint(self, model: str) -> Optional[str]:
-        # DEFAULT-MODEL-GEMINI-4-CARBON: a location that does not serve the model's family (Gemini 4 Argon / Carbon)
-        # is replaced by the global endpoint (typed rule, gemini_model_config.vertex_location_for)
+        # NEON-DEFAULT-PRIMARY: a location that does not serve the model's family (Gemini 4 Argon / Carbon / Neon /
+        # Hydrogen) is replaced by the global endpoint (typed rule, gemini_model_config.vertex_location_for)
         loc = vertex_location_for(model, self.location)
         if not _is_label(self.project_id, 30) or not _is_label(loc, 40):
             return None

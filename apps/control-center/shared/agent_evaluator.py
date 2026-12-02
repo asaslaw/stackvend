@@ -1,7 +1,7 @@
 """
 Project Castor: Agent Quality Evaluator & Prompt Streamliner
-Uses the dynamically configured Admin Gemini model (default: the settings' default primary model, gemini-4-carbon,
-DEFAULT-MODEL-GEMINI-4-CARBON) to evaluate agent executions against their system instructions and streamline prompts.
+Uses the dynamically configured Admin Gemini model (default: the settings' default primary model, gemini-4-neon,
+NEON-DEFAULT-PRIMARY) to evaluate agent executions against their system instructions and streamline prompts.
 """
 
 import json
@@ -27,8 +27,8 @@ def _model_config() -> Any:
         return None
 
 
-# DEFAULT-MODEL-GEMINI-4-CARBON (owner 11-11): the code default primary model, the one the settings use.
-DEFAULT_EVALUATION_MODEL = getattr(_model_config(), "DEFAULT_PRIMARY_MODEL", None) or "gemini-4-carbon"
+# NEON-DEFAULT-PRIMARY (owner 11-24): the code default primary model, the one the settings use.
+DEFAULT_EVALUATION_MODEL = getattr(_model_config(), "DEFAULT_PRIMARY_MODEL", None) or "gemini-4-neon"
 
 
 def get_evaluation_model(db_client: Any = None) -> str:
@@ -64,8 +64,9 @@ def get_evaluation_model(db_client: Any = None) -> str:
 def _family_request_kwargs(model_name: str, types: Any) -> Dict[str, Any]:
     """JUDGE-LEVEL-FAMILY-CONFIG (owner 11-11): {"config": ...} by the model family's rules for an "auxiliary" call,
     or {} when the family adds nothing. A Gemini <= 3.x model (or an id with no family) gets {}: its request stays
-    exactly `generate_content(model=..., contents=...)`. A level-family model (Gemini 4 Argon / Carbon, a stored LEVEL
-    style) gets ThinkingConfig(thinking_level=<the auxiliary level, models.thinking_levels>) and no budget."""
+    exactly `generate_content(model=..., contents=...)`. A level-family model (Gemini 4 Neon, Hydrogen, Carbon, Argon,
+    or a stored LEVEL style) gets ThinkingConfig(thinking_level=<the auxiliary level, models.thinking_levels>) and no
+    budget."""
     try:
         try:
             from shared.gemini_model_config import Purpose, adapt_generate_config_kwargs
@@ -104,8 +105,8 @@ def _call_gemini_inference(prompt_text: str, model_name: str) -> Optional[str]:
         from vertexai.generative_models import GenerativeModel
         project_id = os.getenv("PROJECT_ID", "")
         if project_id:
-            # DEFAULT-MODEL-GEMINI-4-CARBON: a region that does not serve the model's family (Gemini 4 Argon /
-            # Carbon) is replaced by the global endpoint (typed rule, gemini_model_config.vertex_location_for).
+            # NEON-DEFAULT-PRIMARY: a region that does not serve the model's family (Gemini 4 Argon / Carbon /
+            # Neon / Hydrogen) is replaced by the global endpoint (typed rule, gemini_model_config.vertex_location_for).
             location = os.getenv("DEFAULT_GCP_REGION", "us-central1")
             gmc = _model_config()
             if gmc is not None:

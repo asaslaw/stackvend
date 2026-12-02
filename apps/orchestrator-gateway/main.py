@@ -225,12 +225,13 @@ def _fd4f_startup_gate_check() -> None:
 @app.on_event("startup")
 def _argon_compat_startup_check() -> None:
     """Argon compat (owner 10-14): the env model fallback must have request rules, and a thinking-level model
-    (gemini-4-argon, gemini-4-carbon) needs an SDK with ThinkingConfig.thinking_level; else UNSUPPORTED_MODEL_CONFIG
-    at boot, never at a live call. Admin model settings are validated where they are saved/loaded (shared/settings.py).
-    GEMINI-4-CARBON (owner 11-10): every level family in the table is checked, not only Argon's.
-    DEFAULT-MODEL-GEMINI-4-CARBON (owner 11-11): the code defaults (gemini-4-carbon, fallbacks DEFAULT_FALLBACK_MODELS)
-    are the models every new install runs, so they fail the boot loudly like the env model; the other level
-    families are only logged (they matter once an admin selects one, and the settings save is their gate)."""
+    (gemini-4-argon, gemini-4-carbon, gemini-4-neon, gemini-4-hydrogen) needs an SDK with
+    ThinkingConfig.thinking_level; else UNSUPPORTED_MODEL_CONFIG at boot, never at a live call. Admin model
+    settings are validated where they are saved/loaded (shared/settings.py).
+    GEMINI-4-CARBON / NEON-DEFAULT-PRIMARY: every level family in the table is checked, not only Argon's.
+    The code defaults (gemini-4-neon, fallbacks DEFAULT_FALLBACK_MODELS) are the models every new install runs,
+    so they fail the boot loudly like the env model; the other level families are only logged (they matter once
+    an admin selects one, and the settings save is their gate)."""
     from google.genai import types as genai_types
     from shared.gemini_model_config import (DEFAULT_FALLBACK_MODELS, DEFAULT_PRIMARY_MODEL, MODEL_FAMILIES,
                                             ThinkingControl, assert_sdk_supports_families)

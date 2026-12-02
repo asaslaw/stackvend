@@ -35,6 +35,7 @@ _FAMILIES_BEFORE = {
     "gemini-2.5-pro": BUDGET_FAMILY, "gemini-3.0-flash": BUDGET_FAMILY, "gemini-3.7-flash": BUDGET_FAMILY,
     "gemini-3.8-flash": BUDGET_FAMILY, "gemini-3.8-pro": BUDGET_FAMILY, ARGON: ARGON_FAMILY,
 }
+_ADDED_AFTER_CARBON = {"gemini-4-neon", "gemini-4-hydrogen"}
 _PRICES_BEFORE = {
     "gemini-3.8-flash": {"prompt_per_m": 0.075, "candidates_per_m": 0.30},
     "gemini-3.7-flash": {"prompt_per_m": 0.075, "candidates_per_m": 0.30},
@@ -96,7 +97,7 @@ def test_carbon_id_rule_is_the_exact_table():
 
 
 def test_do_no_harm_existing_families_unchanged():
-    assert {m: f for m, f in MODEL_FAMILIES.items() if m != CARBON} == _FAMILIES_BEFORE
+    assert {m: f for m, f in MODEL_FAMILIES.items() if m != CARBON and m not in _ADDED_AFTER_CARBON} == _FAMILIES_BEFORE
     assert ARGON_FAMILY == gmc.ModelFamily(name=ARGON, thinking=ThinkingControl.LEVEL,
                                            non_streaming_max_output_tokens=32_768, sampling_params_honoured=False,
                                            rejected_params=frozenset({"candidate_count", "frequency_penalty",
@@ -159,14 +160,14 @@ def test_carbon_startup_sdk_gate():
 
 
 def test_gateway_startup_check_covers_every_level_family(caplog):
-    # DEFAULT-MODEL-GEMINI-4-CARBON RT F4: the default models (Carbon, fallback Argon) fail the boot loudly on an SDK
+    # DEFAULT-MODEL-GEMINI-4-CARBON / NEON-DEFAULT-PRIMARY: the default primary model fails the boot loudly on an SDK
     # without thinking_level (they used to be only logged, with every other level family)
     from test_fd4dc_archive_and_partial_readers import _gateway_main
     gw = _gateway_main()
     with patch.dict(os.environ, {"GEMINI_MODEL": ""}), patch("google.genai.types", _OldTypes), \
             pytest.raises(gmc.UnsupportedModelConfig) as ei:
         gw._argon_compat_startup_check()
-    assert CARBON in str(ei.value)
+    assert gmc.DEFAULT_PRIMARY_MODEL in str(ei.value)
     with patch.dict(os.environ, {"GEMINI_MODEL": ""}), patch("google.genai.types", T):
         gw._argon_compat_startup_check()                      # an SDK with thinking_level boots
 
@@ -212,20 +213,21 @@ def test_settings_accept_carbon_as_fallback_and_hallucination_repair_model():
     assert HallucinationStackSettings(repair_model=CARBON).repair_model == CARBON
 
 
-def test_settings_defaults_are_carbon_with_argon_fallback():
-    # DEFAULT-MODEL-GEMINI-4-CARBON (owner 11-11): was gemini-3.8-flash x4 / ["gemini-3.7-flash"] (GEMINI-4-CARBON)
+def test_settings_accept_carbon_with_argon_fallback():
+    # Carbon and Argon remain selectable when explicitly configured (defaults moved to Neon in FD-161)
     from shared import settings as st
-    m = st.AgentModelSettings()
+    m = st.AgentModelSettings(architect_model=CARBON, developer_model=CARBON, finops_model=CARBON,
+                              assistant_model=CARBON, fallback_models=[ARGON, "gemini-3.8-flash", "gemini-3.7-flash"])
     assert (m.architect_model, m.developer_model, m.finops_model, m.assistant_model) == (CARBON,) * 4
     assert m.repair_model == "" and m.fallback_models == [ARGON, "gemini-3.8-flash", "gemini-3.7-flash"]
 
 
 def test_assistant_cascade_uses_carbon_when_selected():
     from shared import settings as st
-    ps = st.PlatformSettings(models={"assistant_model": CARBON})
+    ps = st.PlatformSettings(models={"assistant_model": CARBON, "developer_model": CARBON})
     with patch.object(st, "get_platform_settings", return_value=ps):
-        assert st.get_model_cascade_for_agent("assistant") == [CARBON, ARGON, "gemini-3.8-flash", "gemini-3.7-flash"]
-        assert st.get_model_cascade_for_agent("developer") == [CARBON, ARGON, "gemini-3.8-flash", "gemini-3.7-flash"]
+        assert st.get_model_cascade_for_agent("assistant") == [CARBON, "gemini-4-hydrogen", "gemini-3.8-flash"]
+        assert st.get_model_cascade_for_agent("developer") == [CARBON, "gemini-4-hydrogen", "gemini-3.8-flash"]
     ps = st.PlatformSettings(models={"assistant_model": CARBON, "developer_model": "gemini-3.8-flash",
                                      "fallback_models": ["gemini-3.7-flash"]})
     with patch.object(st, "get_platform_settings", return_value=ps):     # stored values are used as they are
@@ -246,7 +248,7 @@ def test_carbon_price_row():
 
 def test_do_no_harm_existing_prices_unchanged():
     from shared.token_accounting import MODEL_PRICE_CHANGES, MODEL_PRICING, model_pricing
-    assert {m: r for m, r in MODEL_PRICING.items() if m != CARBON} == _PRICES_BEFORE
+    assert {m: r for m, r in MODEL_PRICING.items() if m != CARBON and m not in _ADDED_AFTER_CARBON} == _PRICES_BEFORE
     assert set(MODEL_PRICE_CHANGES) == {ARGON}
     assert model_pricing(ARGON, date(2026, 12, 1)) == {"prompt_per_m": 4.00, "candidates_per_m": 20.00,
                                                        "cached_prompt_per_m": 0.20}
@@ -260,7 +262,7 @@ def test_eval_pricing_carbon_row_and_others_unchanged():
     assert (row["list_in_per_m"], row["list_out_per_m"], row["max_output_tokens"]) == (4.00, 20.00, 32768)
     assert row["verified"] is True        # Cloud Billing Catalog list price, fetched 2026-11-10
     assert {m: (r["list_in_per_m"], r["list_out_per_m"], r["verified"], r["max_output_tokens"])
-            for m, r in models.items() if m != CARBON} == _EVAL_ROWS_BEFORE
+            for m, r in models.items() if m != CARBON and m not in _ADDED_AFTER_CARBON} == _EVAL_ROWS_BEFORE
     harness = os.path.join(cap.REPO_ROOT, "eval")
     with patch("sys.path", [harness] + sys.path):            # the harness loader accepts the row
         from stackvend_eval.budget import PriceTable

@@ -12,7 +12,7 @@ google-auth>=2.28.0
 requests>=2.31.0
 # shared/callbacks.py (lane 3 FD-4J validator) imports urllib3 directly; declared, not pinned (comes with requests).
 urllib3
-google-genai>=2.29.0,<3  # Argon compat 10-14: the assistant sends ThinkingConfig(thinking_level) to gemini-4-argon (2.29.0 has it)
+google-genai>=2.29.0,<3  # Argon compat 10-14: the assistant sends ThinkingConfig(thinking_level) to Gemini 4 models (2.29.0 has it)
 google-cloud-firestore>=2.15.0
 google-api-core>=2.15.0,<3  # L19-F4 RT R4: exceptions.FailedPrecondition on the access PATCH precondition write (already a firestore dependency)
 google-cloud-aiplatform>=1.44.0

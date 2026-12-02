@@ -532,7 +532,7 @@ def test_settings_page_has_the_four_thinking_level_selects():
     for role in ("'architect'", "'developer'", "'repair'", "'auxiliary'"):
         assert role in html.split('x-model="platformSettings.models.thinking_levels[role[0]]"', 1)[0][-1500:]
     assert '<option value="HIGH">' in block and "MINIMAL" not in block
-    assert "Gemini 3.x models use the Thinking Budget field" in block and "$20 per 1M" in block
+    assert "Gemini 3.x models use the Thinking Budget field" in block and "$15 per 1M" in block
 
 
 def test_unknown_cost_is_shown_as_unknown():
@@ -574,9 +574,9 @@ def test_rt_f1_retired_fallback_ids_are_still_purged_exactly():
                    "gemini-2.5-flash-001", "publishers/google/models/gemini-2.5-pro"):
         ps = S.PlatformSettings(models={"fallback_models": [legacy, "gemini-3.7-flash"]})
         assert ps.models.fallback_models == ["gemini-3.7-flash"], legacy
-    # nothing left: the default fallback list (DEFAULT-MODEL-GEMINI-4-CARBON: DEFAULT-FALLBACK-CHAIN: argon, 3.8-flash, 3.7-flash)
+    # nothing left: the default fallback list (FALLBACK-NEWEST-MODELS: hydrogen, 3.8-flash, carbon)
     assert S.PlatformSettings(models={"fallback_models": ["gemini-2.5-pro"]}).models.fallback_models == \
-        ["gemini-4-argon", "gemini-3.8-flash", "gemini-3.7-flash"]
+        ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-4-carbon"]
     src = open(S.__file__, encoding="utf-8").read()
     assert '"2.5" not in m' not in src and '"3.8-pro" not in m' not in src
 

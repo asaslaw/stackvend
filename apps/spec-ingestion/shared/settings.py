@@ -477,7 +477,7 @@ def workload_region(record_region: Any, orchestration: Any, *, default_region: O
 
 class ModelDefaultReason(str, Enum):
     """DEFAULT-MODEL-GEMINI-4-CARBON RT F2: why a model field holds its code default although no administrator chose
-    it. Such a field does not lead a cascade with the code default (gemini-4-carbon): the GEMINI_MODEL env, the model
+    it. Such a field does not lead a cascade with the code default (gemini-4-neon): the GEMINI_MODEL env, the model
     the services ran before this change, leads instead (logged at WARNING)."""
     SETTINGS_UNAVAILABLE = "PLATFORM_SETTINGS_UNAVAILABLE"   # read failure, no last good copy: every model field
     UNSUPPORTED_STORED_MODEL = "UNSUPPORTED_MODEL_CONFIG"    # the stored id had no request rules: that field reset
@@ -501,14 +501,14 @@ class AgentModelSettings(BaseModel):
         default_factory=lambda: dict(DEFAULT_THINKING_LEVELS),
         description="THINKING-LEVEL-SETTINGS: thinking level (LOW, MEDIUM or HIGH; MINIMAL is refused) per role "
                     "(architect, developer, repair, auxiliary = QA judges, compliance, assistant, FinOps advisor) "
-                    "for Gemini 4 thinking-level models (Argon, Carbon, and any custom model stored with the LEVEL "
-                    "style). "
+                    "for Gemini 4 thinking-level models (Neon, Hydrogen, Carbon, Argon, and any custom model stored "
+                    "with the LEVEL style). "
                     "Gemini 3.x models use the thinking budget instead. Default architect LOW, developer MEDIUM, "
                     "repair LOW, auxiliary LOW; a role left out takes its default.",
     )
-    # DEFAULT-MODEL-GEMINI-4-CARBON (owner 11-11): every role defaults to DEFAULT_PRIMARY_MODEL (gemini-4-carbon) and
-    # the fallback list to DEFAULT_FALLBACK_MODELS (DEFAULT-FALLBACK-CHAIN 11-13: gemini-4-argon, gemini-3.8-flash,
-    # gemini-3.7-flash). A stored value is used as it is.
+    # NEON-DEFAULT-PRIMARY (owner 11-24) & FALLBACK-NEWEST-MODELS (owner 11-26): every role defaults to
+    # DEFAULT_PRIMARY_MODEL (gemini-4-neon) and the fallback list to DEFAULT_FALLBACK_MODELS (gemini-4-hydrogen,
+    # gemini-3.8-flash, gemini-4-carbon). A stored value is used as it is.
     architect_model: str = Field(
         default=DEFAULT_PRIMARY_MODEL,
         description="Plan 13: Gemini model for specification decomposition and DAG generation.",
@@ -571,9 +571,9 @@ class AgentModelSettings(BaseModel):
         description="FD-4CI-b: thinking budget (tokens) sent with the architect's plan call and the developer's calls "
                     "(lead decomposition, swarm juniors, single-call generation) on budget-family models (Gemini "
                     "3.x and earlier); 0 = no thinking config is sent (the model's own default, as before). "
-                    "Gemini 4 thinking-level models (Argon, Carbon, and any custom model stored with the LEVEL "
-                    "style) use their role's thinking level (thinking_levels) instead; the typed-IaC junior call and "
-                    "repair calls keep their own budgets; the critic, decomposer and compliance calls send none.",
+                    "Gemini 4 thinking-level models (Neon, Hydrogen, Carbon, Argon, and any custom model stored with "
+                    "the LEVEL style) use their role's thinking level (thinking_levels) instead; the typed-IaC junior "
+                    "call and repair calls keep their own budgets; the critic, decomposer and compliance calls send none.",
     )
     max_swarm_token_envelope: int = Field(
         default=350_000,

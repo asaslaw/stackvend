@@ -164,7 +164,7 @@ class TestArchitectStructuredOutputs(unittest.TestCase):
     def test_decompose_with_mock_gemini_client(self):
         """Verify decompose configures native response_schema=ArchitecturePlanDAG and populates markdown."""
         # The Gemini 3.x request shape (temperature, 16,384) is asserted below: pin that model explicitly (the
-        # settings default is gemini-4-carbon since DEFAULT-MODEL-GEMINI-4-CARBON; its shape: test_gemini_4_carbon).
+        # settings default is gemini-4-neon since NEON-DEFAULT-PRIMARY; its shape: test_gemini_4_neon).
         agent = ArchitectAgent(project_id="test-project", model_name="gemini-3.8-flash")
         mock_client = MagicMock()
         mock_response = MagicMock()

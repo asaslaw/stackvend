@@ -2,7 +2,7 @@
 
 REPLICATED FILE: 8 identical copies live in shared/, apps/{billing-alert-drain,control-center,finops-enforcer,
 orchestrator-gateway,project-vending,spec-ingestion}/shared/ and mcp-servers/terraform/shared/ (parity:
-tests/test_argon_compat.py, tests/test_gemini_4_carbon.py). Edit all.
+tests/test_argon_compat.py, tests/test_gemini_4_carbon.py, tests/test_gemini_4_neon.py). Edit all.
 
 Gemini <= 3.x takes `ThinkingConfig(thinking_budget=N)` and honours temperature/top_p/top_k. Gemini 4 Argon
 (`gemini-4-argon`, Vertex locations global/us/eu) rejects `thinking_budget`, MINIMAL thinking, candidate_count,
@@ -11,6 +11,12 @@ counts thinking inside max_output_tokens and caps non-streaming output at 32,768
 Gemini 4 Carbon (`gemini-4-carbon`, GA on Vertex global/us; owner 11-10, register row GEMINI-4-CARBON) takes the
 same request rules as Argon under its own family entry (probed 11-10: thinking_budget, MINIMAL thinking and the
 penalty params answer HTTP 400; thinking_level LOW/MEDIUM is accepted).
+Gemini 4 Neon (`gemini-4-neon`, GA 2026-11-18; owner 11-24, NEON-DEFAULT-PRIMARY) and Gemini 4 Hydrogen
+(`gemini-4-hydrogen`, GA 2026-11-12; owner 11-26, GEMINI-4-HYDROGEN) were live-probed 2026-11-26
+(docs/handoff/FD-161-probes-1126.jsonl): both accept thinking_level LOW/MEDIUM/HIGH, reject thinking_budget,
+MINIMAL thinking and frequency/presence penalties with HTTP 400, accept temperature/top_p/top_k (not observable, so
+sampling_params_honoured=False), accept candidate_count=2 (unlike Argon/Carbon), and stay capped at 32,768 tokens
+(P10 stopped early and did not prove a higher cap). cached_content stays inherited in rejected_params.
 
 The family of a model id comes from the explicit table below (exact ids, plus `<known id>-<suffix>` for a versioned
 or preview build of a known id; a `publishers/google/models/` path prefix is stripped). Nothing is inferred from a
@@ -29,15 +35,19 @@ budget-family request never read the settings. A caller may pass `custom_familie
 For a budget-family model every function here returns its input unchanged (Flash requests stay byte-identical;
 tests/fixtures/argon_flash_request_configs.json).
 
-DEFAULT-MODEL-GEMINI-4-CARBON (owner 11-11): DEFAULT_PRIMARY_MODEL (gemini-4-carbon) is the code default of every
-model role and DEFAULT_FALLBACK_MODELS the default fallback list (DEFAULT-FALLBACK-CHAIN, owner 11-13: gemini-4-argon,
-gemini-3.8-flash, gemini-3.7-flash); shared/settings.py takes both from here. Stored settings are never rewritten: an install keeps the models its settings name.
+NEON-DEFAULT-PRIMARY (owner 11-24) & FALLBACK-NEWEST-MODELS (owner 11-26): DEFAULT_PRIMARY_MODEL (gemini-4-neon) is
+the code default of every model role and DEFAULT_FALLBACK_MODELS the default fallback list (gemini-4-hydrogen,
+gemini-3.8-flash, gemini-4-carbon); shared/settings.py takes both from here. Stored settings are never rewritten: an
+install keeps the models its settings name.
 
-Vertex location (same row): Argon and Carbon are not served by every Vertex location, so VERTEX_LOCATIONS lists, per
-family name, the locations proven to serve it (today `global` only, live-probed 11-11). `vertex_location_for(model,
-configured)` returns the configured location when the model's family is served there (or has no entry: Gemini 3.x and
-stored custom styles keep the configured location), else VERTEX_GLOBAL_LOCATION, which every entry includes. An empty
-configured location is `global` for every model. Exact family lookup, no substring.
+Vertex location (DEFAULT-MODEL-GEMINI-4-CARBON 11-11; NEON-DEFAULT-PRIMARY, GEMINI-4-HYDROGEN): Argon and Carbon
+are not served by every Vertex location, and Neon/Hydrogen have global-only prices in MODEL_PRICING (even though
+P11 answered 200 on us/eu, regional calls cost 10% more), so VERTEX_LOCATIONS lists, per family name, the served
+locations used by the platform (`global` only; Argon/Carbon
+probed 11-11, Neon/Hydrogen probed 11-26). `vertex_location_for(model, configured)` returns the configured location
+when the model's family is served there (or has no entry: Gemini 3.x and stored custom styles keep the configured
+location), else VERTEX_GLOBAL_LOCATION, which every entry includes. An empty configured location is `global` for
+every model. Exact family lookup, no substring.
 """
 from __future__ import annotations
 
@@ -49,9 +59,9 @@ from typing import Any, Dict, FrozenSet, Iterable, Mapping, Optional
 logger = logging.getLogger("castor-gemini-model-config")
 
 __all__ = ["UNSUPPORTED_MODEL_CONFIG", "UnsupportedModelConfig", "Purpose", "ThinkingControl", "ModelFamily",
-           "BUDGET_FAMILY", "ARGON_FAMILY", "CARBON_FAMILY", "MODEL_FAMILIES", "ARGON_THINKING_LEVEL",
-           "THINKING_RESERVE_TOKENS", "SAMPLING_PARAMS", "STYLE_LEVEL", "STYLE_BUDGET", "REQUEST_STYLES",
-           "LEVEL_STYLE_FAMILY", "STYLE_FAMILIES", "THINKING_LEVELS", "DEFAULT_THINKING_LEVELS",
+           "BUDGET_FAMILY", "ARGON_FAMILY", "CARBON_FAMILY", "NEON_FAMILY", "HYDROGEN_FAMILY", "MODEL_FAMILIES",
+           "ARGON_THINKING_LEVEL", "THINKING_RESERVE_TOKENS", "SAMPLING_PARAMS", "STYLE_LEVEL", "STYLE_BUDGET",
+           "REQUEST_STYLES", "LEVEL_STYLE_FAMILY", "STYLE_FAMILIES", "THINKING_LEVELS", "DEFAULT_THINKING_LEVELS",
            "MODEL_ID_MAX_LENGTH", "is_model_id_syntax", "canonical_model_id", "known_model_id",
            "resolve_model_family", "validate_model_id", "validate_model_ids", "validate_custom_families",
            "validate_thinking_levels", "thinking_level_for", "thinking_config_for", "max_output_tokens_for",
@@ -105,6 +115,17 @@ CARBON_FAMILY = ModelFamily(name="gemini-4-carbon", thinking=ARGON_FAMILY.thinki
                             non_streaming_max_output_tokens=ARGON_FAMILY.non_streaming_max_output_tokens,
                             sampling_params_honoured=ARGON_FAMILY.sampling_params_honoured,
                             rejected_params=ARGON_FAMILY.rejected_params)
+# Gemini 4 Neon (owner 11-24, NEON-DEFAULT-PRIMARY) & Hydrogen (owner 11-26, GEMINI-4-HYDROGEN): live-probed
+# 2026-11-26 (docs/handoff/FD-161-probes-1126.jsonl). Same rules as Argon/Carbon except candidate_count=2 returned 200
+# (P7/P7b), so candidate_count is not in rejected_params. cached_content is inherited (not probed); P10 stopped early
+# at 2,766 / 3,270 tokens so non_streaming_max_output_tokens stays 32,768 until a higher cap is proven.
+_NEON_REJECTED_PARAMS = frozenset({"frequency_penalty", "presence_penalty", "cached_content"})
+NEON_FAMILY = ModelFamily(name="gemini-4-neon", thinking=ThinkingControl.LEVEL,
+                          non_streaming_max_output_tokens=32_768, sampling_params_honoured=False,
+                          rejected_params=_NEON_REJECTED_PARAMS)
+HYDROGEN_FAMILY = ModelFamily(name="gemini-4-hydrogen", thinking=ThinkingControl.LEVEL,
+                              non_streaming_max_output_tokens=32_768, sampling_params_honoured=False,
+                              rejected_params=_NEON_REJECTED_PARAMS)
 
 MODEL_FAMILIES: Dict[str, ModelFamily] = {
     "gemini-1.5-flash": BUDGET_FAMILY,
@@ -120,26 +141,33 @@ MODEL_FAMILIES: Dict[str, ModelFamily] = {
     "gemini-3.8-pro": BUDGET_FAMILY,
     "gemini-4-argon": ARGON_FAMILY,
     "gemini-4-carbon": CARBON_FAMILY,
+    "gemini-4-neon": NEON_FAMILY,
+    "gemini-4-hydrogen": HYDROGEN_FAMILY,
 }
 
-# DEFAULT-MODEL-GEMINI-4-CARBON (owner 11-11: "i want to default stackvend to ... gemini-4-carbon. It is just
-# superior."; "gemini-4-argon should be the fall back"): the code default of every model role and the default
-# fallback list (shared/settings.py AgentModelSettings and get_model_cascade_for_agent). New installs only: stored
-# settings keep their models.
-DEFAULT_PRIMARY_MODEL = "gemini-4-carbon"
-# DEFAULT-FALLBACK-CHAIN (owner 11-13: "yes, make that the default for new installs too"): Argon, then the two Flash
-# models (separate capacity when the Gemini 4 models are overloaded). New installs only, like the primary.
-DEFAULT_FALLBACK_MODELS = ("gemini-4-argon", "gemini-3.8-flash", "gemini-3.7-flash")
+# NEON-DEFAULT-PRIMARY (owner 11-24: "we should update our default models to be neon moving forward";
+# owner-rules.md §5: frontier models become the default once GA): the code default of every model role
+# (shared/settings.py AgentModelSettings and get_model_cascade_for_agent). New installs only: stored settings keep
+# their models.
+DEFAULT_PRIMARY_MODEL = "gemini-4-neon"
+# FALLBACK-NEWEST-MODELS (owner 11-26: "fallback to the last 2-3 released models"; owner-rules.md §5): (1) newest GA
+# model other than the primary (gemini-4-hydrogen, GA 2026-11-12), (2) newest GA Flash-tier model of the previous
+# generation so a separate-capacity model stays within the QA judge's reach (gemini-3.8-flash, GA 2026-09-02),
+# (3) newest GA current-generation model other than primary and (1) (gemini-4-carbon, GA 2026-11-10). New installs
+# only, like the primary.
+DEFAULT_FALLBACK_MODELS = ("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-4-carbon")
 
-# Vertex AI locations PROVEN to serve a family, keyed by ModelFamily.name (exact). A family without an entry (Gemini
-# 3.x, a stored custom style) is called on the configured location unchanged. Every entry includes the global
-# endpoint. Only probed locations are listed (RT F5, live probe 11-11: `global` answers 200 for Argon and Carbon; the
-# `us` multi-region endpoint answered 400 and the `us`/`eu` regional-endpoint hosts did not resolve), so a configured
-# us / eu / regional location sends these models to `global`.
+# Vertex AI locations used by the platform, keyed by ModelFamily.name (exact). A family without an entry (Gemini 3.x,
+# a stored custom style) is called on the configured location unchanged. Every entry includes the global endpoint.
+# Argon/Carbon: `global` only (probed 11-11: `us` answered 400 and `us`/`eu` regional hosts did not resolve).
+# Neon/Hydrogen: `us`/`eu` answered 200 (probed 11-26), but MODEL_PRICING holds global prices only and non-global
+# calls cost 10% more, so both stay on `global` until location-aware prices exist.
 VERTEX_GLOBAL_LOCATION = "global"
 VERTEX_LOCATIONS: Dict[str, FrozenSet[str]] = {
     ARGON_FAMILY.name: frozenset({VERTEX_GLOBAL_LOCATION}),
     CARBON_FAMILY.name: frozenset({VERTEX_GLOBAL_LOCATION}),
+    NEON_FAMILY.name: frozenset({VERTEX_GLOBAL_LOCATION}),
+    HYDROGEN_FAMILY.name: frozenset({VERTEX_GLOBAL_LOCATION}),
 }
 
 # OPEN-MODEL-SETTINGS (owner 11-10): the request style stored for a model that is not in MODEL_FAMILIES. LEVEL = the
@@ -156,8 +184,8 @@ MODEL_ID_MAX_LENGTH = 80
 _MODEL_ID_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-")
 
 # Argon thinking level per call purpose (owner 10-14: architect/repair LOW for bounded latency and output,
-# developer generation MEDIUM = the model default). MINIMAL is rejected by Argon and never used. Used for every
-# level family (Argon and Carbon) when the settings give no level for the role (THINKING-LEVEL-SETTINGS).
+# developer generation MEDIUM = the model default). MINIMAL is rejected by Gemini 4 and never used. Used for every
+# level family (Neon, Hydrogen, Carbon, Argon) when the settings give no level for the role (THINKING-LEVEL-SETTINGS).
 ARGON_THINKING_LEVEL: Dict[Purpose, str] = {
     Purpose.ARCHITECT: "LOW",
     Purpose.REPAIR: "LOW",

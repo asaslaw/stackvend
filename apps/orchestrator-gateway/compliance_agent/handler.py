@@ -68,7 +68,7 @@ except ImportError:
         from ..shared.settings import get_model_cascade_for_agent
     except ImportError:
         def get_model_cascade_for_agent(agent_name, project_id=None):
-            return [os.getenv("GEMINI_MODEL") or "gemini-4-carbon", "gemini-4-argon"]
+            return [os.getenv("GEMINI_MODEL") or "gemini-4-neon", "gemini-4-hydrogen"]
 
 # The settings role whose model and cascade the compliance agent uses (COMPLIANCE-FOLLOWS-ARCHITECT-MODEL, owner 11-11).
 COMPLIANCE_MODEL_ROLE = "architect"

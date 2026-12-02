@@ -23,7 +23,7 @@ except ImportError:
         from ..shared.cooldown_manager import is_rate_limit_error, is_transient_vertex_error
     except ImportError:
         def get_model_cascade_for_agent(agent_name, project_id=None):
-            return ["gemini-4-carbon", "gemini-4-argon"]
+            return ["gemini-4-neon", "gemini-4-hydrogen"]
         def is_rate_limit_error(e):
             return "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e).upper()
         def is_transient_vertex_error(e):

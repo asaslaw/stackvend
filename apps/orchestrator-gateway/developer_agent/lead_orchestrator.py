@@ -47,7 +47,7 @@ except ImportError:
         )
     except ImportError:
         def get_model_cascade_for_agent(agent_name, project_id=None):
-            return ["gemini-4-carbon", "gemini-4-argon"]
+            return ["gemini-4-neon", "gemini-4-hydrogen"]
         def wait_for_rate_limit_cooldown(*args, **kwargs):
             return False
         def is_rate_limit_error(e):

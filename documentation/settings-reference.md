@@ -528,13 +528,13 @@ checked when you save, with one small live call:
 * **How:** through the client the agents use (the AI Studio key when one is configured, else Vertex AI on
   `GEMINI_LOCATION`), with that role's request settings (thinking level or budget, as the agents send it). The call
   asks for a short answer with at most 256 output tokens: a fraction of a cent per changed model (at most about
-  $0.005 on Gemini 4 Carbon), billed to the platform project like every other agent call.
+  $0.004 on Gemini 4 Neon), billed to the platform project like every other agent call.
 * **Refused:** a model the API refuses is not saved (HTTP 422, `MODEL_CHECK_FAILED`, with Google's message). A check
   that gets no answer within 20 s is refused too (`MODEL_CHECK_TIMEOUT`), and so is a save when no model client can be
   built (`MODEL_CHECK_UNAVAILABLE`). Nothing is stored when any check fails, and the page puts the refused field back
   to its saved value.
-* **Models without built-in rules:** the built-in ids (the Gemini 1.5 to 3.8 Flash and Pro ids, `gemini-4-argon` and
-  `gemini-4-carbon`) have fixed request rules. For any other id the check finds its request style from the API's
+* **Models without built-in rules:** the built-in ids (the Gemini 1.5 to 3.8 Flash and Pro ids, `gemini-4-argon`,
+  `gemini-4-carbon`, `gemini-4-neon` and `gemini-4-hydrogen`) have fixed request rules. For any other id the check finds its request style from the API's
   answers, never from the name: first the Gemini 3.x style (a thinking budget of 128 tokens and the sampling
   settings), then the Gemini 4 style (a thinking level, no budget, no sampling or penalty settings). The first style
   the API accepts is stored with the settings (`models.custom_families`, written only by this check) and used by every
@@ -554,27 +554,31 @@ checked when you save, with one small live call:
 * **Cost figures:** a model without a built-in price has an unknown cost. The token figures show "cost unknown"
   instead of a dollar amount, never $0.
 
-**Defaults.** A new install uses `gemini-4-carbon` (Gemini 4 Carbon) for every model role and `gemini-4-argon`
-(Gemini 4 Argon), then `gemini-3.8-flash`, then `gemini-3.7-flash` as the fallback models. An existing install keeps the models its saved settings name; nothing is
-migrated. Carbon costs several times more per pipeline run than `gemini-3.8-flash`: about 4.5 times on the simpler
-examples and 6 to 9 times on the harder ones in offline evaluations. You can pick any Gemini model id for each role on
-this page (for example `gemini-3.8-flash` to cut cost); each changed model gets the live check above when you save.
+**Defaults.** A new install uses `gemini-4-neon` (Gemini 4 Neon) for every model role and `gemini-4-hydrogen`
+(Gemini 4 Hydrogen), then `gemini-3.8-flash`, then `gemini-4-carbon` as the fallback models. An existing install keeps
+the models its saved settings name; nothing is migrated. At Vertex AI global online list price (`MODEL_PRICING`),
+Gemini 4 Neon is $3 input / $15 output per million tokens ($0.15 cached input), Gemini 4 Hydrogen is $1.50 / $7.50
+($0.075 cached), and Gemini 4 Carbon is $4 / $20 ($0.20 cached). StackVend's price table (not a Google-sourced list price) counts Gemini
+4 Argon at $4 / $20 ($0.20 cached) from 2026-12-01. You can pick any Gemini model id for
+each role on this page (for example `gemini-4-hydrogen` or `gemini-3.8-flash` to cut cost); each changed model gets
+the live check above when you save.
 
-Gemini 4 Argon, Gemini 4 Carbon and models saved with the Gemini 4 style are thinking-level models: the platform sends
-them the role's thinking level (see **Thinking Levels**) instead of a thinking budget, and leaves out the request
-settings they refuse. A fallback call uses the fallback model's own request rules. Gemini 4 Carbon costs $4 input /
-$20 output per million tokens at list price; Gemini 4 Argon $2 / $10 until 2026-11-30, then $4 / $20.
+Gemini 4 Neon, Hydrogen, Carbon, Argon and models saved with the Gemini 4 style are thinking-level models: the platform
+sends them the role's thinking level (see **Thinking Levels**) instead of a thinking budget, and leaves out the request
+settings they refuse (penalties and explicit caching; Neon and Hydrogen accept `candidate_count`, while Argon and Carbon
+refuse it). A fallback call uses the fallback model's own request rules.
 
 **Vertex AI location.** The platform services call Vertex AI on `GEMINI_LOCATION`, which the platform Terraform sets
-to `global` on every service and job whatever the install region; Carbon and Argon are called on `global` (the
-location StackVend has verified for them), so they work in every approved region. A Carbon or Argon call configured
-for any other location (`us`, `eu` or a region) is sent to `global` instead: this covers the FinOps advisor (which
-uses `GEMINI_LOCATION`) and the agent-quality evaluator's backup client (which uses `DEFAULT_GCP_REGION`; the
-platform Terraform does not set it, so it is `us-central1`). Gemini 3.x models keep the configured location.
+to `global` on every service and job whatever the install region; Neon, Hydrogen, Carbon and Argon are called on
+`global` (the location StackVend uses for them, and the only location in the platform price table), so they work in
+every approved region. A Neon, Hydrogen, Carbon or Argon call configured for any other location (`us`, `eu` or a
+region) is sent to `global` instead: this covers the FinOps advisor (which uses `GEMINI_LOCATION`) and the
+agent-quality evaluator's backup client (which uses `DEFAULT_GCP_REGION`; the platform Terraform does not set it, so
+it is `us-central1`). Gemini 3.x models keep the configured location.
 
 #### Architect Agent Model
 
-* **Key / default:** `models.architect_model`, `gemini-4-carbon`.
+* **Key / default:** `models.architect_model`, `gemini-4-neon`.
 * **What it does:** the model for specification decomposition, the architecture plan and task DAG, and the red-team
   critic (unless `ARCHITECT_CRITIC_MODEL` is set). If it fails, the services try the fallback models (see
   [section 11](#11-stored-settings-that-are-not-on-the-page)).
@@ -582,12 +586,12 @@ platform Terraform does not set it, so it is `us-central1`). Gemini 3.x models k
 
 #### Developer Agent Model
 
-* **Key / default:** `models.developer_model`, `gemini-4-carbon`.
+* **Key / default:** `models.developer_model`, `gemini-4-neon`.
 * **What it does:** the model for the lead developer and the junior developers (code, infrastructure and tests).
 
 #### FinOps Agent Model
 
-* **Key / default:** `models.finops_model`, `gemini-4-carbon`.
+* **Key / default:** `models.finops_model`, `gemini-4-neon`.
 * **What it does:** writes a short recommendation (at most three sentences) on each budget-breach approval card. One
   model call per card, made after the enforcement action and the card are written, so it never blocks or delays the
   enforcement; 20 s timeout, 256 answer tokens, no retry. The model sees only the workload id and the spend numbers
@@ -601,7 +605,7 @@ platform Terraform does not set it, so it is `us-central1`). Gemini 3.x models k
 
 #### Control Center Assistant Model
 
-* **Key / default:** `models.assistant_model`, `gemini-4-carbon`.
+* **Key / default:** `models.assistant_model`, `gemini-4-neon`.
 * **What it does:** the model behind the **StackVend Assistant** tab, and the model that writes a run's
   **After-Action Report** (then the fallback models; each with its own request rules and the **Other** thinking
   level). When no model answers, the report is written from the run's recorded stages and error only, its engine
@@ -640,16 +644,16 @@ variable that the platform Terraform sets (variable `gemini_model`, default `gem
 * **Key / default:** `models.thinking_levels`: `architect` LOW, `developer` MEDIUM, `repair` LOW, `auxiliary` LOW.
   On the page: **Architect**, **Developer**, **Repair** and **Other** (QA judges, compliance, the assistant and the
   FinOps advisor).
-* **What it does:** the thinking level sent to Gemini 4-style models (Gemini 4 Argon, Gemini 4 Carbon and models saved
-  with the Gemini 4 request style) for each role: LOW, MEDIUM or HIGH. MINIMAL is refused, because Gemini 4 rejects it.
+* **What it does:** the thinking level sent to Gemini 4-style models (Gemini 4 Neon, Gemini 4 Hydrogen, Gemini 4 Carbon,
+  Gemini 4 Argon and models saved with the Gemini 4 request style) for each role: LOW, MEDIUM or HIGH. MINIMAL is refused, because Gemini 4 rejects it.
   A role left out uses its default. Gemini 3.x models ignore it and use **Thinking Budget**. The output limit of such a
   call reserves room for thinking by level (LOW 4,096, MEDIUM 8,192, HIGH 16,384 tokens) and stays within 32,768;
   when that cap leaves less room for the answer than asked (for example HIGH with a 32,768 limit), the services log it
   once with the numbers.
 * **Who / when:** administrators; the next model call. A changed level is checked with one live call per affected
   model when you save.
-* **Safe / risky:** HIGH means more thinking tokens, so calls are slower and cost more. On Gemini 4 Carbon thinking is
-  billed as output at $20 per 1M tokens.
+* **Safe / risky:** HIGH means more thinking tokens, so calls are slower and cost more. On Gemini 4 Neon thinking is
+  billed as output at $15 per 1M tokens (Hydrogen $7.50, Carbon $20).
 
 #### Architect Token Limit (Override)
 
@@ -1263,7 +1267,7 @@ whole document. Saving the page keeps their current values.
 | `orchestration.ipam_connector_prefix` | 28 (26 to 29) | Size of Serverless VPC Access connector ranges (Google Cloud requires /28). |
 | `orchestration.ipam_subnet_prefix` | 24 (20 to 28) | Size of standard workload subnets. |
 | `orchestration.supported_terraform_versions` / `supported_tofu_versions` | see [Configuration](configuration.md) | The version drop-down lists. |
-| `models.fallback_models` | `["gemini-4-argon", "gemini-3.8-flash", "gemini-3.7-flash"]` | Models tried, in order, when an agent's model is rate-limited or unavailable. Ids are checked when saved. |
+| `models.fallback_models` | `["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-4-carbon"]` | Models tried, in order, when an agent's model is rate-limited or unavailable. Ids are checked when saved. |
 | `models.custom_directives` | empty | Extra operating instructions per agent role (at most 5 per agent), added to the architect and compliance prompts. Managed from the agent details on the **Multi-Agent Pipeline** tab. |
 | `orchestration.default_folder_id` | empty | Not used; the default folder is chosen on the GCP Folders tab. |
 | `orchestration.default_terraform_timeout_seconds` | 3600 | Not used at present. |

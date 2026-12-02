@@ -367,8 +367,8 @@ def test_understanding_settings_defaults_match_the_settings_models():
     assert (orch.terraform_version, orch.tofu_version) == ("1.5.7", "1.9.0")
     assert models.max_swarm_token_envelope == 350_000 and models.repair_model == ""
     assert {models.architect_model, models.developer_model, models.assistant_model,
-            models.finops_model} == {"gemini-4-carbon"}
-    assert models.fallback_models == ["gemini-4-argon", "gemini-3.8-flash", "gemini-3.7-flash"]
+            models.finops_model} == {"gemini-4-neon"}
+    assert models.fallback_models == ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-4-carbon"]
     assert (models.max_output_tokens, models.architect_max_output_tokens, models.developer_max_output_tokens) == (
         65536, 16384, 65536)
     assert (rt.default_python_version, rt.cloud_build_machine_type, rt.cloud_build_timeout_seconds) == (

@@ -1,7 +1,7 @@
 """
 Project Castor: Unit Tests for Agent Glass Pane & Continuous Evaluation Feedback Cockpit
 Verifies:
-1. Dynamic model resolution from Firestore platform_settings (default: gemini-4-carbon, DEFAULT-MODEL-GEMINI-4-CARBON)
+1. Dynamic model resolution from Firestore platform_settings (default: gemini-4-neon, NEON-DEFAULT-PRIMARY)
 2. Gemini 3.7 Flash LLM-as-a-judge evaluation scoring and schema parsing
 3. Heuristic deterministic fallback evaluation when Gemini is unavailable
 4. Strict enforcement of 5-directive ceiling per agent role
@@ -134,7 +134,7 @@ class TestAgentEvaluator(unittest.TestCase):
         mock_db.collection.return_value.document.return_value.get.return_value = mock_doc
 
         model_name = get_evaluation_model(mock_db)
-        self.assertEqual(model_name, "gemini-4-carbon")
+        self.assertEqual(model_name, "gemini-4-neon")
 
     def test_dynamic_model_resolution_custom(self):
         """Resolves customized model from platform settings in Firestore."""
@@ -193,7 +193,7 @@ class TestAgentEvaluator(unittest.TestCase):
 
         self.assertEqual(res["instruction_adherence_score"], 0.98)
         self.assertEqual(res["grounding_score"], 1.0)
-        self.assertEqual(res["eval_judge_model"], "gemini-4-carbon")
+        self.assertEqual(res["eval_judge_model"], "gemini-4-neon")
         self.assertIn("Exemplary", res["eval_summary"])
 
     def test_directive_ceiling_enforcement_in_settings(self):
