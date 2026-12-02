@@ -631,26 +631,26 @@ def test_unknown_stored_model_falls_back_to_the_schema_default(adv):
     sess = _Session(_Resp(200, _answer()))
     a = adv.FinopsAdvisor("host-proj", session=sess, read=lambda **k: SimpleNamespace(
         models=SimpleNamespace(finops_model="evil/../model")))
-    # the default (gemini-4-carbon since DEFAULT-MODEL-GEMINI-4-CARBON) is a level-family model: its thinking level
+    # the default (gemini-4-neon since NEON-DEFAULT-PRIMARY) is a level-family model: its thinking level
     # comes from the settings, served here as the defaults
     with patch.object(st, "get_platform_settings", lambda *a, **k: st.PlatformSettings()):
         a.recommend(_CardDB(), "appr-1", "shop-app", 1.0, 1.0)
     assert f"/models/{st.AgentModelSettings().finops_model}:generateContent" in sess.posts[0]["url"]
-    assert "/models/gemini-4-carbon:generateContent" in sess.posts[0]["url"]
+    assert "/models/gemini-4-neon:generateContent" in sess.posts[0]["url"]
 
 
 def test_default_model_on_a_regional_location_is_called_on_global(adv):
-    # DEFAULT-MODEL-GEMINI-4-CARBON: Carbon is not served on a region; the typed location rule sends it to global
+    # NEON-DEFAULT-PRIMARY: Neon is called on global (global-only price row); the typed location rule sends it to global
     import shared.settings as st
     sess = _Session(_Resp(200, _answer()))
     with patch.object(st, "get_platform_settings", lambda *a, **k: st.PlatformSettings()):
-        _advisor(adv, sess, model="gemini-4-carbon", location="us-central1").recommend(
+        _advisor(adv, sess, model="gemini-4-neon", location="us-central1").recommend(
             _CardDB(), "appr-1", "shop-app", 1.0, 1.0)
     assert sess.posts[0]["url"].startswith("https://aiplatform.googleapis.com/v1/projects/host-proj/locations/global/")
 
 
-@pytest.mark.parametrize("env,want", [("gemini-3.7-flash", "gemini-3.7-flash"), (None, "gemini-4-carbon"),
-                                      ("evil/../model", "gemini-4-carbon")], ids=["env", "no-env", "unusable-env"])
+@pytest.mark.parametrize("env,want", [("gemini-3.7-flash", "gemini-3.7-flash"), (None, "gemini-4-neon"),
+                                      ("evil/../model", "gemini-4-neon")], ids=["env", "no-env", "unusable-env"])
 def test_unreadable_settings_use_the_env_model_else_the_default(adv, monkeypatch, env, want):
     # DEFAULT-MODEL-GEMINI-4-CARBON RT D2 (as the agents' RT F2): a settings read failure never jumps to Carbon when
     # GEMINI_MODEL names a built-in model

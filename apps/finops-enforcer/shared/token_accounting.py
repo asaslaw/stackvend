@@ -31,6 +31,12 @@ MODEL_PRICING: Dict[str, Dict[str, float]] = {
     # Gemini 4 Carbon (owner 11-10, GEMINI-4-CARBON): Vertex AI list price, global online, from the Cloud Billing
     # Catalog (effective 2026-11-10). A launch discount, if any, is applied by Google as credits and is not shown here.
     "gemini-4-carbon": {"prompt_per_m": 4.00, "candidates_per_m": 20.00, "cached_prompt_per_m": 0.20},
+    # Gemini 4 Neon (owner 11-24, NEON-DEFAULT-PRIMARY): Vertex AI service C7E2-9256-1C43, global online, from the
+    # Cloud Billing Catalog (read 2026-11-26; SKUs BD37-A5DA-7EB1 input, 6C09-0CBD-7C87 output, FEAF-9EAF-DE2D cached).
+    "gemini-4-neon": {"prompt_per_m": 3.00, "candidates_per_m": 15.00, "cached_prompt_per_m": 0.15},
+    # Gemini 4 Hydrogen (owner 11-26, GEMINI-4-HYDROGEN): Vertex AI service C7E2-9256-1C43, global online, from the
+    # Cloud Billing Catalog (read 2026-11-26; SKUs F4D7-3BA1-107D input, E576-C50D-41EF output, 5B21-AB3A-5B24 cached).
+    "gemini-4-hydrogen": {"prompt_per_m": 1.50, "candidates_per_m": 7.50, "cached_prompt_per_m": 0.075},
     "default": {"prompt_per_m": 0.075, "candidates_per_m": 0.30},
 }
 

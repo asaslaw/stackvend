@@ -1,11 +1,11 @@
-"""DEFAULT-MODEL-GEMINI-4-CARBON (owner 11-11: "i want to default stackvend to ... gemini-4-carbon. It is just
-superior."; "gemini-4-argon should be the fall back").
+"""NEON-DEFAULT-PRIMARY / DEFAULT-MODEL-GEMINI-4-CARBON: product default model & fallback chain checks.
 
-Every model role defaults to gemini-4-carbon and the fallback list to ["gemini-4-argon", "gemini-3.8-flash", "gemini-3.7-flash"] (DEFAULT-FALLBACK-CHAIN 11-13) (new installs; stored settings
-are used as they are). Covers: the defaults and their single source, the copies, the env fallback path, the settings
-model outranking GEMINI_MODEL in the architect/developer agents, the Carbon -> Argon fallback request configs, the
-Vertex location rule, pricing, the thinking budget being ignored, and the eval harness keeping its pinned fallback.
-Fake clients only: no network, no LLM, no Firestore."""
+Every model role defaults to gemini-4-neon and the fallback list to ["gemini-4-hydrogen", "gemini-3.8-flash",
+"gemini-4-carbon"] (FALLBACK-NEWEST-MODELS, FD-161; new installs; stored settings are used as they are). Covers:
+the defaults and their single source, the copies, the env fallback path, the settings model outranking GEMINI_MODEL in
+the architect/developer agents, the primary -> fallback request configs, the Vertex location rule, pricing, the
+thinking budget being ignored, and the eval harness keeping its pinned fallback. Fake clients only: no network, no
+LLM, no Firestore."""
 import hermetic_guard  # noqa: F401  (first import)
 
 import ast
@@ -28,10 +28,12 @@ import shared.gemini_model_config as gmc  # noqa: E402
 from shared.gemini_model_config import Purpose, ThinkingControl  # noqa: E402
 
 REPO = cap.REPO_ROOT
+PRIMARY = "gemini-4-neon"
+HYDROGEN = "gemini-4-hydrogen"
 CARBON = "gemini-4-carbon"
 ARGON = "gemini-4-argon"
-# DEFAULT-FALLBACK-CHAIN (owner 11-13): the new-install fallback list (was ("gemini-4-argon",))
-FALLBACKS = (ARGON, "gemini-3.8-flash", "gemini-3.7-flash")
+# FALLBACK-NEWEST-MODELS (owner 11-26, FD-161): the new-install fallback list
+FALLBACKS = (HYDROGEN, "gemini-3.8-flash", CARBON)
 ROLE_FIELDS = ("architect_model", "developer_model", "finops_model", "assistant_model")
 
 
@@ -58,20 +60,20 @@ class _FakeTypes:
 
 # ------------------------------------------------------------------------------------------------ defaults
 def test_single_source_of_the_defaults():
-    assert gmc.DEFAULT_PRIMARY_MODEL == CARBON
+    assert gmc.DEFAULT_PRIMARY_MODEL == PRIMARY
     assert gmc.DEFAULT_FALLBACK_MODELS == FALLBACKS
 
 
 @pytest.mark.parametrize("field", ROLE_FIELDS)
-def test_every_role_defaults_to_carbon(field):
+def test_every_role_defaults_to_neon(field):
     S = _settings()
-    assert getattr(S.AgentModelSettings(), field) == CARBON
-    assert getattr(S.PlatformSettings().models, field) == CARBON
+    assert getattr(S.AgentModelSettings(), field) == PRIMARY
+    assert getattr(S.PlatformSettings().models, field) == PRIMARY
     # a stored document without a models section (a new install's first read) takes the defaults
-    assert getattr(S.platform_settings_from_stored({"version": 1}).models, field) == CARBON
+    assert getattr(S.platform_settings_from_stored({"version": 1}).models, field) == PRIMARY
 
 
-def test_repair_model_default_is_the_developer_model_and_fallback_is_argon():
+def test_repair_model_default_is_the_developer_model_and_fallback_is_default_chain():
     S = _settings()
     m = S.AgentModelSettings()
     assert m.repair_model == "" and m.fallback_models == list(FALLBACKS)
@@ -89,11 +91,11 @@ def test_stored_settings_are_used_as_they_are():
 
 
 def test_default_fallback_chain_new_installs_only():
-    """DEFAULT-FALLBACK-CHAIN (owner 11-13): a settings document that never stored fallback_models gets the 3-model
-    chain; a stored list (including the 11-11 default ["gemini-4-argon"]) is used exactly as stored."""
+    """FALLBACK-NEWEST-MODELS (owner 11-26): a settings document that never stored fallback_models gets the 3-model
+    chain; a stored list (including older defaults) is used exactly as stored."""
     S = _settings()
-    assert FALLBACKS == (ARGON, "gemini-3.8-flash", "gemini-3.7-flash")
-    for doc in ({"version": 3}, {"version": 3, "models": {"architect_model": CARBON}}):
+    assert FALLBACKS == (HYDROGEN, "gemini-3.8-flash", CARBON)
+    for doc in ({"version": 3}, {"version": 3, "models": {"architect_model": PRIMARY}}):
         assert S.platform_settings_from_stored(json.loads(json.dumps(doc))).models.fallback_models == list(FALLBACKS)
     for stored in ([ARGON], ["gemini-3.7-flash"], [ARGON, "gemini-3.8-flash"], ["gemini-3.8-flash", ARGON]):
         doc = {"version": 3, "models": {"fallback_models": list(stored)}}
@@ -105,7 +107,7 @@ def test_default_fallback_chain_new_installs_only():
     assert S.PlatformSettings(models={"fallback_models": list(FALLBACKS)}).models.fallback_models == list(FALLBACKS)
 
 
-def test_retired_fallback_purge_is_exact_and_defaults_to_argon():
+def test_retired_fallback_purge_is_exact_and_defaults_to_fallback_chain():
     S = _settings()
     assert S.PlatformSettings(models={"fallback_models": ["gemini-2.5-pro", "gemini-3.7-flash"]}
                               ).models.fallback_models == ["gemini-3.7-flash"]
@@ -115,16 +117,18 @@ def test_retired_fallback_purge_is_exact_and_defaults_to_argon():
 
 def test_defaults_are_level_family_models_with_their_own_prices():
     from shared.token_accounting import MODEL_PRICING, calculate_token_cost, extract_token_usage, model_pricing
-    for mid in (CARBON, ARGON):
+    for mid in (PRIMARY, HYDROGEN, CARBON, ARGON):
         assert gmc.resolve_model_family(mid, {}).thinking is ThinkingControl.LEVEL
         assert mid in MODEL_PRICING                       # its own row, never the "default" row or unknown
+    assert model_pricing(PRIMARY, date(2026, 11, 26)) == {"prompt_per_m": 3.00, "candidates_per_m": 15.00,
+                                                          "cached_prompt_per_m": 0.15}
     assert model_pricing(CARBON, date(2026, 11, 11)) == {"prompt_per_m": 4.00, "candidates_per_m": 20.00,
                                                          "cached_prompt_per_m": 0.20}
     assert calculate_token_cost(ARGON, 1_000_000, 1_000_000, on=date(2026, 11, 11)) == pytest.approx(12.0)
     assert calculate_token_cost(ARGON, 1_000_000, 1_000_000, on=date(2026, 12, 1)) == pytest.approx(24.0)
     resp = SimpleNamespace(usage_metadata=SimpleNamespace(prompt_token_count=10, candidates_token_count=5,
                                                           total_token_count=15))
-    for mid in (CARBON, ARGON):
+    for mid in (PRIMARY, HYDROGEN, CARBON, ARGON):
         rec = extract_token_usage(resp, model_name=mid)
         assert rec.cost_status == "PRICED" and rec.cost_usd is not None and rec.cost_usd > 0
 
@@ -132,7 +136,7 @@ def test_defaults_are_level_family_models_with_their_own_prices():
 def test_eval_pricing_has_rows_for_the_defaults():
     with open(os.path.join(REPO, "eval", "config", "pricing.json")) as f:
         models = json.load(f)["models"]
-    assert CARBON in models and ARGON in models
+    assert PRIMARY in models and HYDROGEN in models and CARBON in models and ARGON in models
 
 
 # ------------------------------------------------------------------------------------------------ copies
@@ -158,13 +162,13 @@ def test_cascade_defaults(monkeypatch):
     S = _settings()
     monkeypatch.delenv("GEMINI_MODEL", raising=False)
     for role in ("architect", "developer", "assistant", "finops"):
-        assert S.get_model_cascade_for_agent(role) == _chain(CARBON), role
+        assert S.get_model_cascade_for_agent(role) == _chain(PRIMARY), role
     # a name with no settings field: GEMINI_MODEL, else the default primary model (the compliance agent no longer
     # asks for this name: it uses the architect role, COMPLIANCE-FOLLOWS-ARCHITECT-MODEL)
-    assert S.get_model_cascade_for_agent("compliance") == _chain(CARBON)
+    assert S.get_model_cascade_for_agent("compliance") == _chain(PRIMARY)
     monkeypatch.setenv("GEMINI_MODEL", "gemini-3.7-flash")
     assert S.get_model_cascade_for_agent("compliance") == _chain("gemini-3.7-flash")
-    assert S.get_model_cascade_for_agent("developer") == _chain(CARBON)     # a role's setting outranks the env
+    assert S.get_model_cascade_for_agent("developer") == _chain(PRIMARY)     # a role's setting outranks the env
 
 
 def test_env_fallback_when_the_settings_cannot_be_read(monkeypatch):
@@ -174,9 +178,9 @@ def test_env_fallback_when_the_settings_cannot_be_read(monkeypatch):
         raise RuntimeError("settings unavailable")
     monkeypatch.setattr(S, "get_platform_settings", boom)
     monkeypatch.delenv("GEMINI_MODEL", raising=False)
-    assert S.get_model_cascade_for_agent("developer") == _chain(CARBON)
+    assert S.get_model_cascade_for_agent("developer") == _chain(PRIMARY)
     monkeypatch.setenv("GEMINI_MODEL", "")
-    assert S.get_model_cascade_for_agent("developer") == _chain(CARBON)
+    assert S.get_model_cascade_for_agent("developer") == _chain(PRIMARY)
     monkeypatch.setenv("GEMINI_MODEL", "gemini-3.8-flash")
     assert S.get_model_cascade_for_agent("developer") == _chain("gemini-3.8-flash")
     monkeypatch.setenv("GEMINI_MODEL", ARGON)
@@ -196,7 +200,7 @@ def test_agent_leads_with_the_settings_model_not_the_env(module, cls, role):
     agent_cls = getattr(importlib.import_module(module), cls)
     with patch.dict(os.environ, _no_client_env()):
         agent = agent_cls(project_id="")
-        assert agent.model_name == CARBON
+        assert agent.model_name == PRIMARY
         cascade = S.get_model_cascade_for_agent(role)
         assert cascade[0] == agent.model_name                       # nothing is inserted ahead of the settings
         explicit = agent_cls(project_id="", model_name="gemini-3.8-flash")
@@ -204,7 +208,7 @@ def test_agent_leads_with_the_settings_model_not_the_env(module, cls, role):
         agent.model_name = "gemini-3.8-flash"
         assert agent.model_name == "gemini-3.8-flash"
         agent.model_name = None
-        assert agent.model_name == CARBON
+        assert agent.model_name == PRIMARY
         ps = S.PlatformSettings(models={f"{role}_model": "gemini-3.8-flash"})
         with patch.object(S, "get_platform_settings", return_value=ps):    # a Settings change applies at once
             assert agent.model_name == "gemini-3.8-flash"
@@ -223,14 +227,14 @@ def test_compliance_agent_follows_the_architect_model_not_the_env(monkeypatch):
     S = _settings()
     ch, agent = _compliance(monkeypatch)
     assert ch.COMPLIANCE_MODEL_ROLE == "architect"
-    assert agent.model_name == CARBON
+    assert agent.model_name == PRIMARY
     ps = S.PlatformSettings(models={"architect_model": "gemini-3.8-flash", "developer_model": ARGON})
     with patch.object(S, "get_platform_settings", return_value=ps):
         assert agent.model_name == "gemini-3.8-flash"
     agent.model_name = ARGON                                   # an assigned model still wins
     assert agent.model_name == ARGON
     agent.model_name = None
-    assert agent.model_name == CARBON
+    assert agent.model_name == PRIMARY
 
 
 @pytest.mark.skipif(not gmc.sdk_supports_thinking_level(__import__("google.genai.types", fromlist=["x"])),
@@ -244,14 +248,14 @@ def test_compliance_rewriter_uses_the_architect_cascade_with_each_models_rules(m
             @staticmethod
             def generate_content(*, model, contents, config):
                 calls.append({"model": model, "config": config})
-                if model == CARBON:
+                if model == PRIMARY:
                     raise RuntimeError("503 UNAVAILABLE")
                 return SimpleNamespace(text="# Remediated plan\n" + "Private VMs with Cloud NAT. " * 5)
 
     agent.genai_client = Client()
     plan, _dag = agent.remediate_conflicts(["Folder enforces constraints/compute.vmExternalIpAccess."],
                                            "# Plan\nA VM with a public IP.", [], {})
-    assert [c["model"] for c in calls] == [CARBON, ARGON]
+    assert [c["model"] for c in calls] == [PRIMARY, HYDROGEN]
     for c in calls:
         cfg = c["config"]
         assert cfg.thinking_config.thinking_level.value == "LOW" and cfg.thinking_config.thinking_budget is None
@@ -261,9 +265,9 @@ def test_compliance_rewriter_uses_the_architect_cascade_with_each_models_rules(m
 
 @pytest.mark.skipif(not gmc.sdk_supports_thinking_level(__import__("google.genai.types", fromlist=["x"])),
                     reason="installed google-genai lacks thinking_level")
-def test_carbon_to_argon_fallback_uses_argons_own_request_rules():
-    """The red-team critic's real cascade (settings defaults): Carbon fails, Argon answers. Each request is built by
-    its own model's family rules: thinking level, no thinking_budget, no temperature."""
+def test_primary_to_first_fallback_uses_each_models_own_request_rules():
+    """The red-team critic's real cascade (settings defaults): primary fails, first fallback answers. Each request is
+    built by its own model's family rules: thinking level, no thinking_budget, no temperature."""
     from architect_agent import red_team_critic
     calls = []
 
@@ -272,14 +276,14 @@ def test_carbon_to_argon_fallback_uses_argons_own_request_rules():
             @staticmethod
             def generate_content(*, model, contents, config):
                 calls.append({"model": model, "config": config})
-                if model == CARBON:
+                if model == PRIMARY:
                     raise RuntimeError("429 RESOURCE_EXHAUSTED")
                 return cap._response('{"is_approved": true}')
 
     topo = SimpleNamespace(is_valid=True, cycle_detected=False, orphan_dependencies=[], ordering_violations=[])
-    critic = red_team_critic.RedTeamCritic(genai_client=Client(), model_name=CARBON)
+    critic = red_team_critic.RedTeamCritic(genai_client=Client(), model_name=PRIMARY)
     critic._invoke_llm_critic({"steps": []}, "spec", topo, None)
-    assert [c["model"] for c in calls] == [CARBON, ARGON]
+    assert [c["model"] for c in calls] == [PRIMARY, HYDROGEN]
     for c in calls:
         cfg = json.loads(cap.dump_config(c["config"]))
         assert cfg["thinking_config"] == {"thinking_level": "LOW"}, c["model"]
@@ -287,7 +291,7 @@ def test_carbon_to_argon_fallback_uses_argons_own_request_rules():
 
 
 @pytest.mark.parametrize("purpose", list(Purpose))
-@pytest.mark.parametrize("model", [CARBON, ARGON])
+@pytest.mark.parametrize("model", [PRIMARY, HYDROGEN, CARBON, ARGON])
 def test_thinking_budget_setting_is_ignored_for_the_default_models(purpose, model):
     for budget in (0, 1024, 2048):
         tc = gmc.thinking_config_for(model, budget, purpose, types=_FakeTypes, thinking_levels={})
@@ -301,9 +305,14 @@ def test_thinking_budget_setting_is_ignored_for_the_default_models(purpose, mode
 # ------------------------------------------------------------------------------------------------ Vertex location
 def test_vertex_location_rule():
     f = gmc.vertex_location_for
-    # RT F5: only proven locations are listed (global, live-probed 11-11): us / eu / regions go to global
-    assert gmc.VERTEX_LOCATIONS == {"gemini-4-argon": frozenset({"global"}), "gemini-4-carbon": frozenset({"global"})}
-    for model in (CARBON, ARGON, "publishers/google/models/gemini-4-carbon"):
+    # only global is in VERTEX_LOCATIONS (Argon/Carbon probed 11-11, Neon/Hydrogen probed 11-26): us/eu/regions -> global
+    assert gmc.VERTEX_LOCATIONS == {
+        "gemini-4-argon": frozenset({"global"}),
+        "gemini-4-carbon": frozenset({"global"}),
+        "gemini-4-neon": frozenset({"global"}),
+        "gemini-4-hydrogen": frozenset({"global"}),
+    }
+    for model in (PRIMARY, HYDROGEN, CARBON, ARGON, "publishers/google/models/gemini-4-neon"):
         assert f(model, "global") == "global" and f(model, " GLOBAL ") == "global"
         for loc in ("us", "eu", "us-central1", "europe-west1", "asia-northeast1", "", None):
             assert f(model, loc) == "global", (model, loc)
@@ -312,7 +321,7 @@ def test_vertex_location_rule():
     assert f("gemini-3.8-flash", "US-CENTRAL1") == "us-central1"
     assert f("acme-model-1", "europe-west1") == "europe-west1"
     # an empty configured location is global for every model (RT F6)
-    for model in ("gemini-3.8-flash", "acme-model-1", CARBON):
+    for model in ("gemini-3.8-flash", "acme-model-1", PRIMARY, CARBON):
         assert f(model, "") == "global" and f(model, None) == "global"
 
 
@@ -327,7 +336,7 @@ def _regions():
         return [ln.strip() for ln in f if ln.strip() and not ln.startswith("#")]
 
 
-@pytest.mark.parametrize("model", [CARBON, ARGON])
+@pytest.mark.parametrize("model", [PRIMARY, HYDROGEN, CARBON, ARGON])
 def test_a_platform_in_any_region_calls_the_defaults_where_they_are_served(model):
     regions = _regions()
     assert len(regions) > 30
@@ -375,8 +384,8 @@ def test_agent_clients_default_to_the_global_location(monkeypatch):
         assert DeveloperAgent(project_id="").location == "global"
 
 
-@pytest.mark.parametrize("model,expected", [(CARBON, "global"), (ARGON, "global"),
-                                            ("gemini-3.8-flash", "europe-west1")])
+@pytest.mark.parametrize("model,expected", [(PRIMARY, "global"), (HYDROGEN, "global"), (CARBON, "global"),
+                                            (ARGON, "global"), ("gemini-3.8-flash", "europe-west1")])
 def test_agent_evaluator_backup_client_uses_a_served_location(model, expected, monkeypatch):
     """The agent-quality evaluator's backup client (legacy Vertex SDK) used the platform region; a Gemini 4 model is
     sent to the global endpoint, a Gemini 3.x model keeps the region."""
@@ -409,7 +418,7 @@ def test_agent_evaluator_backup_client_uses_a_served_location(model, expected, m
 
 def test_agent_evaluator_default_model_is_the_settings_default():
     ae = importlib.import_module("shared.agent_evaluator")
-    assert ae.DEFAULT_EVALUATION_MODEL == gmc.DEFAULT_PRIMARY_MODEL == CARBON
+    assert ae.DEFAULT_EVALUATION_MODEL == gmc.DEFAULT_PRIMARY_MODEL == PRIMARY
 
 
 # ------------------------------------------------------------------------------------------------ eval harness pin
@@ -468,7 +477,7 @@ def _unreadable(monkeypatch, S):
 
 def test_unreadable_settings_keep_the_env_model_first(monkeypatch, caplog):
     """RT F2: settings that could not be read (no last good copy) are defaults no one chose: the env model (what the
-    services ran before) leads, logged at WARNING with the typed reason; never a silent jump to Carbon."""
+    services ran before) leads, logged at WARNING with the typed reason; never a silent jump to the code default."""
     S = _settings()
     _unreadable(monkeypatch, S)
     monkeypatch.setenv("GEMINI_MODEL", "gemini-3.7-flash")
@@ -483,7 +492,7 @@ def test_unreadable_settings_keep_the_env_model_first(monkeypatch, caplog):
         from developer_agent.handler import DeveloperAgent
         assert DeveloperAgent(project_id="").model_name == "gemini-3.7-flash"
     monkeypatch.delenv("GEMINI_MODEL")
-    assert S.get_model_cascade_for_agent("developer") == _chain(CARBON)   # no env: the code default, logged
+    assert S.get_model_cascade_for_agent("developer") == _chain(PRIMARY)   # no env: the code default, logged
 
 
 def test_stored_unknown_model_reset_keeps_the_env_model_first(monkeypatch):
@@ -491,25 +500,25 @@ def test_stored_unknown_model_reset_keeps_the_env_model_first(monkeypatch):
     monkeypatch.setattr(S, "_WARNED_MODEL_DEFAULTS", set())
     ps = S.platform_settings_from_stored({"version": 3, "models": {"developer_model": "acme-unknown-model",
                                                                    "architect_model": "gemini-3.8-flash"}})
-    assert ps.models.developer_model == CARBON                                   # reset to the default ...
+    assert ps.models.developer_model == PRIMARY                                  # reset to the default ...
     assert S.model_default_reason(ps.models, "developer_model") is S.ModelDefaultReason.UNSUPPORTED_STORED_MODEL
     assert S.model_default_reason(ps.models, "architect_model") is None          # ... only that field
     monkeypatch.setenv("GEMINI_MODEL", "gemini-3.7-flash")
     with patch.object(S, "get_platform_settings", return_value=ps):
         assert S.get_model_cascade_for_agent("developer") == _chain("gemini-3.7-flash")
         assert S.get_model_cascade_for_agent("architect") == _chain("gemini-3.8-flash")
-        assert S.get_model_cascade_for_agent("assistant") == _chain(CARBON)    # untouched default: Carbon
+        assert S.get_model_cascade_for_agent("assistant") == _chain(PRIMARY)   # untouched default: Neon
 
 
-def test_an_install_without_a_settings_document_gets_carbon(monkeypatch):
-    """No document is a fresh install: the defaults ARE its settings (not a read failure), so Carbon leads."""
+def test_an_install_without_a_settings_document_gets_neon(monkeypatch):
+    """No document is a fresh install: the defaults ARE its settings (not a read failure), so Neon leads."""
     S = _settings()
     _unreadable(monkeypatch, S)
     monkeypatch.setattr(S, "_read_stored_document", lambda project_id=None: None)
     monkeypatch.setenv("GEMINI_MODEL", "gemini-3.7-flash")
     ps = S.get_platform_settings()
     assert all(S.model_default_reason(ps.models, f) is None for f in S.ROLE_MODEL_FIELDS)
-    assert S.get_model_cascade_for_agent("developer") == _chain(CARBON)
+    assert S.get_model_cascade_for_agent("developer") == _chain(PRIMARY)
 
 
 def test_the_reason_is_never_stored_or_dumped():
@@ -566,7 +575,7 @@ def test_compliance_legacy_model_is_built_per_call_with_the_current_model(monkey
     legacy.generate_content("p")
     agent.model_name = ARGON
     legacy.generate_content("p")
-    assert built == [CARBON, ARGON]
+    assert built == [PRIMARY, ARGON]
 
 
 def test_compliance_legacy_call_uses_one_model_read_for_the_call_and_its_tokens(monkeypatch):
@@ -596,4 +605,4 @@ def test_compliance_legacy_call_uses_one_model_read_for_the_call_and_its_tokens(
     monkeypatch.setattr(ta, "record_agent_tokens", lambda *a, **k: None)
     agent.remediate_conflicts(["Folder enforces constraints/compute.vmExternalIpAccess."], "# Plan", [], {},
                               trace_id="t1")
-    assert len(reads) == 1 and built == [CARBON] and recorded == [CARBON]
+    assert len(reads) == 1 and built == [PRIMARY] and recorded == [PRIMARY]

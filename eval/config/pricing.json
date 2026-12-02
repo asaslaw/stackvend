@@ -19,6 +19,10 @@
     "gemini-4-argon": {"list_in_per_m": 4.00, "list_out_per_m": 20.00, "verified": false, "max_output_tokens": 32768,
                        "note": "third-party source (owner 10-14 task): intro $2/$10 per M in/out to 2026-11-30, $4/$20 from 2026-12-01 (cached $0.10 -> $0.20). The harness has no dated rows, so the row carries the higher (2026-12-01) list price: the budget ceiling stays an upper bound on both sides of the switch. 32768 = non-streaming output cap (no long decode)."},
     "gemini-4-carbon": {"list_in_per_m": 4.00, "list_out_per_m": 20.00, "verified": true, "max_output_tokens": 32768,
-                        "note": "Cloud Billing Catalog, Vertex AI, global online, effective 2026-11-10 (SKUs C47F-BE66-1A4E input, 1B77-85A0-B300 output; cached input $0.20). A launch discount, if any, is applied as credits and is not in the catalog. 32768 = the non-streaming output cap the platform uses for Carbon (Argon's; Carbon's own cap not measured)."}
+                        "note": "Cloud Billing Catalog, Vertex AI, global online, effective 2026-11-10 (SKUs C47F-BE66-1A4E input, 1B77-85A0-B300 output; cached input $0.20). A launch discount, if any, is applied as credits and is not in the catalog. 32768 = the non-streaming output cap the platform uses for Carbon (Argon's; Carbon's own cap not measured)."},
+    "gemini-4-neon": {"list_in_per_m": 3.00, "list_out_per_m": 15.00, "verified": true, "max_output_tokens": 32768,
+                      "note": "Cloud Billing Catalog, Vertex AI service C7E2-9256-1C43, global online, read 2026-11-26 (SKUs BD37-A5DA-7EB1 input, 6C09-0CBD-7C87 output; cached input $0.15 SKU FEAF-9EAF-DE2D). 32768 = non-streaming output cap (probe P10 stopped early at 2,766 tokens and did not prove a higher cap)."},
+    "gemini-4-hydrogen": {"list_in_per_m": 1.50, "list_out_per_m": 7.50, "verified": true, "max_output_tokens": 32768,
+                          "note": "Cloud Billing Catalog, Vertex AI service C7E2-9256-1C43, global online, read 2026-11-26 (SKUs F4D7-3BA1-107D input, E576-C50D-41EF output; cached input $0.075 SKU 5B21-AB3A-5B24). 32768 = non-streaming output cap (probe P10 stopped early at 3,270 tokens and did not prove a higher cap)."}
   }
 }

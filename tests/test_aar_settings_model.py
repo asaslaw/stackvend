@@ -20,11 +20,13 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 
 from platform_settings_defaults import default_platform_settings  # noqa: F401,E402  (autouse; row SWARM-TOK-1)
 
+PRIMARY = "gemini-4-neon"
 CARBON = "gemini-4-carbon"
 ARGON = "gemini-4-argon"
+HYDROGEN = "gemini-4-hydrogen"
 FLASH = "gemini-3.8-flash"
-# DEFAULT-FALLBACK-CHAIN (owner 11-13): the new-install fallback list (was [ARGON])
-DEFAULT_FALLBACKS = [ARGON, FLASH, "gemini-3.7-flash"]
+# FALLBACK-NEWEST-MODELS (owner 11-26): the new-install fallback list
+DEFAULT_FALLBACKS = [HYDROGEN, FLASH, CARBON]
 TELEMETRY = os.path.join(os.path.dirname(__file__), "..", "apps", "control-center", "routes", "telemetry.py")
 REPORT = {"executive_summary": "Deployed.", "root_cause": None, "blast_radius": None, "remediation": None}
 
@@ -73,7 +75,7 @@ _needs_level = pytest.mark.skipif(
 
 def test_role_is_the_control_center_assistant(tel):
     assert tel.AAR_MODEL_ROLE == "assistant"
-    assert tel._aar_model_cascade() == [CARBON, *DEFAULT_FALLBACKS]          # settings defaults
+    assert tel._aar_model_cascade() == [PRIMARY, *DEFAULT_FALLBACKS]          # settings defaults
     S = importlib.import_module("shared.settings")
     ps = S.PlatformSettings(models={"assistant_model": FLASH, "architect_model": ARGON,
                                     "fallback_models": ["gemini-3.7-flash"]})
@@ -82,14 +84,14 @@ def test_role_is_the_control_center_assistant(tel):
 
 
 @_needs_level
-def test_carbon_fails_argon_writes_the_report_each_with_its_own_rules(tel):
-    client = _Client({CARBON: RuntimeError("429 RESOURCE_EXHAUSTED"), ARGON: "```json\n" + json.dumps(REPORT) + "\n```"})
+def test_primary_fails_first_fallback_writes_the_report_each_with_its_own_rules(tel):
+    client = _Client({PRIMARY: RuntimeError("429 RESOURCE_EXHAUSTED"), HYDROGEN: "```json\n" + json.dumps(REPORT) + "\n```"})
     seen = []
     data, model = tel.aar_model_report("PROMPT", client_factory=_factory(client, seen))
-    assert model == ARGON and data == {"executive_summary": "Deployed.", "root_cause": None, "blast_radius": None,
-                                       "remediation": None}
+    assert model == HYDROGEN and data == {"executive_summary": "Deployed.", "root_cause": None, "blast_radius": None,
+                                          "remediation": None}
     assert seen == [tel.AAR_MODEL_TIMEOUT_SECONDS]
-    assert [c["model"] for c in client.calls] == [CARBON, ARGON]
+    assert [c["model"] for c in client.calls] == [PRIMARY, HYDROGEN]
     for c in client.calls:
         cfg = c["config"]
         assert cfg.thinking_config.thinking_level.value == "LOW" and cfg.thinking_config.thinking_budget is None
@@ -105,11 +107,11 @@ def test_a_gemini_3_model_keeps_its_request_unchanged(tel):
 
 
 def test_invalid_json_counts_as_a_failed_model(tel):
-    client = _Client({CARBON: "not json", ARGON: json.dumps(["a", "list"])})
+    client = _Client({PRIMARY: "not json", HYDROGEN: json.dumps(["a", "list"])})
     with pytest.raises(tel.AARModelFailure) as ei:
         tel.aar_model_report("PROMPT", client_factory=_factory(client))
     assert ei.value.code == tel.AAR_MODEL_CALL_FAILED
-    assert [f["model"] for f in ei.value.failures] == [CARBON, *DEFAULT_FALLBACKS]
+    assert [f["model"] for f in ei.value.failures] == [PRIMARY, *DEFAULT_FALLBACKS]
     assert "JSONDecodeError" in ei.value.failures[0]["error"] and "not an object" in ei.value.failures[1]["error"]
 
 
@@ -123,7 +125,7 @@ def test_no_client_is_a_typed_unavailable_without_a_call(tel):
 
 def test_api_key_never_appears_in_the_failure(tel, monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "AIzaSECRET-KEY-VALUE-123")
-    client = _Client({CARBON: RuntimeError("denied for key AIzaSECRET-KEY-VALUE-123"), ARGON: RuntimeError("x")})
+    client = _Client({PRIMARY: RuntimeError("denied for key AIzaSECRET-KEY-VALUE-123"), HYDROGEN: RuntimeError("x")})
     with pytest.raises(tel.AARModelFailure) as ei:
         tel.aar_model_report("PROMPT", client_factory=_factory(client))
     assert "AIzaSECRET" not in json.dumps(ei.value.as_record())
@@ -138,20 +140,20 @@ def _synth(tel, status="SUCCEEDED"):
 
 def test_report_names_the_model_that_wrote_it(tel):
     from services import model_check
-    client = _Client({CARBON: json.dumps(REPORT)})
+    client = _Client({PRIMARY: json.dumps(REPORT)})
     with patch.object(model_check, "default_client_factory", _factory(client)):
         aar = _synth(tel)
-    assert aar.model_used == CARBON and aar.model_failure is None and aar.executive_summary == "Deployed."
+    assert aar.model_used == PRIMARY and aar.model_failure is None and aar.executive_summary == "Deployed."
 
 
 def test_all_models_failed_is_typed_on_the_deterministic_report(tel, caplog):
     from services import model_check
-    client = _Client({CARBON: RuntimeError("500 INTERNAL"), ARGON: RuntimeError("503 UNAVAILABLE")})
+    client = _Client({PRIMARY: RuntimeError("500 INTERNAL"), HYDROGEN: RuntimeError("503 UNAVAILABLE")})
     with patch.object(model_check, "default_client_factory", _factory(client)), caplog.at_level("ERROR"):
         aar = _synth(tel)
     assert aar.model_used == tel.AAR_DETERMINISTIC_ENGINE
     assert aar.model_failure["code"] == tel.AAR_MODEL_CALL_FAILED
-    assert [m["model"] for m in aar.model_failure["models"]] == [CARBON, *DEFAULT_FALLBACKS]
+    assert [m["model"] for m in aar.model_failure["models"]] == [PRIMARY, *DEFAULT_FALLBACKS]
     assert "deployed (no health probe ran)" in aar.executive_summary    # recorded facts only
     assert tel.AAR_MODEL_CALL_FAILED in caplog.text
     assert json.loads(aar.model_dump_json())["model_failure"]["code"] == tel.AAR_MODEL_CALL_FAILED
@@ -186,11 +188,11 @@ BAD_ANSWERS = [
 def test_a_malformed_answer_fails_that_model_and_the_next_is_tried(tel, answer, why):
     good = {"executive_summary": "Stopped at terraform.", "root_cause": {"failing_component": "main.tf"},
             "remediation": {"recommended_mode": "ARCHITECT_AND_DEV"}}
-    client = _Client({CARBON: json.dumps(answer), ARGON: json.dumps(good)})
+    client = _Client({PRIMARY: json.dumps(answer), HYDROGEN: json.dumps(good)})
     data, model = tel.aar_model_report("PROMPT", client_factory=_factory(client))
-    assert model == ARGON and [c["model"] for c in client.calls] == [CARBON, ARGON]
+    assert model == HYDROGEN and [c["model"] for c in client.calls] == [PRIMARY, HYDROGEN]
     assert data["root_cause"].failing_component == "main.tf" and data["remediation"].recommended_mode == "FULL"
-    client = _Client({CARBON: json.dumps(answer), ARGON: json.dumps(answer)})
+    client = _Client({PRIMARY: json.dumps(answer), HYDROGEN: json.dumps(answer)})
     with pytest.raises(tel.AARModelFailure) as ei:
         tel.aar_model_report("PROMPT", client_factory=_factory(client))
     assert ei.value.code == tel.AAR_MODEL_CALL_FAILED and why in ei.value.failures[0]["error"]
@@ -199,14 +201,14 @@ def test_a_malformed_answer_fails_that_model_and_the_next_is_tried(tel, answer, 
 @pytest.mark.parametrize("answer", [a for a, _ in BAD_ANSWERS])
 def test_all_malformed_answers_give_the_labelled_deterministic_report(tel, answer):
     from services import model_check
-    client = _Client({CARBON: json.dumps(answer), ARGON: json.dumps(answer)})
+    client = _Client({PRIMARY: json.dumps(answer), HYDROGEN: json.dumps(answer)})
     with patch.object(model_check, "default_client_factory", _factory(client)):
         aar = tel.synthesize_after_action_report(
             trace_id="t1", product_id="shop", status="FAILED", harvested_interventions=[], error_message="boom",
             stages_dict={"terraform": {"status": "FAILED"}}, outputs_dict={}, cloud_logs=[], failed_stage="terraform")
     assert aar.model_used == tel.AAR_DETERMINISTIC_ENGINE
     assert aar.model_failure["code"] == tel.AAR_MODEL_CALL_FAILED
-    assert [m["model"] for m in aar.model_failure["models"]] == [CARBON, *DEFAULT_FALLBACKS]
+    assert [m["model"] for m in aar.model_failure["models"]] == [PRIMARY, *DEFAULT_FALLBACKS]
 
 
 def test_a_valid_failure_answer_builds_the_report_sections(tel):
@@ -215,12 +217,12 @@ def test_a_valid_failure_answer_builds_the_report_sections(tel):
                                                                  "failure_class": "IAM_PERMISSION_DENIED"},
             "blast_radius": {"provisioned_resources": ["bucket"], "failed_resource": "run"},
             "remediation": {"recommended_mode": "DEPLOY_ONLY", "immediate_action": "grant the role"}}
-    client = _Client({CARBON: json.dumps(good)})
+    client = _Client({PRIMARY: json.dumps(good)})
     with patch.object(model_check, "default_client_factory", _factory(client)):
         aar = tel.synthesize_after_action_report(
             trace_id="t1", product_id="shop", status="FAILED", harvested_interventions=[], error_message="boom",
             stages_dict={}, outputs_dict={}, cloud_logs=[])
-    assert aar.model_used == CARBON and aar.model_failure is None
+    assert aar.model_used == PRIMARY and aar.model_failure is None
     assert aar.root_cause.failure_class == "IAM_PERMISSION_DENIED"
     assert aar.blast_radius.provisioned_resources == ["bucket"]
     assert aar.remediation.recommended_mode == "DEPLOY_ONLY"

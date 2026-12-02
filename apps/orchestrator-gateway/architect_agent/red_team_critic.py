@@ -52,7 +52,7 @@ except ImportError:
         from ..shared.settings import get_model_cascade_for_agent
     except ImportError:
         def get_model_cascade_for_agent(agent_name, project_id=None):
-            return [os.getenv("GEMINI_MODEL") or "gemini-4-carbon", "gemini-4-argon"]
+            return [os.getenv("GEMINI_MODEL") or "gemini-4-neon", "gemini-4-hydrogen"]
 
 try:  # Argon compat (owner 10-14): per-model-family request rules; identity for Gemini <= 3.x
     from shared.gemini_model_config import Purpose, adapt_generate_config_kwargs, max_output_tokens_for

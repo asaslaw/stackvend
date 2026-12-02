@@ -73,6 +73,7 @@ python3 -m py_compile <changed .py files>
 
 ## Known doc drift
 - Open until per-service access ships: example 06's form prompt asks for the fulfillment worker with "internal ingress", but in a Public workload every Cloud Run service is public. The prompt is left as it is (it is spec input, and the phrase is deliberately not detected); the compliance stage warns (`ACCESS.INTERNAL_SERVICE_PUBLIC`), and the example's QA line does not claim the worker is shielded.
+- Open until the next scheduled platform release: `infra/platform/terraform.tfvars.example:65` comment still says `(new installs: gemini-4-carbon)` while host-platform files are frozen; the new-install default is `gemini-4-neon`.
 - Otherwise none known. Add new items here when you find them.
 
 ## Working conventions

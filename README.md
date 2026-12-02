@@ -5,7 +5,7 @@
 
 > **Full Stack IaC and Software Vending Engine** for Google Cloud, with AI agents across the whole software delivery lifecycle
 
-[![Version](https://img.shields.io/badge/version-v0.9.1--preview.4-orange.svg)](VERSION)
+[![Version](https://img.shields.io/badge/version-v0.9.1--preview.5-orange.svg)](VERSION)
 [![Status](https://img.shields.io/badge/status-public_preview-orange.svg)](#project-status)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/downloads/)
@@ -301,7 +301,7 @@ Each workload gets its own Google Cloud project and repository, with this standa
 
 ## AI models
 
-StackVend uses Google's `google-genai` SDK with Gemini models. The model for each role (architect, developer, repair, assistant) is a platform setting, with `ARCHITECT_CRITIC_MODEL` as an environment override for the critic; new installs default every role to `gemini-4-carbon` with `gemini-4-argon`, then `gemini-3.8-flash`, then `gemini-3.7-flash` as the fallbacks (several times the per-run cost of `gemini-3.8-flash`; any Gemini model id can be chosen in Settings). Two backends are supported: an AI Studio API key (Secret Manager secret `castor-gemini-api-key`, or `GEMINI_API_KEY`) and Vertex AI through the services' service accounts. See [`documentation/configuration.md`](documentation/configuration.md#2-ai-model-settings).
+StackVend uses Google's `google-genai` SDK with Gemini models. The model for each role (architect, developer, repair, finops, assistant) is a platform setting, with `ARCHITECT_CRITIC_MODEL` as an environment override for the critic; new installs default every role to `gemini-4-neon` ($3 / $15 per 1M input/output tokens at Vertex AI global online list price) with `gemini-4-hydrogen`, then `gemini-3.8-flash`, then `gemini-4-carbon` as the fallbacks (any Gemini model id can be chosen in Settings). Two backends are supported: an AI Studio API key (Secret Manager secret `castor-gemini-api-key`, or `GEMINI_API_KEY`) and Vertex AI through the services' service accounts. See [`documentation/configuration.md`](documentation/configuration.md#2-ai-model-settings).
 
 ---
 

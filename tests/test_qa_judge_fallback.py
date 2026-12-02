@@ -34,6 +34,7 @@ from qa_auditor.platform_facts import build_platform_facts  # noqa: E402
 settings_mod = importlib.import_module("shared.settings")   # the module the product's `from shared.settings` gets
 
 CARBON, ARGON, FLASH38, FLASH37 = "gemini-4-carbon", "gemini-4-argon", "gemini-3.8-flash", "gemini-3.7-flash"
+NEON, HYDROGEN = "gemini-4-neon", "gemini-4-hydrogen"
 CHAIN = (ARGON, FLASH38, FLASH37)
 SEC_OK = json.dumps({"passed": True, "critical_vulnerabilities": [], "summary": "ok"})
 ADH_OK = json.dumps({"instruction_adherence_score": 1.0, "grounding_score": 1.0, "missed_directives": [],
@@ -214,9 +215,9 @@ class _Timed(_Client):
         self.ends.append(self.now)
         return super().generate_content(model, contents, config)
 
-    def run(self, deadline, **kw):
+    def run(self, deadline, *, model=CARBON, **kw):
         kw.setdefault("fallback_models", CHAIN)
-        return judge_mod.call("p", CARBON, client=self, deadline=deadline, sleep=lambda s: None,
+        return judge_mod.call("p", model, client=self, deadline=deadline, sleep=lambda s: None,
                               clock=lambda: self.now, **kw)
 
 
@@ -238,23 +239,22 @@ def test_deadline_exactly_one_time_box_moves_on():
     assert c.boxes == [10.0 + FLOOR - judge_mod.JUDGE_DEADLINE_MARGIN_S, judge_mod.JUDGE_MIN_CALL_S]
 
 
-# ------------------------------------------------------------------ JUDGE-FALLBACK-FLASH-ROOM (owner 11-16)
+# ------------------------------------------------------------------ JUDGE-FALLBACK-FLASH-ROOM / FALLBACK-NEWEST-MODELS
 def test_live_1116_both_pro_models_time_out_flash_judges():
-    """ex01-1116 (security lens): gemini-4-carbon 504 at its bound, gemini-4-argon 504 at its bound; before the fix the
-    two 120 s calls used 240 s of the 300 s Stage 2 budget and the Flash models were 'not tried'. Now, with the real
-    Stage 2 limit and the platform chain: carbon keeps its full 120 s, argon is time-boxed to half of the room left
-    (87 s), and gemini-3.8-flash gets the rest (88 s) and gives the verdict, stamped as a fallback."""
+    """FALLBACK-NEWEST-MODELS (FD-161): the platform default chain puts the separate-capacity Flash model second
+    (Neon -> Hydrogen -> 3.8 Flash -> Carbon), so under the 300 s Stage 2 limit when Neon and Hydrogen both 504 at
+    their bound (120 s and 87 s), gemini-3.8-flash still gets 88 s and gives the verdict, stamped as a fallback."""
     import qa_auditor.coordinator as coord
 
-    c = _Timed({CARBON: [_Status(504)], ARGON: [_Status(504)]})
-    out = c.run(coord.STAGE_TWO_DEADLINE_S, fallback_models=None)     # the platform chain from the settings defaults
-    assert judge_mod._model_chain(CARBON, None) == [CARBON, ARGON, FLASH38, FLASH37]
-    assert c.asked == [CARBON, ARGON, FLASH38] and c.boxes == [120.0, 87.0, 88.0]
+    c = _Timed({NEON: [_Status(504)], HYDROGEN: [_Status(504)]})
+    out = c.run(coord.STAGE_TWO_DEADLINE_S, model=NEON, fallback_models=None)     # platform settings defaults
+    assert judge_mod._model_chain(NEON, None) == [NEON, HYDROGEN, FLASH38, CARBON]
+    assert c.asked == [NEON, HYDROGEN, FLASH38] and c.boxes == [120.0, 87.0, 88.0]
     assert out.model == FLASH38 and out.fallback is True and json.loads(out)["passed"] is True
-    assert out.fallback_outcomes == (f"{CARBON}: HTTP 504", f"{ARGON}: HTTP 504")
-    assert judge_mod.judge_stamp(out, CARBON) == {
-        "eval_judge_model": FLASH38, "eval_judge_fallback": True, "eval_judge_primary_model": CARBON,
-        "eval_judge_fallback_outcomes": [f"{CARBON}: HTTP 504", f"{ARGON}: HTTP 504"]}
+    assert out.fallback_outcomes == (f"{NEON}: HTTP 504", f"{HYDROGEN}: HTTP 504")
+    assert judge_mod.judge_stamp(out, NEON) == {
+        "eval_judge_model": FLASH38, "eval_judge_fallback": True, "eval_judge_primary_model": NEON,
+        "eval_judge_fallback_outcomes": [f"{NEON}: HTTP 504", f"{HYDROGEN}: HTTP 504"]}
     assert max(c.ends) <= coord.STAGE_TWO_DEADLINE_S - judge_mod.JUDGE_DEADLINE_MARGIN_S
 
 
@@ -356,10 +356,10 @@ def test_a_settings_read_for_the_chain_is_deducted_from_the_box(monkeypatch):
 
 
 @pytest.mark.parametrize("primary_cost_s", [0.5, None])   # a fast 504, and one that uses the whole call deadline
-def test_real_stage_two_budget_a_primary_504_reaches_argon(primary_cost_s):
+def test_real_stage_two_budget_a_primary_504_reaches_first_fallback(primary_cost_s):
     """The real numbers: Stage 2 limit STAGE_TWO_DEADLINE_S (300 s), per-call deadline JUDGE_TIMEOUT_S (120 s), the
     platform chain from the settings defaults. A 504 from the primary -- even one that took the full 120 s -- leaves
-    >= 120 s, so the judge asks gemini-4-argon at once (no same-model backoff in between) and it gives the verdict."""
+    >= 120 s, so the judge asks gemini-4-hydrogen at once (no same-model backoff in between) and it gives the verdict."""
     import qa_auditor.coordinator as coord
 
     cost = judge_mod.JUDGE_TIMEOUT_S if primary_cost_s is None else primary_cost_s
@@ -367,16 +367,16 @@ def test_real_stage_two_budget_a_primary_504_reaches_argon(primary_cost_s):
 
     class Timed(_Client):
         def generate_content(self, model, contents, config):
-            t["now"] += cost if model == CARBON else 30.0
+            t["now"] += cost if model == NEON else 30.0
             return super().generate_content(model, contents, config)
 
     assert coord.STAGE_TWO_DEADLINE_S - judge_mod.JUDGE_TIMEOUT_S >= judge_mod.JUDGE_TIMEOUT_S
-    c = Timed({CARBON: [_Status(504)]})
+    c = Timed({NEON: [_Status(504)]})
     slept = []
-    out = judge_mod.call("p", CARBON, client=c, deadline=coord.STAGE_TWO_DEADLINE_S, sleep=slept.append,
+    out = judge_mod.call("p", NEON, client=c, deadline=coord.STAGE_TWO_DEADLINE_S, sleep=slept.append,
                          clock=lambda: t["now"])        # fallback_models=None: the platform chain
-    assert judge_mod._model_chain(CARBON, None)[1] == ARGON
-    assert c.asked == [CARBON, ARGON] and slept == [] and out.model == ARGON and out.fallback is True
+    assert judge_mod._model_chain(NEON, None)[1] == HYDROGEN
+    assert c.asked == [NEON, HYDROGEN] and slept == [] and out.model == HYDROGEN and out.fallback is True
     assert t["now"] <= coord.STAGE_TWO_DEADLINE_S
 
 
@@ -504,7 +504,7 @@ def test_settings_unreadable_uses_the_agents_default_cascade(monkeypatch):
     monkeypatch.setattr(settings_mod, "get_platform_settings", unreadable)
     agents = settings_mod.get_model_cascade_for_agent("architect")
     assert agents[1:] == [m for m in settings_mod.DEFAULT_FALLBACK_MODELS if m != agents[0]]
-    assert judge_mod.platform_fallback_models(CARBON) == tuple(m for m in agents[1:] if m != CARBON)
+    assert judge_mod.platform_fallback_models(NEON) == tuple(m for m in agents[1:] if m != NEON)
 
 
 def test_chain_resolution_error_keeps_the_one_model_rule(monkeypatch):

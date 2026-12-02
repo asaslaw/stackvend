@@ -19,6 +19,22 @@ Changes that are not released yet are listed under `## [Unreleased]`, directly a
 
 ## [Unreleased]
 
+## [0.9.1-preview.5] - 2026-12-02
+
+Gemini 4 Neon and Gemini 4 Hydrogen are built in, and Gemini 4 Neon is the default primary model for new installs.
+
+**requires apply.sh: no**
+
+**Upgrading:** no platform Terraform change. On `0.9.1-preview.2`, `0.9.1-preview.3` or `0.9.1-preview.4`, **Update StackVend** (Settings ▸ Upgrades) installs this release: it rebuilds every service and job from the signed release tag and moves them to the new version. By default an administrator then approves the build in the Google Cloud console (Cloud Build ▸ History) within 60 minutes; approve only the build whose `_REQUEST_ID` substitution matches your request. New workload runs are refused until the update ends (runs already started continue). Without the button, run `PROJECT_ID=<id> bash scripts/upgrade.sh v0.9.1-preview.5` from the checkout you installed from. Model settings you have saved are kept; a role you never saved moves to Gemini 4 Neon (see **Changed**). To move a saved role to Gemini 4 Neon, choose it in **Settings ▸ Parameters** after the update.
+
+On `0.9.0-preview` or `0.9.1-preview.1` the button cannot install it (`TAG_UNRESOLVED`), and this release needs `0.9.1-preview.2`'s platform Terraform. Follow the **Upgrading** instructions of the `0.9.1-preview.2` section below (start no workload, check the tag, run `upgrade.sh`) with `v0.9.1-preview.5` in place of `v0.9.1-preview.2`; there `PROJECT_ID=<id> bash scripts/upgrade.sh v0.9.1-preview.5` runs `apply.sh apply` and then `deploy-services.sh --all-jobs`. Its Security notes (first-run sign-in client, upstream sync) apply to you too.
+
+### Changed
+- **Gemini 4 Neon (`gemini-4-neon`) and Gemini 4 Hydrogen (`gemini-4-hydrogen`) are built in, and `gemini-4-neon` is the default primary model for new installs.** Both use Gemini 4 thinking-level request rules (measured on Vertex AI) on the `global` endpoint and Cloud Billing Catalog global online list prices ($3.00 / $15.00 / $0.15 cached per 1M tokens for Neon; $1.50 / $7.50 / $0.075 cached for Hydrogen). New installs default every model role (`architect_model`, `developer_model`, `finops_model`, `assistant_model`; `repair_model` stays empty and follows `developer_model`) to `gemini-4-neon`, and follow the newest-models fallback rule: `gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-4-carbon`. Existing installs keep their saved model settings (no migration); an install that has not saved a model setting (for example no settings document, a document without a `models` section, or no stored fallback list) runs the new default for it after the update. Administrators can switch in **Settings ▸ Parameters** under **Agent AI Models & Limits** (saving runs one live check per changed role). Note: the built-in entry takes precedence immediately upon rollout over any stored custom entry for `gemini-4-neon` or `gemini-4-hydrogen` (the stored custom entry is pruned on the next Settings save), moving calls to `global` and recording list prices instead of showing cost unknown (`UNKNOWN_MODEL_PRICE`).
+
+### Known limitations
+- **When the architect model is Gemini 4 Neon, the QA stage's evaluation calls often take longer than their 120-second limit** (about half the time in our test runs). The QA stage then gets its verdict from the next model in your fallback list, as designed, so QA still runs in full; the evaluation is simply not done by Neon on those runs. A later release will measure Neon's answer times and set the limit from them.
+
 ## [0.9.1-preview.4] - 2026-11-28
 
 Rejecting a platform-action card now revokes the approval already issued, CI lint checks harden against the code they check, and the README's update and release-cadence sections are corrected.

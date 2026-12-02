@@ -57,10 +57,10 @@ class TestSettingsSchema(unittest.TestCase):
 
     def test_agent_models_defaults_and_plan13(self):
         models = AgentModelSettings()
-        self.assertEqual(models.architect_model, "gemini-4-carbon")
-        self.assertEqual(models.developer_model, "gemini-4-carbon")
-        self.assertEqual(models.finops_model, "gemini-4-carbon")
-        self.assertEqual(models.assistant_model, "gemini-4-carbon")
+        self.assertEqual(models.architect_model, "gemini-4-neon")
+        self.assertEqual(models.developer_model, "gemini-4-neon")
+        self.assertEqual(models.finops_model, "gemini-4-neon")
+        self.assertEqual(models.assistant_model, "gemini-4-neon")
         self.assertEqual(models.max_output_tokens, 65536)
         self.assertEqual(models.architect_max_output_tokens, 16384)
         self.assertEqual(models.developer_max_output_tokens, 65536)
@@ -68,7 +68,7 @@ class TestSettingsSchema(unittest.TestCase):
         self.assertEqual(models.get_developer_token_limit(), 65536)
         self.assertEqual(models.default_thinking_budget, 0)
         self.assertEqual(models.max_swarm_token_envelope, 350000)
-        self.assertEqual(models.fallback_models, ["gemini-4-argon", "gemini-3.8-flash", "gemini-3.7-flash"])
+        self.assertEqual(models.fallback_models, ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-4-carbon"])
 
         custom = AgentModelSettings(
             max_output_tokens=8192,

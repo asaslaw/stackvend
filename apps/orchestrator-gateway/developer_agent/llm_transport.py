@@ -508,8 +508,8 @@ def _reason_text(reason: Optional[str]) -> str:
 def model_provenance_record(outputs: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     """The run record of who wrote what: {summary, mixed, outputs}. `outputs` entries: {output, model,
     primary_model, fallback, fallback_reason}. Summary: "written by <model>" when every output came from one
-    model without a fallback; otherwise the main model plus each fallback output, e.g. "written by gemini-4-carbon;
-    task-db by gemini-4-argon (fallback: timeout)"."""
+    model without a fallback; otherwise the main model plus each fallback output, e.g. "written by gemini-4-neon;
+    task-db by gemini-4-hydrogen (fallback: timeout)"."""
     outs = [dict(o) for o in outputs if o.get("model")]
     models = [o["model"] for o in outs]
     if not outs:
