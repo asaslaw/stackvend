@@ -9,6 +9,7 @@ Hermetic: the cloud fakes of tests/test_fd4aq_w1_no_host_secret.py (no repo fetc
 command is a fake that "times out" at once (AQ-5), so the deploy returns its FAILED result without running anything.
 """
 import hermetic_guard  # noqa: F401  (first import)
+from platform_settings_defaults import default_platform_settings  # noqa: F401,E402  (autouse: the engine version reads Settings)
 
 import logging
 

@@ -1,0 +1,31 @@
+{
+  "description": "Backend record shape logged after the real init on live runs (OpenTofu 1.9.0, gcs backend, Per-workload runner). This is the logged summary, not the raw record: config key names, which keys are null, and the bucket and prefix values (no other value is ever logged). Every key other than bucket and prefix was null, so the config object is fully determined; the record's hash was not recorded. The bucket is compared with the run context's bucket; per-workload values are placeholders.",
+  "engine": "tofu_1.9.0",
+  "backend": {
+    "type": "gcs",
+    "config_keys": [
+      "access_token",
+      "bucket",
+      "credentials",
+      "encryption_key",
+      "impersonate_service_account",
+      "impersonate_service_account_delegates",
+      "kms_encryption_key",
+      "prefix",
+      "storage_custom_endpoint"
+    ],
+    "null_keys": [
+      "access_token",
+      "credentials",
+      "encryption_key",
+      "impersonate_service_account",
+      "impersonate_service_account_delegates",
+      "kms_encryption_key",
+      "storage_custom_endpoint"
+    ],
+    "values": {
+      "bucket": "<project_id>-tfstate",
+      "prefix": "workloads/<product_id>"
+    }
+  }
+}

@@ -22,6 +22,7 @@ a valid legacy deploy applies once with nothing changed; the kept Cloud Run time
 committed workflow passes as committed. Hermetic: no network, no ADC, no tofu (the engine is faked).
 """
 import hermetic_guard  # noqa: F401  (first import)
+from platform_settings_defaults import default_platform_settings  # noqa: F401,E402  (autouse: the engine version reads Settings)
 
 import ast
 import importlib.util

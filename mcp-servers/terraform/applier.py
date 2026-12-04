@@ -28,6 +28,7 @@ from service import callback_outputs   # FD-102: the outcome's outputs are the c
 from service import install_runner_identity_mode, ri, runner_creds   # FD-7L: install mode + brokered credentials
 from service import TOFU_TIME_LIMITS_SERVICE, DestroyPolicy            # FD-7L 5b: sync runs (server limits, EXP-7)
 from service import IaCEngineDowngradeBlockedError                     # FD-7L 5b part 2 (SAT-37): the plan run
+from service import DestroyBlocked                                     # typed policy refusals keep their class
 import runner_runs as rr                                               # FD-7L 5b: staged payload + result channel
 from shared.callbacks import guaranteed_callback_scope
 from shared.logging_utils import AgentLifecycle
@@ -419,6 +420,8 @@ def _run_sync_job(service, run: "BrokeredRun", environ: Mapping[str, str], *, pa
     with AgentLifecycle("Terraform-Applier-Job", product_id or "", trace_id or "", mode="CLOUD RUN JOB SYNC") as agent:
         try:
             res = _sync_result(service, run, environ, payload_session=payload_session, clock=clock)
+        except DestroyBlocked as refused:   # a typed policy refusal keeps its error_class and operator flag
+            res = dict(refused.result)
         except Exception as e:  # noqa: BLE001 - every outcome reaches the result document (fail loudly, typed)
             logger.error(f"synchronous {mode} run of '{product_id}' raised {type(e).__name__}: {e}")
             res = {"status": "FAILED", "error": f"{type(e).__name__}: {e}", "product_id": product_id,
@@ -530,13 +533,16 @@ def _run_deploy(service, product_id, trace_id, target_project_id, callback_url, 
 
             logger.info(f"🚀 tf-applier starting deployment for '{product_id}' [Trace: {trace_id}]")
 
-            res = service.deploy_workload(
-                product_id=product_id,
-                trace_id=trace_id,
-                hcl_files=hcl_files,
-                target_project_id=target_project_id,
-                branch=branch,
-            )
+            try:
+                res = service.deploy_workload(
+                    product_id=product_id,
+                    trace_id=trace_id,
+                    hcl_files=hcl_files,
+                    target_project_id=target_project_id,
+                    branch=branch,
+                )
+            except DestroyBlocked as refused:   # a typed policy refusal keeps its error_class and operator flag
+                res = dict(refused.result)
             if runner is not None:
                 res = runner.typed_result(res)   # FD-7L 2a: a broker failure during the run keeps its class
             res_status = res.get("status")

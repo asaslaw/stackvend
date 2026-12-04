@@ -90,12 +90,18 @@ _JSON_SUFFIXES = (".tf.json", ".tofu.json")
 
 
 def _entries(value: Any) -> List[Dict[str, Any]]:
-    """python-hcl2 renders a block kind as a list of dicts; Terraform JSON as one dict (or a list of them)."""
-    if isinstance(value, dict):
-        return [value]
-    if isinstance(value, list):
-        return [v for v in value if isinstance(v, dict)]
-    return []
+    """The block bodies of a block-kind value, in order. The platform's reader renders a block kind as a list of dicts;
+    Terraform JSON gives one object, or an array of them, and the engine reads an array nested in an array (at any
+    depth) as the same block list, so nested arrays are flattened at every depth. Anything else holds no block."""
+    out: List[Dict[str, Any]] = []
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            out.append(item)
+        elif isinstance(item, list):
+            stack.extend(reversed(item))
+    return out
 
 
 def _local_name(value: Any) -> Optional[str]:
@@ -319,17 +325,28 @@ def not_allowed_message(addresses: Iterable[str], state_addresses: Iterable[str]
 #    (OpenTofu loads `<name>.tofu` instead of `<name>.tf`, so it would shadow the platform's `backend.tf`).
 #  * POLICY.STATE_ENCRYPTION_FORBIDDEN: `terraform { encryption {} }` (OpenTofu state encryption; a key provider can
 #    run a program, and the platform must be able to read the state it migrates and archives).
-#  * POLICY.MODULE_SOURCE_NOT_LOCAL: a module call whose source is not a literal `./` / `../` path that the caller's
-#    `module_target_allowed` accepts, or that sets `version`.
-#  * APPLY.SOURCE_UNPARSEABLE: a configuration file that neither python-hcl2 / json nor OpenTofu's own parser
+#  * POLICY.MODULE_SOURCE_NOT_LOCAL: a module call whose source is a remote address, sets `version`, or names a local
+#    directory the caller's `module_target_allowed` refuses. POLICY.MODULE_SOURCE_NOT_LITERAL: a local source that is
+#    not a plain literal path (module_source_literal). POLICY.MODULE_DIR_MISSING: a local target directory that does not
+#    exist (OpenTofu's `init` fails on it as well). POLICY.MODULE_CYCLE / POLICY.MODULE_TREE_TOO_LARGE: a call that
+#    re-enters one of its own ancestors, or more than MODULE_TREE_MAX_KEYS module keys.
+#  * POLICY.PROVISIONER_FORBIDDEN: the key `provisioner` directly in a `resource` or `removed` block body.
+#  * POLICY.JSON_DUPLICATE_KEY: a JSON configuration or variables file with one name twice in one object ("//" exempt).
+#  * The source-reading contract (read_source): POLICY.SOURCE_NAME_NOT_ALLOWED (a file name outside SOURCE_NAME_CHARS),
+#    POLICY.SOURCE_TOO_LARGE (SOURCE_FILE_MAX_BYTES / SOURCE_WORKSPACE_MAX_BYTES), and APPLY.SOURCE_NOT_CHECKABLE for
+#    a code point outside the contract or a token the platform's reader and the engine's lexer would end differently.
+#  * APPLY.SOURCE_UNPARSEABLE: an HCL configuration file that neither python-hcl2 nor OpenTofu's own parser
 #    (`tofu fmt`, hcl_utils.hcl_parse_errors) can read. APPLY.SOURCE_NOT_CHECKABLE (review F4): an HCL file python-hcl2
-#    cannot read although OpenTofu's parser accepts it (or no OpenTofu binary could decide). Its content cannot be
+#    cannot read although OpenTofu's parser accepts it (or no OpenTofu binary could decide), and every JSON file json
+#    cannot read as one object (no engine verdict exists for JSON syntax, so it is never "proven broken"). Its content cannot be
 #    checked, so it is still refused (fail closed), under its own code so the measurement tells "unreadable to the
 #    platform" from "forbidden"; the detail names the line python-hcl2 stopped at.
 # Files: every `*.tf`, `*.tf.json`, `*.tofu`, `*.tofu.json` OpenTofu loads from the root module and from every local
-# module it calls (followed recursively), override files included; names OpenTofu itself ignores (a leading `.`, a
-# trailing `~`, `#...#`) are skipped exactly as OpenTofu skips them. The check reports; it never rewrites.
+# module it calls (followed per module key, recursively), override files included, plus the variables files of the
+# root (VARIABLE_FILE_SUFFIXES); names OpenTofu itself ignores (a leading `.`, a trailing `~`, `#...#`) are skipped
+# exactly as OpenTofu skips them. The check reports; it never rewrites.
 PREINIT_POLICY_STAGE = "preinit_policy"
+POSTINIT_POLICY_STAGE = "postinit_policy"
 POLICY_PROVIDER_ATTRIBUTE_FORBIDDEN = "POLICY.PROVIDER_ATTRIBUTE_FORBIDDEN"
 POLICY_REMOTE_STATE_FORBIDDEN = "POLICY.REMOTE_STATE_FORBIDDEN"
 POLICY_BACKEND_NOT_PLATFORM = "POLICY.BACKEND_NOT_PLATFORM"
@@ -337,9 +354,32 @@ POLICY_STATE_ENCRYPTION_FORBIDDEN = "POLICY.STATE_ENCRYPTION_FORBIDDEN"
 POLICY_MODULE_SOURCE_NOT_LOCAL = "POLICY.MODULE_SOURCE_NOT_LOCAL"
 POLICY_SOURCE_UNPARSEABLE = "APPLY.SOURCE_UNPARSEABLE"   # = service.APPLY_SOURCE_UNPARSEABLE (parity test)
 POLICY_SOURCE_NOT_CHECKABLE = "APPLY.SOURCE_NOT_CHECKABLE"
+POLICY_SOURCE_NAME_NOT_ALLOWED = "POLICY.SOURCE_NAME_NOT_ALLOWED"
+POLICY_SOURCE_TOO_LARGE = "POLICY.SOURCE_TOO_LARGE"
+POLICY_MODULE_SOURCE_NOT_LITERAL = "POLICY.MODULE_SOURCE_NOT_LITERAL"
+POLICY_MODULE_DIR_MISSING = "POLICY.MODULE_DIR_MISSING"
+POLICY_MODULE_CYCLE = "POLICY.MODULE_CYCLE"
+POLICY_MODULE_TREE_TOO_LARGE = "POLICY.MODULE_TREE_TOO_LARGE"
+POLICY_JSON_DUPLICATE_KEY = "POLICY.JSON_DUPLICATE_KEY"
+POLICY_PROVISIONER_FORBIDDEN = "POLICY.PROVISIONER_FORBIDDEN"
+POLICY_ENGINE_VERSION_NOT_CHECKED = "POLICY.ENGINE_VERSION_NOT_CHECKED"
+POLICY_MODULE_SET_MISMATCH = "POLICY.MODULE_SET_MISMATCH"
+POLICY_MODULE_MANIFEST_UNREADABLE = "POLICY.MODULE_MANIFEST_UNREADABLE"
+POLICY_CONTEXT_MISSING = "POLICY.CONTEXT_MISSING"
 PREINIT_POLICY_CODES = (POLICY_PROVIDER_ATTRIBUTE_FORBIDDEN, POLICY_REMOTE_STATE_FORBIDDEN, POLICY_BACKEND_NOT_PLATFORM,
                         POLICY_STATE_ENCRYPTION_FORBIDDEN, POLICY_MODULE_SOURCE_NOT_LOCAL, POLICY_SOURCE_UNPARSEABLE,
-                        POLICY_SOURCE_NOT_CHECKABLE)
+                        POLICY_SOURCE_NOT_CHECKABLE, POLICY_SOURCE_NAME_NOT_ALLOWED, POLICY_SOURCE_TOO_LARGE,
+                        POLICY_MODULE_SOURCE_NOT_LITERAL, POLICY_MODULE_DIR_MISSING, POLICY_MODULE_CYCLE,
+                        POLICY_MODULE_TREE_TOO_LARGE, POLICY_JSON_DUPLICATE_KEY, POLICY_PROVISIONER_FORBIDDEN,
+                        POLICY_ENGINE_VERSION_NOT_CHECKED, POLICY_MODULE_SET_MISMATCH,
+                        POLICY_MODULE_MANIFEST_UNREADABLE, POLICY_CONTEXT_MISSING)
+# A finding a developer can repair when it is the run's only kind of finding (owner 2026-11-30): a module directory the
+# configuration names but does not contain. Every other finding stops for an operator.
+DEVELOPER_REPAIRABLE_CODES = frozenset({POLICY_MODULE_DIR_MISSING})
+# The engines whose reading rules this policy was checked against (the four checksum-pinned engines; a test pins this
+# set equal to binary_checksums.BINARY_CHECKSUMS). Another engine gets POLICY.ENGINE_VERSION_NOT_CHECKED.
+POLICY_CHECKED_ENGINES = frozenset({("opentofu", "1.8.8"), ("opentofu", "1.9.0"), ("opentofu", "1.10.0"),
+                                    ("terraform", "1.5.7")})
 
 # `version` (owner F10, 11-01): the deprecated in-block version constraint OpenTofu still accepts; a constraint, never
 # a credential or an endpoint, so it is allowed on every provider (with `alias`, a meta-argument of every block).
@@ -434,37 +474,400 @@ def _finding(code: str, rel_file: str, detail: str) -> Dict[str, str]:
     return {"code": code, "file": rel_file, "detail": detail}
 
 
-def _parse_configuration_file(path: str, is_json: bool) -> Any:
-    with open(path, "r", encoding="utf-8") as fh:
-        if is_json:
-            return json.load(fh)
+# ----------------------------------------------------------------------------------------------- source reading
+# One reader for every configuration and variables file the policy checks (read_source). It reads the exact bytes once
+# and applies, in order:
+#  (a) the file name: only SOURCE_NAME_CHARS, ending in one of SOURCE_SUFFIXES (POLICY.SOURCE_NAME_NOT_ALLOWED);
+#  (b) the size: SOURCE_FILE_MAX_BYTES per file, SOURCE_WORKSPACE_MAX_BYTES per workspace (POLICY.SOURCE_TOO_LARGE);
+#  (c) the exact text: UTF-8, no newline translation (a lone CR is never read as a line break);
+#  (d) the code-point contract (APPLY.SOURCE_NOT_CHECKABLE): no C0 / C1 control character other than tab, LF and a CR
+#      directly before LF; no U+2028 / U+2029; U+FEFF only once, as the very first character;
+#  (e) the token rules (APPLY.SOURCE_NOT_CHECKABLE): each reader terminal is held to the engine lexer's rule for the
+#      same text, so a token the two readers would end in different places is refused:
+#      - a quoted-string character run holds no raw line break and no unescaped `%{` (a template directive);
+#      - an escaped interpolation (`$${...}`) holds no raw line break, no unescaped quote, and after its leading `$${` no
+#        unescaped `${` or `%{` (escapes resolved left to right as the engine resolves them: `$$${` is `$` + `$${`);
+#      - heredocs, file-wide: every line whose Go-TrimSpace form equals the marker of any heredoc must be the closing
+#        line of a heredoc with that marker, and a closing line is led only by characters Go trims (GO_SPACE);
+#      - a block label is a plain literal (one character run without `\`, `$` or `%`).
+#  JSON files: a name repeated in one object is POLICY.JSON_DUPLICATE_KEY ("//" comments exempt).
+# Values a policy rule reads are taken only under the plain-literal rule (plain_literal): one quoted character run with
+# no `\`, `$`, `%` or line break (HCL), or a JSON string with no `$` or `%`. For such a value the platform's reader and
+# the engine read the same characters; anything else is refused by the rule that reads it, never decoded here.
+SOURCE_NAME_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")
+VARIABLE_FILE_SUFFIXES = ("terraform.tfvars", ".auto.tfvars", ".tfvars.json")   # `.tfvars.json`: a deliberate superset
+SOURCE_SUFFIXES = _HCL_SUFFIXES + _JSON_SUFFIXES + VARIABLE_FILE_SUFFIXES + (".auto.tfvars.json",)
+# Both limits sit far above the largest platform-written file and workspace (tests/test_fd101_source_reading.py
+# measures them); a variables file may hold certificates or JSON documents.
+SOURCE_FILE_MAX_BYTES = 4 * 1024 * 1024
+SOURCE_WORKSPACE_MAX_BYTES = 32 * 1024 * 1024
+MODULE_TREE_MAX_KEYS = 256
+# Go's unicode.IsSpace set (what hclsyntax's bytes.TrimSpace trims around a heredoc's closing marker).
+GO_SPACE = ("\t\n\v\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+            "\u2028\u2029\u202f\u205f\u3000")
+_PLAIN_LITERAL_EXCLUDED = frozenset("\\$%\n")
+_JSON_PLAIN_EXCLUDED = frozenset("$%")
+_HEREDOC_NODES = ("heredoc_template", "heredoc_template_trim")
+_HEREDOC_MARKER_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")
+
+
+class DuplicateJsonKey(ValueError):
+    """A JSON object names one member twice (the engine keeps both; json keeps only the last)."""
+
+    def __init__(self, key: str):
+        super().__init__(f"duplicate JSON key {key!r}")
+        self.key = key
+
+
+def _no_duplicates(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    """json object_pairs_hook: a dict, or DuplicateJsonKey for a name given twice (the "//" comment key exempt)."""
+    out: Dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out and key != _JSON_COMMENT_KEY:
+            raise DuplicateJsonKey(key)
+        out[key] = value
+    return out
+
+
+def load_json_no_duplicates(text: str) -> Any:
+    """json.loads that refuses a repeated name at any depth (DuplicateJsonKey)."""
+    return json.loads(text, object_pairs_hook=_no_duplicates)
+
+
+def _hcl2_kids(node) -> list:
+    return [c for c in getattr(node, "children", []) if getattr(c, "data", None) is not None]
+
+
+def _hcl2_identifier(node) -> Optional[str]:
+    """identifier -> its single NAME token."""
+    if getattr(node, "data", None) == "identifier" and len(node.children) == 1:
+        return str(node.children[0])
+    return None
+
+
+def _hcl2_plain_string_token(node):
+    """expr_term/string -> its single STRING_CHARS token: one quoted character run with no interpolation. The platform's reader
+    lexes template directives (`%{...}`) and backslash escapes into the same token, so a caller that reads the value
+    also applies plain_literal."""
+    if getattr(node, "data", None) == "expr_term" and len(node.children) == 1:
+        node = node.children[0]
+    if getattr(node, "data", None) == "string" and len(node.children) == 1:
+        part = node.children[0]
+        if getattr(part, "data", None) == "string_part" and len(part.children) == 1:
+            tok = part.children[0]
+            if getattr(tok, "start_pos", None) is not None and getattr(tok, "type", None) == "STRING_CHARS":
+                return tok
+    return None
+
+
+def plain_literal(node) -> Optional[str]:
+    """The plain-literal rule: the value of a quoted string that is one character run holding no `\\`, `$`, `%` or
+    line break (the platform's reader then gives the source text itself, which is also the engine's value); else None."""
+    tok = _hcl2_plain_string_token(node)
+    if tok is None:
+        return None
+    text = str(tok)
+    return None if _PLAIN_LITERAL_EXCLUDED & set(text) else text
+
+
+def json_plain_literal(value: Any) -> Optional[str]:
+    """The plain-literal rule for a JSON string: no `$` and no `%` (no template at all); else None."""
+    if isinstance(value, str) and not (_JSON_PLAIN_EXCLUDED & set(value)):
+        return value
+    return None
+
+
+def _hcl2_lexable_view(text: str) -> Tuple[str, List[int]]:
+    """FD55-TFVARS F1: the view of `text` python-hcl2 7.3.1 can lex, and for every view offset (plus the end) the
+    offset in `text` where that character's source starts. OpenTofu accepts three forms python-hcl2's lexer rejects:
+    one leading UTF-8 BOM (dropped: +1 offset), CRLF line endings (each `\r\n` read as `\n`, mapped to its `\r`, so
+    an exclusive end before a line break never includes the `\r`), and a last line without a newline (e.g. a final
+    `#` / `//` comment: one `\n` appended, mapped to the end). Exact characters only; `text` itself is never
+    rewritten: callers slice the ORIGINAL text through the map."""
+    view: List[str] = []
+    orig: List[int] = []
+    i = 1 if text.startswith("\ufeff") else 0
+    n = len(text)
+    while i < n:
+        if text[i] == "\r" and i + 1 < n and text[i + 1] == "\n":
+            view.append("\n")
+            orig.append(i)
+            i += 2
+            continue
+        view.append(text[i])
+        orig.append(i)
+        i += 1
+    if not view or view[-1] != "\n":
+        view.append("\n")
+        orig.append(n)
+    orig.append(n)   # the view's end
+    return "".join(view), orig
+
+
+def _hcl2_top_level_body(text: str):
+    """(the top-level `body` node of `text` parsed by python-hcl2, the view -> `text` offset map), or (None, None)
+    when unparseable / python-hcl2 is missing. Parsed through _hcl2_lexable_view (FD55-TFVARS F1): node offsets
+    index the VIEW; translate them with the map (`orig[pos]`) before slicing `text`."""
+    try:
         import hcl2  # python-hcl2==7.3.1 (requirements.txt)
-        return hcl2.load(fh)
+    except ImportError:
+        return None, None
+    view, orig = _hcl2_lexable_view(text or "")
+    try:
+        tree = hcl2.parses(view)
+    except Exception:  # noqa: BLE001 - unparseable: structure unknown
+        return None, None
+    return next((c for c in _hcl2_kids(tree) if c.data == "body"), None), orig
 
 
-def _opentofu_parse_errors(path: str, name: str, parser_bin: Optional[str]) -> Optional[List[str]]:
-    """OpenTofu's own parser on one file (hcl_utils.hcl_parse_errors: [] parses, [msg] rejects, None undecided)."""
+def refused_code_point(text: str) -> Optional[Tuple[int, int]]:
+    """(code point, line) of the first character outside the source contract (rule (d) above), else None."""
+    for i, ch in enumerate(text):
+        cp = ord(ch)
+        if cp >= 0x20 and not (0x7F <= cp <= 0x9F) and cp not in (0x2028, 0x2029, 0xFEFF):
+            continue
+        if cp in (0x09, 0x0A) or (cp == 0x0D and text[i + 1:i + 2] == "\n") or (cp == 0xFEFF and i == 0):
+            continue
+        return cp, text.count("\n", 0, i) + 1
+    return None
+
+
+def template_opener(text: str, start: int = 0) -> Optional[str]:
+    """Scan `text[start:]` with HCL's quoted-template escapes, left to right: a backslash takes the next character;
+    `$${` and `%%{` are escapes. Returns the first unescaped `${`, `%{` or `"`, else None."""
+    i, n = start, len(text)
+    while i < n:
+        if text[i] == "\\":
+            i += 2
+        elif text.startswith(("$${", "%%{"), i):
+            i += 3
+        elif text.startswith(("${", "%{"), i):
+            return text[i:i + 2]
+        elif text[i] == '"':
+            return '"'
+        else:
+            i += 1
+    return None
+
+
+def _token_line(view: str, pos: int) -> int:
+    return view.count("\n", 0, pos) + 1
+
+
+def _string_token_problem(tok, view: str) -> Optional[str]:
+    """Rule (e) for one STRING_CHARS / ESCAPED_INTERPOLATION token, else None."""
+    text, kind = str(tok), getattr(tok, "type", "")
+    where = f" at line {_token_line(view, tok.start_pos)}"
+    if kind == "STRING_CHARS":
+        if "\n" in text:
+            return "a quoted string holds a raw line break" + where
+        if template_opener(text) == "%{":
+            return "a quoted string holds a template directive" + where
+    elif kind == "ESCAPED_INTERPOLATION":
+        if "\n" in text:
+            return "an escaped interpolation holds a raw line break" + where
+        found = template_opener(text, 3)
+        if found == '"':
+            return "an escaped interpolation holds an unescaped quote" + where
+        if found:
+            return "an escaped interpolation is followed by a template opener" + where
+    return None
+
+
+def _heredoc_marker(token_text: str) -> str:
+    body = token_text[3:] if token_text.startswith("<<-") else token_text[2:]
+    end = 0
+    while end < len(body) and body[end] in _HEREDOC_MARKER_CHARS:
+        end += 1
+    return body[:end]
+
+
+def _heredoc_problem(heredocs: List[Any], view: str) -> Optional[str]:
+    """Rule (e), heredocs, file-wide: see the section comment."""
+    closing: Set[Tuple[str, int]] = set()
+    lines = view.split("\n")
+    for tok in heredocs:
+        text = str(tok)
+        marker = _heredoc_marker(text)
+        last_start = tok.start_pos + text.rfind("\n", 0, len(text) - 1) + 1
+        line_no = _token_line(view, last_start)
+        lead = lines[line_no - 1][:-len(marker)] if marker else ""
+        if lead.strip(GO_SPACE):
+            return f"the heredoc closing line {line_no} is led by characters the engine does not trim"
+        closing.add((marker, line_no))
+    markers = {m for m, _ in closing}
+    for no, line in enumerate(lines, start=1):
+        trimmed = line.strip(GO_SPACE)
+        if trimmed in markers and (trimmed, no) not in closing:
+            return f"line {no} would end a heredoc for the engine but not for the platform's reader"
+    return None
+
+
+def _label_problem(block, view: str) -> Optional[str]:
+    kids = _hcl2_kids(block)
+    for label in kids[1:]:
+        if label.data == "string" and plain_literal(label) is None:
+            meta = getattr(label, "meta", None)
+            line = getattr(meta, "line", None)
+            return "a block label is not a plain literal" + (f" at line {line}" if isinstance(line, int) else "")
+    return None
+
+
+def token_rule_problem(tree, view: str) -> Optional[str]:
+    """Rule (e) over the platform reader's parse tree (`hcl2.parses(view)`): the first problem found, else None."""
+    heredocs: List[Any] = []
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        data = getattr(node, "data", None)
+        if data is None:
+            problem = _string_token_problem(node, view)
+            if problem:
+                return problem
+            continue
+        if data in _HEREDOC_NODES:
+            heredocs.extend(c for c in node.children if getattr(c, "data", None) is None)
+            continue
+        if data == "block":
+            problem = _label_problem(node, view)
+            if problem:
+                return problem
+        stack.extend(node.children)
+    return _heredoc_problem(heredocs, view) if heredocs else None
+
+
+class SourceFile:
+    """One configuration or variables file as the policy read it: `doc` (the reader's / json dict), `tree` and
+    `view` (HCL only), `size` (bytes) and `findings` (the source-reading findings; `doc` is None when there are any)."""
+
+    __slots__ = ("name", "rel_file", "is_json", "is_vars", "doc", "tree", "view", "size", "findings")
+
+    def __init__(self, name: str, rel_file: str, is_json: bool, is_vars: bool):
+        self.name, self.rel_file, self.is_json, self.is_vars = name, rel_file, is_json, is_vars
+        self.doc: Any = None
+        self.tree: Any = None
+        self.view: str = ""
+        self.size = 0
+        self.findings: List[Dict[str, str]] = []
+
+
+def source_name_allowed(name: str) -> bool:
+    """Rule (a): only SOURCE_NAME_CHARS, and one of SOURCE_SUFFIXES."""
+    return bool(name) and set(name) <= SOURCE_NAME_CHARS and name.endswith(SOURCE_SUFFIXES)
+
+
+def _read_bytes(path: str) -> bytes:
+    with open(path, "rb") as fh:
+        return fh.read(SOURCE_FILE_MAX_BYTES + 1)
+
+
+def _decode_source(src: SourceFile, raw: bytes) -> Optional[str]:
+    """Rules (c) and (d): the exact text, or None with the finding recorded."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as err:
+        src.findings.append(_finding(POLICY_SOURCE_NOT_CHECKABLE, src.rel_file,
+                                     f"not UTF-8 text (byte offset {err.start})"))
+        return None
+    bad = refused_code_point(text)
+    if bad is not None:
+        src.findings.append(_finding(POLICY_SOURCE_NOT_CHECKABLE, src.rel_file,
+                                     f"code point U+{bad[0]:04X} at line {bad[1]} is outside the source contract "
+                                     "(control characters other than tab and line breaks, a CR outside CRLF, a line "
+                                     "or paragraph separator, or a byte-order mark after the start)"))
+        return None
+    return text
+
+
+def _read_json_source(src: SourceFile, text: str) -> None:
+    body = text[1:] if src.is_vars and text.startswith("\ufeff") else text
+    try:
+        doc = load_json_no_duplicates(body)
+    except DuplicateJsonKey as dup:
+        src.findings.append(_finding(POLICY_JSON_DUPLICATE_KEY, src.rel_file,
+                                     f"the JSON name {dup.key!r} appears twice in one object"))
+        return
+    except (ValueError, RecursionError) as err:
+        line = getattr(err, "lineno", None)
+        where = f" at line {line}" if isinstance(line, int) else ""
+        src.findings.append(_finding(POLICY_SOURCE_NOT_CHECKABLE, src.rel_file,
+                                     f"the platform's reader cannot read this JSON ({type(err).__name__}{where}); the "
+                                     "engine is not asked, so it is refused as not checkable"))
+        return
+    if not isinstance(doc, dict):
+        src.findings.append(_finding(POLICY_SOURCE_NOT_CHECKABLE, src.rel_file,
+                                     "the JSON document is not one object, so it cannot be checked"))
+        return
+    src.doc = doc
+
+
+def _read_hcl_source(src: SourceFile, text: str, parser_bin: Optional[str]) -> None:
+    import hcl2  # python-hcl2==7.3.1 (requirements.txt)
+    view, _orig = _hcl2_lexable_view(text)
+    try:
+        tree = hcl2.parses(view)
+        problem = token_rule_problem(tree, view)
+        doc = None if problem else hcl2.transform(tree)
+    except Exception as e:  # noqa: BLE001 - content the platform cannot read cannot be checked: fail closed
+        src.findings.append(_unreadable_finding(text, src.name, src.rel_file, e, parser_bin))
+        return
+    if problem:
+        src.findings.append(_finding(POLICY_SOURCE_NOT_CHECKABLE, src.rel_file,
+                                     f"{problem}; the platform's reader and the engine would read this text "
+                                     "differently, so it cannot be checked"))
+        return
+    if not isinstance(doc, dict):
+        src.findings.append(_finding(POLICY_SOURCE_UNPARSEABLE, src.rel_file, "not a configuration object"))
+        return
+    src.doc, src.tree, src.view = doc, tree, view
+
+
+def read_source(path: str, name: str, rel_file: str, *, is_vars: bool = False,
+                parser_bin: Optional[str] = None) -> SourceFile:
+    """Read one file under rules (a) to (e) (section comment). The caller decides what a finding does."""
+    src = SourceFile(name, rel_file, name.endswith(".json"), is_vars)
+    if not source_name_allowed(name):
+        src.findings.append(_finding(POLICY_SOURCE_NAME_NOT_ALLOWED, rel_file,
+                                     f"the file name {name!r} is outside the allowed characters (letters, digits, "
+                                     "`.`, `_`, `-`) or file types"))
+        return src
+    try:
+        raw = _read_bytes(path)
+    except OSError as err:
+        src.findings.append(_finding(POLICY_SOURCE_UNPARSEABLE, rel_file, f"cannot be read ({type(err).__name__})"))
+        return src
+    src.size = len(raw)
+    if src.size > SOURCE_FILE_MAX_BYTES:
+        src.findings.append(_finding(POLICY_SOURCE_TOO_LARGE, rel_file,
+                                     f"larger than {SOURCE_FILE_MAX_BYTES} bytes"))
+        return src
+    text = _decode_source(src, raw)
+    if text is None:
+        return src
+    if src.is_json:
+        _read_json_source(src, text)
+    else:
+        _read_hcl_source(src, text, parser_bin)
+    return src
+
+
+def _opentofu_parse_errors(text: str, name: str, parser_bin: Optional[str]) -> Optional[List[str]]:
+    """OpenTofu's own parser on one file's exact text (hcl_utils.hcl_parse_errors: [] parses, [msg] rejects, None
+    undecided)."""
     try:
         from shared.hcl_utils import hcl_parse_errors
     except ImportError:  # pragma: no cover - loaded without the shared package on sys.path
         from hcl_utils import hcl_parse_errors
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            text = fh.read()
-    except (OSError, UnicodeDecodeError):
-        return None
     return hcl_parse_errors(text, filename=name, parser_bin=parser_bin)
 
 
-def _unreadable_finding(path: str, name: str, rel_file: str, is_json: bool, err: BaseException,
+def _unreadable_finding(text: str, name: str, rel_file: str, err: BaseException,
                         parser_bin: Optional[str]) -> Dict[str, str]:
-    """APPLY.SOURCE_UNPARSEABLE when OpenTofu's parser rejects the file too (or it is JSON), else
-    APPLY.SOURCE_NOT_CHECKABLE (valid OpenTofu the platform's reader cannot check). Both refuse in PER_WORKLOAD."""
+    """APPLY.SOURCE_UNPARSEABLE when OpenTofu's parser rejects the file too, else APPLY.SOURCE_NOT_CHECKABLE (valid
+    OpenTofu the platform's reader cannot check). Both refuse in PER_WORKLOAD."""
     line = getattr(err, "line", None)
     where = f" at line {line}" if isinstance(line, int) else ""
-    if is_json:
-        return _finding(POLICY_SOURCE_UNPARSEABLE, rel_file, f"not valid JSON ({type(err).__name__}{where})")
-    verdict = _opentofu_parse_errors(path, name, parser_bin)
+    verdict = _opentofu_parse_errors(text, name, parser_bin)
     if verdict:   # OpenTofu rejects it as well
         return _finding(POLICY_SOURCE_UNPARSEABLE, rel_file,
                         f"neither the platform's parser nor OpenTofu's can read it ({type(err).__name__}{where})")
@@ -476,109 +879,530 @@ def _unreadable_finding(path: str, name: str, rel_file: str, is_json: bool, err:
                     "not decide")
 
 
+# ----------------------------------------------------------------------------------------------- values the rules read
+_NOT_PLAIN = object()   # a value that exists but is not a plain literal
+
+
+def _hcl_body(tree) -> Any:
+    return next((c for c in _hcl2_kids(tree) if c.data == "body"), None)
+
+
+def _hcl_blocks(body, block_type: str) -> Iterator[Tuple[List[Optional[str]], Any]]:
+    """(labels, body) of every `block_type` block directly in `body` (a label that is not plain is None)."""
+    for node in _hcl2_kids(body):
+        kids = _hcl2_kids(node)
+        if node.data != "block" or not kids or _hcl2_identifier(kids[0]) != block_type or kids[-1].data != "body":
+            continue
+        labels = [(_hcl2_identifier(k) if k.data == "identifier" else plain_literal(k))
+                  for k in kids[1:-1] if k.data in ("identifier", "string")]
+        yield labels, kids[-1]
+
+
+def _hcl_attributes(body) -> Iterator[Tuple[str, Any]]:
+    for node in _hcl2_kids(body):
+        kids = _hcl2_kids(node)
+        if node.data == "attribute" and len(kids) == 2:
+            name = _hcl2_identifier(kids[0])
+            if name:
+                yield name, kids[1]
+
+
+def _hcl_attribute(body, name: str) -> Any:
+    """The expression of attribute `name` directly in `body`, else None."""
+    return next((expr for attr, expr in _hcl_attributes(body) if attr == name), None)
+
+
+def _object_key(key_node) -> Optional[str]:
+    kids = _hcl2_kids(key_node)
+    if len(kids) != 1:
+        return None
+    return _hcl2_identifier(kids[0]) if kids[0].data == "identifier" else plain_literal(kids[0])
+
+
+def _hcl_object_elems(expr) -> Optional[List[Tuple[Optional[str], Any]]]:
+    """[(key or None when not plain, value expression)] of an object expression, else None."""
+    if getattr(expr, "data", None) == "expr_term" and len(_hcl2_kids(expr)) == 1:
+        expr = _hcl2_kids(expr)[0]
+    if getattr(expr, "data", None) != "object":
+        return None
+    out = []
+    for elem in _hcl2_kids(expr):
+        if elem.data == "new_line_or_comment":
+            continue
+        kids = _hcl2_kids(elem)
+        if elem.data != "object_elem" or len(kids) != 2:
+            return None
+        out.append((_object_key(kids[0]), kids[1]))
+    return out
+
+
+def _plain_object_hcl(expr) -> Optional[Dict[str, str]]:
+    """A literal object whose every key and value is a plain literal, with no repeated key; else None."""
+    elems = _hcl_object_elems(expr)
+    if elems is None:
+        return None
+    out: Dict[str, str] = {}
+    for key, value in elems:
+        text = plain_literal(value)
+        if key is None or text is None or key in out:
+            return None
+        out[key] = text
+    return out
+
+
+def _plain_object_json(value: Any) -> Optional[Dict[str, str]]:
+    if not isinstance(value, dict):
+        return None
+    out = {k: json_plain_literal(v) for k, v in value.items()}
+    return None if any(v is None for v in out.values()) else out
+
+
+def _hcl_value(expr) -> Any:
+    """The plain literal of an expression, _NOT_PLAIN for any other expression, None for no expression."""
+    if expr is None:
+        return None
+    text = plain_literal(expr)
+    return _NOT_PLAIN if text is None else text
+
+
+def _json_value(value: Any) -> Any:
+    if value is None:
+        return None
+    text = json_plain_literal(value)
+    return _NOT_PLAIN if text is None else text
+
+
+def module_calls(src: SourceFile) -> List[Tuple[str, Any, bool]]:
+    """[(call name, source: its plain literal, _NOT_PLAIN or None, sets version)] of every module call in one file."""
+    calls: List[Tuple[str, Any, bool]] = []
+    if src.tree is not None:
+        for labels, body in _hcl_blocks(_hcl_body(src.tree), "module"):
+            name = labels[0] if len(labels) == 1 and labels[0] else "?"
+            calls.append((name, _hcl_value(_hcl_attribute(body, "source")),
+                          _hcl_attribute(body, "version") is not None))
+        return calls
+    for entry in _entries(src.doc.get("module")):
+        for call_name, bodies in entry.items():
+            if call_name == _JSON_COMMENT_KEY:
+                continue
+            for body in _entries(bodies):
+                calls.append((call_name, _json_value(body.get("source")), "version" in body))
+    return calls
+
+
+def _hcl_remote_state_reads(body) -> Iterator[Tuple[Any, Optional[Dict[str, str]]]]:
+    for labels, data in _hcl_blocks(body, "data"):
+        if labels and labels[0] == "terraform_remote_state":
+            config = _hcl_attribute(data, "config")
+            yield _hcl_value(_hcl_attribute(data, "backend")), (_plain_object_hcl(config) if config else None)
+
+
+def _json_remote_state_reads(data_value: Any) -> Iterator[Tuple[Any, Optional[Dict[str, str]]]]:
+    for rtype, body in _typed_blocks(data_value):
+        if rtype == "terraform_remote_state":
+            yield _json_value(body.get("backend")), _plain_object_json(body.get("config"))
+
+
+def remote_state_reads(src: SourceFile) -> List[Tuple[Any, Optional[Dict[str, str]]]]:
+    """[(backend plain literal / _NOT_PLAIN / None, config as a plain-literal object or None)] of every
+    `data "terraform_remote_state"` block in one file: top level and nested in `check` blocks."""
+    if src.tree is not None:
+        top = _hcl_body(src.tree)
+        reads = list(_hcl_remote_state_reads(top))
+        for _labels, check in _hcl_blocks(top, "check"):
+            reads.extend(_hcl_remote_state_reads(check))
+        return reads
+    reads = list(_json_remote_state_reads(src.doc.get("data")))
+    for check in _entries(src.doc.get("check")):
+        for name, bodies in check.items():
+            if name == _JSON_COMMENT_KEY:
+                continue
+            for body in _entries(bodies):
+                reads.extend(_json_remote_state_reads(body.get("data")))
+    return reads
+
+
+def _hcl_required_provider(expr) -> Tuple[Any, bool]:
+    """(source plain literal / None for none, readable) of one HCL `required_providers` entry."""
+    if plain_literal(expr) is not None:   # the old shorthand: a version string, source implied
+        return None, True
+    elems = _hcl_object_elems(expr)
+    if elems is None:
+        return None, False
+    seen: Dict[str, Any] = {}
+    for key, value in elems:
+        if key is None or key in seen:
+            return None, False
+        seen[key] = plain_literal(value) if key in ("source", "version") else value
+        if seen[key] is None:
+            return None, False
+    return seen.get("source"), True
+
+
+def _json_required_provider(spec: Any) -> Tuple[Any, bool]:
+    if isinstance(spec, str):
+        return None, json_plain_literal(spec) is not None
+    if not isinstance(spec, dict):
+        return None, False
+    for key in ("source", "version"):
+        if key in spec and json_plain_literal(spec[key]) is None:
+            return None, False
+    return spec.get("source"), True
+
+
+def required_provider_entries(src: SourceFile) -> Iterator[Tuple[str, Any, bool]]:
+    """(local name, source or None for the implied one, readable under the plain-literal rule) of every
+    `required_providers` entry of one file."""
+    if src.tree is not None:
+        for _labels, tf in _hcl_blocks(_hcl_body(src.tree), "terraform"):
+            for _l, rp in _hcl_blocks(tf, "required_providers"):
+                for local, expr in _hcl_attributes(rp):
+                    yield (local, *_hcl_required_provider(expr))
+        return
+    for tf in _entries(src.doc.get("terraform")):
+        for rp in _entries(tf.get("required_providers")):
+            for local, spec in rp.items():
+                if local != _JSON_COMMENT_KEY:
+                    yield (local, *_json_required_provider(spec))
+
+
+# ----------------------------------------------------------------------------------------------- module sources
+SOURCE_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-/")
+
+
+def module_source_literal(value: Any) -> Optional[str]:
+    """The accepted local module-path language (an exact allow-list over a plain-literal value): starts with `./` or
+    `../`, only SOURCE_CHARS, no empty segment, and no segment other than `.` / `..` starting with `.`. Else None."""
+    if not isinstance(value, str) or not value.startswith(_LOCAL_SOURCE_PREFIXES) or not set(value) <= SOURCE_CHARS:
+        return None
+    for seg in value.split("/"):
+        if not seg or (seg not in (".", "..") and seg.startswith(".")):
+            return None
+    return value
+
+
+def _is_remote_literal(value: Any) -> bool:
+    return isinstance(value, str) and not value.startswith(_LOCAL_SOURCE_PREFIXES)
+
+
+# ----------------------------------------------------------------------------------------------- per-file rules
+def _declared_sources(files: List[SourceFile]) -> Tuple[Dict[str, Optional[str]], List[Dict[str, str]]]:
+    """{local name: fully qualified source, or None for a value that is not a provider address} of one module's
+    `required_providers` (no source = Terraform's implied `hashicorp/<local name>`), and the findings for entries that
+    are not plain literals."""
+    declared: Dict[str, Optional[str]] = {}
+    findings: List[Dict[str, str]] = []
+    for src in files:
+        for local, source, readable in required_provider_entries(src):
+            if not readable:
+                findings.append(_finding(POLICY_SOURCE_NOT_CHECKABLE, src.rel_file,
+                                         f'required_providers "{local}" is not a plain literal source / version'))
+                declared[local] = None
+                continue
+            declared[local] = (f"{PROVIDER_REGISTRIES[0]}/hashicorp/{local}" if source is None
+                               else normalize_source(source, PROVIDER_REGISTRIES[0]))
+    return declared, findings
+
+
+def _terraform_block_findings(src: SourceFile, is_root: bool) -> List[Dict[str, str]]:
+    out: List[Dict[str, str]] = []
+    for tf in _entries(src.doc.get("terraform")):
+        if "backend" in tf and not (is_root and src.name == PLATFORM_BACKEND_FILE):
+            out.append(_finding(POLICY_BACKEND_NOT_PLATFORM, src.rel_file, "backend block"))
+        if "cloud" in tf:
+            out.append(_finding(POLICY_BACKEND_NOT_PLATFORM, src.rel_file, "terraform { cloud {} }"))
+        if "encryption" in tf:
+            out.append(_finding(POLICY_STATE_ENCRYPTION_FORBIDDEN, src.rel_file, "terraform { encryption {} }"))
+    return out
+
+
+def _provider_block_findings(src: SourceFile, declared: Dict[str, Optional[str]]) -> List[Dict[str, str]]:
+    out: List[Dict[str, str]] = []
+    for prov in _entries(src.doc.get("provider")):
+        for local, bodies in prov.items():
+            if src.is_json and local == _JSON_COMMENT_KEY:
+                continue
+            source = declared[local] if local in declared else f"{PROVIDER_REGISTRIES[0]}/hashicorp/{local}"
+            allowed = PROVIDER_ATTRIBUTE_ALLOWLIST.get(provider_table_key(source))
+            if allowed is None:
+                out.append(_finding(POLICY_PROVIDER_ATTRIBUTE_FORBIDDEN, src.rel_file,
+                                    f'provider "{local}" resolves to '
+                                    f'{source or "a source that is not a provider address"}, which has no attribute '
+                                    "allow-list"))
+                continue
+            for body in _entries(bodies):
+                extra = sorted(_body_keys(body, src.is_json) - allowed)
+                if extra:
+                    out.append(_finding(POLICY_PROVIDER_ATTRIBUTE_FORBIDDEN, src.rel_file,
+                                        f'provider "{local}" sets {", ".join(extra)}'))
+    return out
+
+
+def _remote_state_findings(src: SourceFile, own_config: Dict[str, str], state_bucket: str) -> List[Dict[str, str]]:
+    return [_finding(POLICY_REMOTE_STATE_FORBIDDEN, src.rel_file,
+                     "data terraform_remote_state reads a state other than this workload's own (backend and config "
+                     "must be the plain literals of this workload's own state)")
+            for backend, config in remote_state_reads(src)
+            if not (state_bucket and backend == "gcs" and config == own_config)]
+
+
+def _provisioner_findings(src: SourceFile) -> List[Dict[str, str]]:
+    """The key `provisioner` directly in a `resource` or `removed` body (no other depth: a map key may be named so)."""
+    out: List[Dict[str, str]] = []
+    bodies = [body for _rtype, body in _typed_blocks(src.doc.get("resource"))]
+    bodies.extend(_entries(src.doc.get("removed")))
+    for body in bodies:
+        if "provisioner" in body:
+            out.append(_finding(POLICY_PROVISIONER_FORBIDDEN, src.rel_file,
+                                "a provisioner block runs a program the platform does not check"))
+    return out
+
+
+def _module_dir_findings(files: List[SourceFile], *, is_root: bool, own_config: Optional[Dict[str, str]],
+                         state_bucket: str) -> List[Dict[str, str]]:
+    """Every per-file rule of one module directory's readable configuration files."""
+    config = [s for s in files if s.doc is not None and not s.is_vars]
+    declared, findings = _declared_sources(config)
+    for src in config:
+        findings.extend(_terraform_block_findings(src, is_root))
+        findings.extend(_provider_block_findings(src, declared))
+        if own_config is not None:
+            findings.extend(_remote_state_findings(src, own_config, state_bucket))
+        findings.extend(_provisioner_findings(src))
+    return findings
+
+
+def variable_files(module_dir: str) -> List[Tuple[str, str]]:
+    """(name, path) of every variables file of the root that the policy reads (VARIABLE_FILE_SUFFIXES, a superset of
+    the names the engine loads by itself), sorted by name."""
+    try:
+        names = sorted(os.listdir(module_dir))
+    except OSError:
+        return []
+    return [(n, os.path.join(module_dir, n)) for n in names
+            if n.endswith(VARIABLE_FILE_SUFFIXES) and os.path.isfile(os.path.join(module_dir, n))]
+
+
+# ----------------------------------------------------------------------------------------------- the module tree
+class ModuleTree:
+    """The module keys the policy checked (`""` = the root, `a`, `a.b`: the engine's manifest key format) and, per key,
+    the set of real directories it read (an override file can give one key two sources)."""
+
+    def __init__(self):
+        self.dirs: Dict[str, Set[str]] = {}
+
+    def add(self, key: str, real_dir: str) -> None:
+        self.dirs.setdefault(key, set()).add(real_dir)
+
+    @property
+    def has_calls(self) -> bool:
+        return any(key for key in self.dirs)
+
+
+class _PreinitScan:
+    """One pre-init walk (preinit_scan): per module key, each key's lexical directory; file contents read once per
+    real directory, but a key is never skipped because its real directory was already read."""
+
+    def __init__(self, root_dir: str, product_id: str, state_bucket: str,
+                 module_target_allowed: Callable[[str], bool], parser_bin: Optional[str], remote_state: bool = True):
+        self.root = os.path.normpath(root_dir)
+        self.state_bucket = state_bucket
+        self.own_config = {"bucket": state_bucket, "prefix": f"workloads/{product_id}"} if remote_state else None
+        self.allowed = module_target_allowed
+        self.parser_bin = parser_bin
+        self.findings: List[Dict[str, str]] = []
+        self.tree = ModuleTree()
+        self.read: Dict[Tuple[str, bool], List[SourceFile]] = {}
+        self.total = 0
+
+    def _add(self, finding: Dict[str, str]) -> None:
+        if finding not in self.findings:
+            self.findings.append(finding)
+
+    def _read_dir(self, module_dir: str, rel_dir: str, is_root: bool) -> List[SourceFile]:
+        key = (os.path.realpath(module_dir), is_root)
+        if key in self.read:
+            return self.read[key]
+        files: List[SourceFile] = []
+        listed = configuration_files(module_dir) + ([(n, p) for n, p in variable_files(module_dir)]
+                                                    if is_root else [])
+        for name, path in listed:
+            rel_file = name if is_root else posixpath.join(rel_dir, name)
+            if name in BACKEND_SHADOW_FILES:
+                self._add(_finding(POLICY_BACKEND_NOT_PLATFORM, rel_file,
+                                   f"{name} would replace the platform's {PLATFORM_BACKEND_FILE}"))
+            src = read_source(path, name, rel_file, is_vars=not name.endswith(_HCL_SUFFIXES + _JSON_SUFFIXES),
+                              parser_bin=self.parser_bin)
+            self.total += src.size
+            for f in src.findings:
+                self._add(f)
+            files.append(src)
+        if self.total > SOURCE_WORKSPACE_MAX_BYTES:
+            self._add(_finding(POLICY_SOURCE_TOO_LARGE, ".", f"the configuration is larger than "
+                                                             f"{SOURCE_WORKSPACE_MAX_BYTES} bytes"))
+        for f in _module_dir_findings(files, is_root=is_root, own_config=self.own_config,
+                                      state_bucket=self.state_bucket):
+            self._add(f)
+        self.read[key] = files
+        return files
+
+    def _child(self, call: Tuple[str, Any, bool], rel_file: str, module_dir: str, rel_dir: str
+               ) -> Optional[Tuple[str, str]]:
+        """(lexical directory, workspace-relative target) of one module call, or None with its finding recorded."""
+        call_name, value, has_version = call
+        if has_version or _is_remote_literal(value):
+            self._add(_finding(POLICY_MODULE_SOURCE_NOT_LOCAL, rel_file,
+                               f'module "{call_name}" source {value!r} is not a local module inside the workspace'
+                               + (" (it sets version)" if has_version else "")))
+            return None
+        src = module_source_literal(value)
+        if src is None:
+            self._add(_finding(POLICY_MODULE_SOURCE_NOT_LITERAL, rel_file,
+                               f'module "{call_name}" source is not a plain `./` / `../` path of letters, digits, '
+                               "`.`, `_`, `-` and `/` with no empty or hidden segment"))
+            return None
+        target = posixpath.normpath(posixpath.join(rel_dir, src))
+        if not self.allowed(target):
+            self._add(_finding(POLICY_MODULE_SOURCE_NOT_LOCAL, rel_file,
+                               f'module "{call_name}" source {src!r} is not a local module inside the workspace'))
+            return None
+        child_dir = os.path.normpath(os.path.join(module_dir, *src.split("/")))
+        if not os.path.isdir(child_dir):
+            self._add(_finding(POLICY_MODULE_DIR_MISSING, rel_file,
+                               f'module "{call_name}" source {src!r} names a directory that does not exist'))
+            return None
+        return child_dir, target
+
+    def run(self) -> None:
+        pending: List[Tuple[str, str, str, Tuple[str, ...]]] = [("", self.root, ".", (os.path.realpath(self.root),))]
+        while pending:
+            key, module_dir, rel_dir, ancestry = pending.pop(0)
+            self.tree.add(key, ancestry[-1])
+            if len(self.tree.dirs) > MODULE_TREE_MAX_KEYS:
+                self._add(_finding(POLICY_MODULE_TREE_TOO_LARGE, ".",
+                                   f"more than {MODULE_TREE_MAX_KEYS} module keys"))
+                return
+            for src in self._read_dir(module_dir, rel_dir, key == ""):
+                if src.doc is None or src.is_vars:
+                    continue
+                for call in module_calls(src):
+                    child = self._child(call, src.rel_file, module_dir, rel_dir)
+                    if child is None:
+                        continue
+                    real = os.path.realpath(child[0])
+                    if real in ancestry:
+                        self._add(_finding(POLICY_MODULE_CYCLE, src.rel_file,
+                                           f'module "{call[0]}" calls a module that calls it'))
+                        continue
+                    child_key = call[0] if key == "" else f"{key}.{call[0]}"
+                    pending.append((child_key, child[0], child[1], ancestry + (real,)))
+
+
+def preinit_scan(root_dir: str, *, product_id: str, state_bucket: str, module_target_allowed: Callable[[str], bool],
+                 parser_bin: Optional[str] = None, remote_state: bool = True
+                 ) -> Tuple[List[Dict[str, str]], ModuleTree]:
+    """(every pre-init policy finding, the checked module tree) of the configuration rooted at `root_dir`.
+    `remote_state=False` leaves out the remote-state rule (a run that reads no state: `/validate`)."""
+    scan = _PreinitScan(root_dir, product_id, state_bucket, module_target_allowed, parser_bin, remote_state)
+    scan.run()
+    return scan.findings, scan.tree
+
+
 def preinit_policy_findings(root_dir: str, *, product_id: str, state_bucket: str,
                             module_target_allowed: Callable[[str], bool],
                             parser_bin: Optional[str] = None) -> List[Dict[str, str]]:
     """Every pre-init policy finding of the configuration rooted at `root_dir` ([] = allowed); see the section
-    comment. Each finding is {"code", "file" (path relative to `root_dir`), "detail"}. `state_bucket`: the bucket this
+    comments. Each finding is {"code", "file" (path relative to `root_dir`), "detail"}. `state_bucket`: the bucket this
     run's backend uses (the only one a remote-state data source may read). `module_target_allowed(target)`: the
     workspace rule for a local module directory (`target` is the normalized path relative to the root, for example
     `infra/modules/x` or `../modules/x`)."""
-    findings: List[Dict[str, str]] = []
-    pending: List[Tuple[str, str]] = [(os.path.normpath(root_dir), ".")]
-    seen: Set[str] = set()
-    own_config = {"bucket": state_bucket, "prefix": f"workloads/{product_id}"}
-    while pending:
-        module_dir, rel_dir = pending.pop(0)
-        real = os.path.realpath(module_dir)
-        if real in seen or not os.path.isdir(module_dir):
+    return preinit_scan(root_dir, product_id=product_id, state_bucket=state_bucket,
+                        module_target_allowed=module_target_allowed, parser_bin=parser_bin)[0]
+
+
+def engine_version_findings(engine: str, version: str) -> List[Dict[str, str]]:
+    """POLICY.ENGINE_VERSION_NOT_CHECKED for an engine outside POLICY_CHECKED_ENGINES."""
+    if (engine, version) in POLICY_CHECKED_ENGINES:
+        return []
+    return [_finding(POLICY_ENGINE_VERSION_NOT_CHECKED, ".",
+                     f"{engine} {version} is not an engine this policy's reading rules were checked against")]
+
+
+# ----------------------------------------------------------------------------------------------- the engine's view
+def _read_engine_json(path: str) -> Any:
+    """An engine-written JSON file read with the duplicate-refusing reader; FileNotFoundError when absent."""
+    with open(path, "r", encoding="utf-8", newline="") as fh:
+        return load_json_no_duplicates(fh.read())
+
+
+def engine_module_set_findings(root_dir: str, tree: ModuleTree) -> List[Dict[str, str]]:
+    """The engine's installed module set must be a subset of the checked one: every key of
+    `.terraform/modules/modules.json` is a key of `tree`, and its `Dir` resolves to one of that key's real
+    directories (POLICY.MODULE_SET_MISMATCH). A missing or unreadable manifest while the configuration has module
+    calls is POLICY.MODULE_MANIFEST_UNREADABLE."""
+    path = os.path.join(root_dir, *_MODULE_MANIFEST)
+    try:
+        manifest = _read_engine_json(path)
+    except FileNotFoundError:
+        if not tree.has_calls:
+            return []
+        return [_finding(POLICY_MODULE_MANIFEST_UNREADABLE, ".", "the engine wrote no module manifest")]
+    except (OSError, ValueError, RecursionError) as err:
+        return [_finding(POLICY_MODULE_MANIFEST_UNREADABLE, ".", f"the module manifest is unreadable "
+                                                                 f"({type(err).__name__})")]
+    modules = manifest.get("Modules") if isinstance(manifest, dict) else None
+    if not isinstance(modules, list):
+        return [_finding(POLICY_MODULE_MANIFEST_UNREADABLE, ".", "the module manifest has no module list")]
+    out: List[Dict[str, str]] = []
+    for mod in modules:
+        key = mod.get("Key") if isinstance(mod, dict) else None
+        rel = mod.get("Dir") if isinstance(mod, dict) else None
+        if not isinstance(key, str) or not isinstance(rel, str):
+            out.append(_finding(POLICY_MODULE_MANIFEST_UNREADABLE, ".", "a module manifest entry has no Key / Dir"))
             continue
-        seen.add(real)
-        is_root = rel_dir == "."
-        docs: List[Tuple[str, Dict[str, Any], bool]] = []
-        for name, path in configuration_files(module_dir):
-            rel_file = name if is_root else posixpath.join(rel_dir, name)
-            if name in BACKEND_SHADOW_FILES:
-                findings.append(_finding(POLICY_BACKEND_NOT_PLATFORM, rel_file,
-                                         f"{name} would replace the platform's {PLATFORM_BACKEND_FILE}"))
-            is_json = name.endswith(_JSON_SUFFIXES)
-            try:
-                doc = _parse_configuration_file(path, is_json)
-            except Exception as e:  # noqa: BLE001 - content the platform cannot read cannot be checked: fail closed
-                findings.append(_unreadable_finding(path, name, rel_file, is_json, e, parser_bin))
-                continue
-            if not isinstance(doc, dict):
-                findings.append(_finding(POLICY_SOURCE_UNPARSEABLE, rel_file, "not a configuration object"))
-                continue
-            docs.append((name, doc, is_json))
-        declared = _local_provider_sources(docs)
-        for name, doc, is_json in docs:
-            rel_file = name if is_root else posixpath.join(rel_dir, name)
-            for tf in _entries(doc.get("terraform")):
-                if "backend" in tf and not (is_root and name == PLATFORM_BACKEND_FILE):
-                    findings.append(_finding(POLICY_BACKEND_NOT_PLATFORM, rel_file, "backend block"))
-                if "cloud" in tf:
-                    findings.append(_finding(POLICY_BACKEND_NOT_PLATFORM, rel_file, "terraform { cloud {} }"))
-                if "encryption" in tf:
-                    findings.append(_finding(POLICY_STATE_ENCRYPTION_FORBIDDEN, rel_file,
-                                             "terraform { encryption {} }"))
-            for prov in _entries(doc.get("provider")):
-                for local, bodies in prov.items():
-                    if is_json and local == _JSON_COMMENT_KEY:
-                        continue
-                    source = declared[local] if local in declared else f"{PROVIDER_REGISTRIES[0]}/hashicorp/{local}"
-                    allowed = PROVIDER_ATTRIBUTE_ALLOWLIST.get(provider_table_key(source))
-                    if allowed is None:
-                        findings.append(_finding(POLICY_PROVIDER_ATTRIBUTE_FORBIDDEN, rel_file,
-                                                 f'provider "{local}" resolves to '
-                                                 f'{source or "a source that is not a provider address"}, which has '
-                                                 "no attribute allow-list"))
-                        continue
-                    for body in _entries(bodies):
-                        extra = sorted(_body_keys(body, is_json) - allowed)
-                        if extra:
-                            findings.append(_finding(POLICY_PROVIDER_ATTRIBUTE_FORBIDDEN, rel_file,
-                                                     f'provider "{local}" sets {", ".join(extra)}'))
-            for rtype, body in _typed_blocks(doc.get("data")):
-                if rtype == "terraform_remote_state" and not (
-                        state_bucket and body.get("backend") == "gcs" and body.get("config") == own_config):
-                    findings.append(_finding(POLICY_REMOTE_STATE_FORBIDDEN, rel_file,
-                                             "data terraform_remote_state reads a state other than this workload's "
-                                             "own"))
-            for entry in _entries(doc.get("module")):
-                for call_name, calls in entry.items():
-                    if is_json and call_name == _JSON_COMMENT_KEY:
-                        continue
-                    for body in _entries(calls):
-                        src = body.get("source")
-                        target = None
-                        if isinstance(src, str) and src.startswith(_LOCAL_SOURCE_PREFIXES):
-                            target = posixpath.normpath(posixpath.join(rel_dir, src))
-                        if "version" in body or target is None or not module_target_allowed(target):
-                            findings.append(_finding(POLICY_MODULE_SOURCE_NOT_LOCAL, rel_file,
-                                                     f'module "{call_name}" source {src!r} is not a local module '
-                                                     "inside the workspace"
-                                                     + (" (it sets version)" if "version" in body else "")))
-                            continue
-                        pending.append((os.path.normpath(os.path.join(module_dir, *src.split("/"))), target))
-    return findings
+        real = os.path.realpath(os.path.join(root_dir, rel))
+        if real not in tree.dirs.get(key, set()):
+            out.append(_finding(POLICY_MODULE_SET_MISMATCH, ".",
+                                f"the engine installed module {key!r} from a directory the policy did not check"))
+    return out
+
+
+# The backend record the engine writes after `init` (`.terraform/terraform.tfstate`): logged only in this release.
+BACKEND_RECORD_OBSERVED = "BACKEND_RECORD_OBSERVED"
+_BACKEND_RECORD_LOGGED_VALUES = ("bucket", "prefix")
+
+
+def backend_record_summary(root_dir: str) -> Dict[str, Any]:
+    """The initialized backend record's shape: `type`, the sorted `config` key names, for each key whether it is null,
+    and the values of `bucket` and `prefix` only (no other value, never a credential). {"readable": False, ...} when
+    the record is absent or unreadable."""
+    path = os.path.join(root_dir, ".terraform", "terraform.tfstate")
+    try:
+        record = _read_engine_json(path)
+    except (OSError, ValueError, RecursionError) as err:
+        return {"readable": False, "reason": type(err).__name__}
+    backend = record.get("backend") if isinstance(record, dict) else None
+    if not isinstance(backend, dict):
+        return {"readable": True, "type": None, "config_keys": [], "null_keys": [], "values": {}}
+    config = backend.get("config") if isinstance(backend.get("config"), dict) else {}
+    return {"readable": True, "type": backend.get("type") if isinstance(backend.get("type"), str) else None,
+            "config_keys": sorted(config), "null_keys": sorted(k for k, v in config.items() if v is None),
+            "values": {k: config[k] for k in _BACKEND_RECORD_LOGGED_VALUES
+                       if isinstance(config.get(k), str)}}
 
 
 def module_resource_bodies(module_dir: str) -> Optional[Dict[Tuple[str, str], Dict[str, Any]]]:
     """{(resource type, name): body} of one module directory as python-hcl2 / json read it (FD-7L 2b review F1: the
     content policy checks that an unknown identity attribute is a bare reference in the workload's own HCL). None
-    when any configuration file cannot be read; a resource that an override file also declares maps to None (its
-    effective expression is a merge the platform does not reconstruct), so the caller refuses it."""
+    when any configuration file cannot be read under the source-reading contract; a resource that an override file
+    also declares maps to None (its effective expression is a merge the platform does not reconstruct), so the caller
+    refuses it."""
     bodies: Dict[Tuple[str, str], Any] = {}
     for name, path in configuration_files(module_dir):
-        is_json = name.endswith(_JSON_SUFFIXES)
-        try:
-            doc = _parse_configuration_file(path, is_json)
-        except Exception:  # noqa: BLE001 - unreadable: nothing in this module can be shown to be a bare reference
+        src = read_source(path, name, name)
+        if src.findings or not isinstance(src.doc, dict):
             return None
-        if not isinstance(doc, dict):
-            return None
-        for entry in _entries(doc.get("resource")):
+        for entry in _entries(src.doc.get("resource")):
             for rtype, by_name in entry.items():
                 for named in _entries(by_name):
                     for rname, body in named.items():
@@ -588,4 +1412,3 @@ def module_resource_bodies(module_dir: str) -> Optional[Dict[Tuple[str, str], Di
                         else:
                             bodies[key] = body if isinstance(body, dict) else None
     return bodies
-

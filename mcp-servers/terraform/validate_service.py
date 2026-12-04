@@ -46,6 +46,15 @@ UNAVAILABLE codes (V1B-WARMUP-RETRY, owner 10-30)
   Every other code is permanent for the request on this instance: UNKNOWN_ENGINE, ENGINE_UNVERIFIABLE (no
   owner-verified checksum row, D12), UNSAFE_KEY, TOO_LARGE, NO_ROOT_MODULE, INIT_FAILED, UNPARSEABLE_OUTPUT,
   NO_ERROR_DIAGNOSTIC, TIMEOUT, INTERNAL_ERROR. A code never turns UNAVAILABLE into a pass.
+
+Pre-init rules
+  Before `init`, the written tree is checked with the terraform runner's own pre-init rules
+  (provider_allowlist.preinit_scan, `remote_state=False`: `-backend=false` reads no state): the source-reading
+  contract, plain local module paths that stay under `infra/` (validate_module_target_allowed) and exist, duplicate JSON
+  keys, provider settings, backend / cloud / encryption blocks and provisioners. With `enforce_policy` (Per-workload
+  installs) any finding is a FAIL whose diagnostics name the file (engine diagnostic shape, `summary` = the code);
+  nothing is installed or run. Without it (Shared installs) each finding is one POLICY_WOULD_REFUSE log line and the
+  validation runs as before.
 """
 from __future__ import annotations
 
@@ -171,6 +180,29 @@ def scrubbed_env(home: str, cli_config: str, plugin_cache_dir: str) -> Dict[str,
             "TF_INPUT": "0", "CHECKPOINT_DISABLE": "1", "LANG": "C.UTF-8", "TZ": "UTC",
             "TF_PLUGIN_CACHE_DIR": plugin_cache_dir, "TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE": "1",
             "GCE_METADATA_HOST": UNROUTABLE_METADATA_HOST, "GCE_METADATA_IP": UNROUTABLE_METADATA_HOST}
+
+
+VALIDATE_POLICY_STAGE = "validate_policy"
+
+
+def validate_module_target_allowed(target: str) -> bool:
+    """A module directory a `/validate` tree may call (`target`: relative to infra/workload, exact path segments): under
+    `infra/`, and not the root module itself (bundles are called as `../bundles/<id>`)."""
+    t = posixpath.normpath(posixpath.join(WORKLOAD, target)).split("/")
+    return t[0] == "infra" and t != ["infra", "workload"]
+
+
+def policy_diagnostics(findings: List[Dict[str, Any]], fallback_key: str) -> List[Dict[str, Any]]:
+    """Pre-init findings as located engine-shaped error diagnostics (`range.filename` is the repo key; the rules
+    name files, so each range is the file's first line)."""
+    out = []
+    for f in findings:
+        rel = f.get("file") or "."
+        key = posixpath.normpath(posixpath.join(WORKLOAD, rel)) if rel != "." else fallback_key
+        pos = {"line": 1, "column": 1, "byte": 0}
+        out.append({"severity": "error", "summary": f.get("code"), "detail": f.get("detail") or "",
+                    "range": {"filename": key, "start": dict(pos), "end": dict(pos)}})
+    return out
 
 
 def _default_runner(cmd: List[str], cwd: str, env: Dict[str, str], timeout: int) -> subprocess.CompletedProcess:
@@ -385,8 +417,23 @@ class ValidateService:
                 "reason": "" if ok else reason, "mirror_complete": not missing, "mirror_missing": missing,
                 "warmup": self.warmup_state()}
 
+    @staticmethod
+    def policy_findings(workload_dir: str, parser_bin: Optional[str] = None) -> List[Dict[str, Any]]:
+        """The pre-init rules over a written tree (module docstring, "Pre-init rules"). A file both readers reject
+        (APPLY.SOURCE_UNPARSEABLE, decided with the verified engine `parser_bin`) is left to the engine, whose `init`
+        stops on it and whose `validate -json` locates the error."""
+        try:
+            findings, _tree = provider_allowlist.preinit_scan(
+                workload_dir, product_id="", state_bucket="", module_target_allowed=validate_module_target_allowed,
+                parser_bin=parser_bin, remote_state=False)
+            findings = [f for f in findings if f.get("code") != provider_allowlist.POLICY_SOURCE_UNPARSEABLE]
+        except Exception as e:  # noqa: BLE001 - a check that cannot run never passes
+            findings = [{"code": provider_allowlist.POLICY_SOURCE_UNPARSEABLE, "file": ".",
+                         "detail": f"the pre-init rules could not run ({type(e).__name__})"}]
+        return findings
+
     def validate(self, files: Mapping[str, Any], iac_engine: Optional[str] = "OPENTOFU",
-                 trace_id: str = "") -> Dict[str, Any]:
+                 trace_id: str = "", enforce_policy: bool = True) -> Dict[str, Any]:
         t0 = time.monotonic()
         engine = normalize_engine(iac_engine)
         base = {"engine": engine.upper() or None, "engine_version": ENGINE_VERSIONS.get(engine),
@@ -444,6 +491,15 @@ class ValidateService:
             os.makedirs(self.plugin_cache_dir, exist_ok=True)
             env = scrubbed_env(home, self.cli_config, self.plugin_cache_dir)
             wd = os.path.join(tmp, *WORKLOAD.split("/"))
+            findings = self.policy_findings(wd, binary)
+            if findings and enforce_policy:
+                fallback = next(k for k in sorted(tree) if k.startswith(WORKLOAD + "/"))
+                return done("FAIL", "the tree breaks the platform's pre-init rules; nothing was installed",
+                            policy_diagnostics(findings, fallback))
+            for f in findings:   # Shared installs: logged only
+                logger.warning(json.dumps({"event": "POLICY_WOULD_REFUSE", "trace_id": trace_id,
+                                           "stage": VALIDATE_POLICY_STAGE, "code": f.get("code"),
+                                           "file": f.get("file"), "detail": f.get("detail")}, sort_keys=True))
             deadline = time.monotonic() + self.timeout_s
 
             def remaining() -> int:

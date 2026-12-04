@@ -13,6 +13,7 @@ Hermetic: no repo fetch, no Secret Manager, no ADC, no network, no real tofu (ex
 skips when the production column eval/.tools/tofu-1.9.0/tofu + eval/.tofu-mirror-prod is not on this machine).
 """
 import hermetic_guard  # noqa: F401  (first import)
+from platform_settings_defaults import default_platform_settings  # noqa: F401,E402  (autouse: the engine version reads Settings)
 
 import io
 import json

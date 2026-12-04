@@ -513,7 +513,17 @@ def test_per_workload_unlisted_caller_refused_on_every_workload_route(per_worklo
     assert CALLER_TOKEN not in caplog.text
 
 
-@pytest.mark.parametrize("path,body", [("/validate", {"files": {}}), ("/health", None)])
+def test_per_workload_validate_needs_a_workload_caller(per_workload):
+    """`/validate` runs the pre-init rules with the server's identity: on a Per-workload install it gets the same
+    caller check as the workload routes (a missing token is 401)."""
+    tf_main, _, _ = per_workload
+    tf_main.validate_service.validate = MagicMock(return_value={"status": "PASS"})
+    r = _client(tf_main).post("/validate", json={"files": {}})
+    assert r.status_code == 401
+    tf_main.validate_service.validate.assert_not_called()
+
+
+@pytest.mark.parametrize("path,body", [("/health", None)])
 def test_per_workload_validate_and_health_stay_open(per_workload, path, body):
     tf_main, _, _ = per_workload
     tf_main.CALLER_TOKEN_VERIFIER = lambda token: pytest.fail("validate / health read a token")

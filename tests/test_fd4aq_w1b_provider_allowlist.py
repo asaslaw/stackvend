@@ -11,6 +11,7 @@ Pure tests, wiring tests with a mocked subprocess, and real-engine tests (pinned
 provider mirror, network denied; skipped when those untracked tools are not on this machine).
 """
 import hermetic_guard  # noqa: F401  (first import)
+from platform_settings_defaults import default_platform_settings  # noqa: F401,E402  (autouse: the engine version reads Settings)
 
 import json
 import os
@@ -223,15 +224,18 @@ def _svc(tf, tmp_path, monkeypatch, rc_text="provider_installation {}\n", tofu="
 
 
 def _fake_run(tf, monkeypatch, rc, stderr="Error: Failed to query available provider packages\n", pull=None,
-              envs=None):
+              envs=None, get_rc=None):
     """Fake engine (a `subprocess.run`-shaped function served through `subprocess.Popen`, which the bounded runner
-    uses): every command exits `rc`; `state pull` returns `pull` = (rc, stdout) when given."""
+    uses): every command exits `rc`; `state pull` returns `pull` = (rc, stdout) when given; `get` (the module-only
+    install) exits `get_rc` when given."""
     calls = []
 
     def run(cmd, cwd=None, env=None, **kw):
         calls.append(list(cmd))
         if envs is not None:
             envs.append(dict(env or {}))
+        if cmd[1] == "get" and get_rc is not None:
+            return subprocess.CompletedProcess(cmd, get_rc, "", "")
         if cmd[1:3] == ["state", "pull"] and pull is not None:
             return subprocess.CompletedProcess(cmd, pull[0], pull[1], "" if pull[0] == 0 else "pull failed")
         return subprocess.CompletedProcess(cmd, rc, "", stderr if rc else "")
@@ -363,11 +367,11 @@ def test_generate_plan_returns_the_typed_init_failure(tf, tmp_path, monkeypatch)
     ws = _write(tmp_path / "ws", EXTERNAL)
     monkeypatch.setattr(svc, "_validate_no_engine_downgrade", lambda *a, **k: None)
     monkeypatch.setattr(svc, "prepare_workspace", lambda *a, **k: ws)
-    calls = _fake_run(tf, monkeypatch, 1)
+    calls = _fake_run(tf, monkeypatch, 1, get_rc=0)
     res = svc.generate_plan("shop", "t-1", {}, iac_engine="OPENTOFU")
     assert (res["status"], res["error_class"], res["providers_not_allowed"]) == (
         "INIT_FAILED", "PROVIDER_NOT_ALLOWED", [f"{OTF}/hashicorp/external"])
-    assert [c[1] for c in calls] == ["init"]
+    assert [c[1] for c in calls] == ["get", "init"]   # modules are installed (and checked) before the backend
 
 
 # ------------------------------------------------------------------------------------------------ real engine
