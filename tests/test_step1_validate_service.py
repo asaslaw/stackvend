@@ -221,7 +221,7 @@ def test_checksum_table_entries_are_well_formed():
 
 def test_routes_are_registered():
     src = open(os.path.join(TF_DIR, "main.py")).read()
-    assert '@app.post("/validate")' in src and '@app.get("/validate/ready")' in src
+    assert '@app.post("/validate", dependencies=WORKLOAD_ROUTE)' in src and '@app.get("/validate/ready")' in src
 
 
 # ------------------------------------------------------------------------------------------------ real tofu

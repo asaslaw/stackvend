@@ -8,6 +8,7 @@ database, backend.tf is byte-identical and written first (a committed root backe
 result is unchanged; only POLICY_WOULD_REFUSE log lines are added. Hermetic fakes only.
 """
 import hermetic_guard  # noqa: F401  (first import)
+from platform_settings_defaults import default_platform_settings  # noqa: F401,E402  (autouse: the engine version reads Settings)
 
 import json
 import logging
@@ -271,7 +272,7 @@ def test_generate_plan_platform_only_logs(tf, tmp_path, monkeypatch, caplog):
     with caplog.at_level(logging.WARNING):
         res = svc.generate_plan(PID, "t1", FORBIDDEN, iac_engine="OPENTOFU")
     assert res == {"status": "INIT_FAILED", "error": "init failed", "stdout": ""}   # exactly today's result
-    assert calls == ["init"]
+    assert calls == ["get"]   # the module-only install comes first; its failure is the init failure
     lines = [json.loads(r.getMessage()) for r in caplog.records if r.getMessage().startswith("{")]
     assert [(x["event"], x["code"], x["file"]) for x in lines] == [
         ("POLICY_WOULD_REFUSE", "POLICY.PROVIDER_ATTRIBUTE_FORBIDDEN", "main.tf")]
@@ -283,7 +284,8 @@ def test_deploy_calls_the_gate_right_before_the_first_init():
     impl = next(n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.FunctionDef)
                 and n.name == "_deploy_workload_impl")
     body = ast.get_source_segment(src, impl)
-    gate = body.index("preinit_stop = self._preinit_policy_stop(workspace_dir, state_ctx, product_id, trace_id)")
+    gate = body.index("preinit_stop = self._preinit_policy_stop(workspace_dir, state_ctx, product_id, trace_id, "
+                      "active_engine)")
     first_init = body.index('"terraform", "init"')
     assert gate < first_init and body.count('"terraform", "init"') == 1
 
@@ -404,7 +406,7 @@ def test_force_unlock_proceeds_for_an_ordinary_or_absent_lock(tf, tmp_path, monk
     monkeypatch.setattr(svc, "_run_subprocess", run)
     res = svc.force_unlock(product_id=PID, lock_id="77", trace_id="t1")
     assert res == {"status": "UNLOCKED", "product_id": PID, "lock_id": "77", "stdout": "ok"}
-    assert [c[0][1] for c in calls] == ["init", "force-unlock"]
+    assert [c[0][1] for c in calls] == ["get", "init", "force-unlock"]
     backend = _read(os.path.join(calls[0][1], "backend.tf"))
     assert backend == ('terraform {\n  backend "gcs" {\n    bucket = "' + PLATFORM_BUCKET + '"\n    prefix = '
                        f'"workloads/{PID}"\n  }}\n}}\n')
@@ -451,10 +453,15 @@ def _deploy(tf, svc, tmp_path, main_tf, plan_json=None, lock_reader=None):
     os.makedirs(ws, exist_ok=True)
     with open(os.path.join(ws, "main.tf"), "w", encoding="utf-8") as fh:
         fh.write(main_tf)
+    os.makedirs(os.path.join(ws, "infra", "modules", "foundation"), exist_ok=True)   # the module CLEAN calls
     calls, lock_buckets, lock_clients = [], [], []
 
     def fake_run(self, cmd, *a, **kw):
         calls.append(cmd[1])
+        if cmd[1] in ("get", "init"):   # the engine's module manifest (the root only: a subset of the checked tree)
+            os.makedirs(os.path.join(ws, ".terraform", "modules"), exist_ok=True)
+            with open(os.path.join(ws, ".terraform", "modules", "modules.json"), "w", encoding="utf-8") as fh:
+                fh.write('{"Modules": [{"Key": "", "Source": "", "Dir": "."}]}')
         if cmd[1] == "output":
             return {"success": True, "exit_code": 0, "stdout": '{"service_url": {"value": "https://t.run.app"}}',
                     "stderr": ""}

@@ -19,6 +19,24 @@ Changes that are not released yet are listed under `## [Unreleased]`, directly a
 
 ## [Unreleased]
 
+## [0.9.1-preview.6] - 2026-12-04
+
+A security update for the Terraform runner. Every install should take it; the [security advisory](https://github.com/asaslaw/stackvend/security/advisories) says who is exposed and what to do until the next hardening release.
+
+**requires apply.sh: no**
+
+**Upgrading:** no platform Terraform change. On `0.9.1-preview.2` to `0.9.1-preview.5`, **Update StackVend** (Settings ▸ Upgrades) installs this release: it rebuilds every service and job from the signed release tag and moves them to the new version. By default an administrator then approves the build in the Google Cloud console (Cloud Build ▸ History) within 60 minutes; approve only the build whose `_REQUEST_ID` substitution matches your request. New workload runs are refused until the update ends (runs already started continue). Without the button, run `PROJECT_ID=<id> bash scripts/upgrade.sh v0.9.1-preview.6` from the checkout you installed from.
+
+On `0.9.0-preview` or `0.9.1-preview.1` the button cannot install it (`TAG_UNRESOLVED`), and this release needs `0.9.1-preview.2`'s platform Terraform. Follow the **Upgrading** instructions of the `0.9.1-preview.2` section below (start no workload, check the tag, run `upgrade.sh`) with `v0.9.1-preview.6` in place of `v0.9.1-preview.2`; there `PROJECT_ID=<id> bash scripts/upgrade.sh v0.9.1-preview.6` runs `apply.sh apply` and then `deploy-services.sh --all-jobs`. Its Security notes (first-run sign-in client, upstream sync) apply to you too.
+
+After the update, on a Per-workload install, a deploy of an existing workload whose Terraform uses one of the forms now refused (below) stops before `init` with a code that names the file; [Known limitations](documentation/known-limitations.md) ("Per-workload installs also refuse these valid forms") lists them and the codes.
+
+### Security
+- Security (Per-workload installs): the Terraform runner now refuses configuration and variable files with control characters, ambiguous heredoc endings or ambiguous escapes, module sources that are not plain paths, duplicate keys in JSON configuration, provisioner blocks, and remote state reads other than the workload's own, including inside `check` blocks. It also checks the modules OpenTofu installed against the checked configuration before running it. Shared runner installs only log these findings: they remain exposed to repository writers and should move to Per-workload runner identity.
+
+### Known limitations
+- **Until a later hardening release, Per-workload installs remain exposed to differences in how configuration is read that are not yet known, and Shared runner installs stay exposed to anyone who can change a workload's Terraform.** On every install, give write access to workload repositories, and the Workload Manager role, only to people you trust as platform administrators, and submit only specifications and documents whose full text you trust. A Shared install should move to Per-workload runner identity, including step B, as [Configuration](documentation/configuration.md#terraform-runner-identity-shared-or-per-workload) describes; this is separate from the update and needs `apply.sh`. The security advisory has the details.
+
 ## [0.9.1-preview.5] - 2026-12-02
 
 Gemini 4 Neon and Gemini 4 Hydrogen are built in, and Gemini 4 Neon is the default primary model for new installs.

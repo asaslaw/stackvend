@@ -425,11 +425,14 @@ def handle_mcp_rpc(request: JsonRpcRequest):
 # ------------------------------------------------------------------------------
 # REST Endpoints
 # ------------------------------------------------------------------------------
-@app.post("/validate")
+@app.post("/validate", dependencies=WORKLOAD_ROUTE)
 def validate_tree(req: ValidateRequest):
     """V1b: tofu init -backend=false + validate -json on a throw-away copy of the tree (no healers, no credentials,
-    providers only from the mirror). Always 200 with status PASS | FAIL | UNAVAILABLE; UNAVAILABLE is never a pass."""
-    return validate_service.validate(req.files, iac_engine=req.iac_engine, trace_id=req.trace_id or "")
+    providers only from the mirror). Always 200 with status PASS | FAIL | UNAVAILABLE; UNAVAILABLE is never a pass.
+    The Per-workload caller check, and the pre-init rules before anything is installed (Per-workload installs
+    refuse with a FAIL; Shared installs log)."""
+    return validate_service.validate(req.files, iac_engine=req.iac_engine, trace_id=req.trace_id or "",
+                                     enforce_policy=_install_mode() == ri.MODE_PER_WORKLOAD)
 
 
 @app.get("/validate/ready")

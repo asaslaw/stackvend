@@ -1,0 +1,139 @@
+{
+ "description": "Every engine command call site in mcp-servers/terraform/service.py (function, subcommand) and whether the policy backstop exempts it; tests/test_fd101_postinit_module_set.py keeps the list complete. Broad exception handlers listed below reach only exempt commands.",
+ "sites": [
+  {
+   "function": "_read_tofu_outputs",
+   "subcommand": "output",
+   "exempt": true
+  },
+  {
+   "function": "_run_with_own_budget",
+   "subcommand": "<cmd>",
+   "exempt": false
+  },
+  {
+   "function": "_run_with_own_budget",
+   "subcommand": "<cmd>",
+   "exempt": false
+  },
+  {
+   "function": "_classify_provider_not_allowed",
+   "subcommand": "state pull",
+   "exempt": true
+  },
+  {
+   "function": "_policy_init",
+   "subcommand": "get",
+   "exempt": true
+  },
+  {
+   "function": "_read_saved_plan",
+   "subcommand": "show",
+   "exempt": false
+  },
+  {
+   "function": "_generate_plan_impl",
+   "subcommand": "init",
+   "exempt": true
+  },
+  {
+   "function": "_generate_plan_impl",
+   "subcommand": "validate",
+   "exempt": false
+  },
+  {
+   "function": "_generate_plan_impl",
+   "subcommand": "plan",
+   "exempt": false
+  },
+  {
+   "function": "_apply_plan_impl",
+   "subcommand": "<cmd>",
+   "exempt": false
+  },
+  {
+   "function": "_check_drift_impl",
+   "subcommand": "plan",
+   "exempt": false
+  },
+  {
+   "function": "_prepare_unlock_workspace",
+   "subcommand": "init",
+   "exempt": true
+  },
+  {
+   "function": "_force_unlock_impl",
+   "subcommand": "force-unlock",
+   "exempt": false
+  },
+  {
+   "function": "_recover_own_cloudsql_creates",
+   "subcommand": "state list",
+   "exempt": true
+  },
+  {
+   "function": "_recover_own_cloudsql_creates",
+   "subcommand": "import",
+   "exempt": false
+  },
+  {
+   "function": "_classify_plan_failure",
+   "subcommand": "<cmd>",
+   "exempt": false
+  },
+  {
+   "function": "_compliance_gated_apply",
+   "subcommand": "<plan_cmd>",
+   "exempt": false
+  },
+  {
+   "function": "_compliance_gated_apply",
+   "subcommand": "<plan_cmd>",
+   "exempt": false
+  },
+  {
+   "function": "_compliance_gated_apply",
+   "subcommand": "apply",
+   "exempt": false
+  },
+  {
+   "function": "_deploy_workload_impl._init_with_retry",
+   "subcommand": "init",
+   "exempt": true
+  },
+  {
+   "function": "_deploy_workload_impl",
+   "subcommand": "validate",
+   "exempt": false
+  },
+  {
+   "function": "_deploy_workload_impl",
+   "subcommand": "validate",
+   "exempt": false
+  },
+  {
+   "function": "_deploy_workload_impl",
+   "subcommand": "validate",
+   "exempt": false
+  },
+  {
+   "function": "_deploy_workload_impl._pass0_adopt",
+   "subcommand": "import",
+   "exempt": false
+  },
+  {
+   "function": "_deploy_workload_impl._tf_import",
+   "subcommand": "import",
+   "exempt": false
+  },
+  {
+   "function": "_deploy_workload_impl",
+   "subcommand": "show",
+   "exempt": false
+  }
+ ],
+ "broad_handlers_reaching_only_exempt_commands": [
+  "_run_subprocess",
+  "_classify_provider_not_allowed"
+ ]
+}

@@ -11,6 +11,7 @@ Hermetic: fake Popen, fake broker / guard database / workload record, signatures
 key, a real loopback metadata endpoint; no network, no cloud clients.
 """
 import hermetic_guard  # noqa: F401,E402  (must stay the first import: tests/hermetic_guard.py)
+from platform_settings_defaults import default_platform_settings  # noqa: F401,E402  (autouse: the engine version reads Settings)
 
 import ast
 import logging
@@ -238,6 +239,9 @@ def test_per_workload_tofu_gets_the_local_endpoint_and_the_child_only(monkeypatc
     runner = _runner(tf, ri)
     try:
         reg = svc._register_workspace_runner(trace_dir, runner)
+        svc._register_runner_ctx(ws, tf.RunnerStateContext(mode="PER_WORKLOAD", bucket=f"{CHILD}-tfstate",
+                                                           source="provenance", project_id=CHILD,
+                                                           product_id=PRODUCT))   # the run's registered context
         out = svc._run_subprocess(["tofu", "plan"], cwd=ws, iac_engine="OPENTOFU")
         assert out["success"]
         env = seen[0]["env"]
@@ -274,6 +278,9 @@ def test_broker_failure_during_a_command_is_typed_and_stops_later_commands(monke
     _engine(monkeypatch, tf, svc, tmp_path, seen, run=_run)
     try:
         svc._register_workspace_runner(trace_dir, runner)
+        svc._register_runner_ctx(ws, tf.RunnerStateContext(mode="PER_WORKLOAD", bucket=f"{CHILD}-tfstate",
+                                                           source="provenance", project_id=CHILD,
+                                                           product_id=PRODUCT))   # the run's registered context
         out = svc._run_subprocess(["tofu", "apply"], cwd=ws, iac_engine="OPENTOFU")
         assert out["error_class"] == "RUNNER_BROKER_UNAVAILABLE" and out["stdout"] == "partial"
         assert svc._run_subprocess(["tofu", "output"], cwd=ws)["error_class"] == "RUNNER_BROKER_UNAVAILABLE"

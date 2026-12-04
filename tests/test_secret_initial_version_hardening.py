@@ -11,6 +11,7 @@ Owner 11-10: warning-only; one policy point (SECRET_ADVISORY_PAUSES_PLAN, False)
 F9: the CC card block for the secret advisories. Hermetic.
 """
 import hermetic_guard  # noqa: F401,E402  (must stay the first import)
+from platform_settings_defaults import default_platform_settings  # noqa: F401,E402  (autouse: the engine version reads Settings)
 
 import copy
 import json
@@ -135,7 +136,7 @@ def test_generate_plan_returns_the_masked_json(tf, monkeypatch, tmp_path):
     svc = tf.TerraformService(project_id="host", state_bucket="b", workspace_base_dir=str(tmp_path / "ws"),
                               firestore_client=TfFakeDB({}))
     ok = {"success": True, "exit_code": 0, "stderr": ""}
-    runs = iter([dict(ok, stdout="init"), dict(ok, stdout="{}"), dict(ok, stdout="Plan"),
+    runs = iter([dict(ok, stdout="modules"), dict(ok, stdout="init"), dict(ok, stdout="{}"), dict(ok, stdout="Plan"),
                  dict(ok, stdout=json.dumps(plan))])
     monkeypatch.setattr(svc, "_ensure_binary", lambda *a, **k: "tofu")
     monkeypatch.setattr(svc, "_run_subprocess", lambda *a, **k: next(runs))

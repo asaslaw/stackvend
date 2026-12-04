@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "release": "0.9.1-preview.5",
+  "release": "0.9.1-preview.6",
   "requires_apply_sh": false,
   "min_platform_release": "0.9.1-preview.2"
 }

@@ -767,7 +767,7 @@ def test_every_plan_less_apply_in_deploy_workload_goes_through_the_gate(tf):
                     if sub.elts[0].value in ("terraform", "tofu") and sub.elts[1].value == "apply":
                         offenders.append((node.name, sub.lineno))
     # apply_plan applies the exact saved plan after its own gate call; nothing else may build an apply argv.
-    assert sorted({name for name, _ in offenders}) == ["apply_plan"], offenders
+    assert sorted({name for name, _ in offenders}) == ["_apply_plan_impl"], offenders   # apply_plan's body
     # RT F4: the gated helper's only apply is a saved-plan apply of the gate's own plan file.
     helper = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_compliance_gated_apply"][0]
     applies = [sub for sub in ast.walk(helper) if isinstance(sub, ast.List) and len(sub.elts) >= 2

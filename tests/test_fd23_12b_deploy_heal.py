@@ -18,6 +18,7 @@ Hermetic: ``prepare_workspace`` is stubbed to a tmp workspace, every subprocess 
 """
 
 import hermetic_guard  # noqa: F401,E402  (must stay the first import: tests/hermetic_guard.py)
+from platform_settings_defaults import default_platform_settings  # noqa: F401,E402  (autouse: the engine version reads Settings)
 
 import ast
 import importlib

@@ -17,6 +17,7 @@ Hermetic: no repo fetch, no Secret Manager, no ADC, no network. The real-engine 
 binary is on PATH or named by STACKVEND_PINNED_TOFU (no providers, no backend, no network).
 """
 import hermetic_guard  # noqa: F401  (first import)
+from platform_settings_defaults import default_platform_settings  # noqa: F401,E402  (autouse: the engine version reads Settings)
 
 import copy
 import json

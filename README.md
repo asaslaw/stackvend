@@ -5,7 +5,7 @@
 
 > **Full Stack IaC and Software Vending Engine** for Google Cloud, with AI agents across the whole software delivery lifecycle
 
-[![Version](https://img.shields.io/badge/version-v0.9.1--preview.5-orange.svg)](VERSION)
+[![Version](https://img.shields.io/badge/version-v0.9.1--preview.6-orange.svg)](VERSION)
 [![Status](https://img.shields.io/badge/status-public_preview-orange.svg)](#project-status)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/downloads/)

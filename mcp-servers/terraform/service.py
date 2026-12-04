@@ -1291,71 +1291,13 @@ def select_build_source_files(workspace_dir: str, services: List[str]) -> List[s
 PLATFORM_SECRET_TFVARS = ("oauth_client_secret", "firebase_api_key")
 
 
-def _hcl2_kids(node) -> list:
-    return [c for c in getattr(node, "children", []) if getattr(c, "data", None) is not None]
-
-
-def _hcl2_identifier(node) -> Optional[str]:
-    """identifier -> its single NAME token."""
-    if getattr(node, "data", None) == "identifier" and len(node.children) == 1:
-        return str(node.children[0])
-    return None
-
-
-def _hcl2_plain_string_token(node):
-    """expr_term/string -> its single STRING_CHARS token (a plain quoted literal without escapes or templates)."""
-    if getattr(node, "data", None) == "expr_term" and len(node.children) == 1:
-        node = node.children[0]
-    if getattr(node, "data", None) == "string" and len(node.children) == 1:
-        part = node.children[0]
-        if getattr(part, "data", None) == "string_part" and len(part.children) == 1:
-            tok = part.children[0]
-            if getattr(tok, "start_pos", None) is not None:
-                return tok
-    return None
-
-
-def _hcl2_lexable_view(text: str) -> Tuple[str, List[int]]:
-    """FD55-TFVARS F1: the view of `text` python-hcl2 7.3.1 can lex, and for every view offset (plus the end) the
-    offset in `text` where that character's source starts. OpenTofu accepts three forms python-hcl2's lexer rejects:
-    one leading UTF-8 BOM (dropped: +1 offset), CRLF line endings (each `\r\n` read as `\n`, mapped to its `\r`, so
-    an exclusive end before a line break never includes the `\r`), and a last line without a newline (e.g. a final
-    `#` / `//` comment: one `\n` appended, mapped to the end). Exact characters only; `text` itself is never
-    rewritten: callers slice the ORIGINAL text through the map."""
-    view: List[str] = []
-    orig: List[int] = []
-    i = 1 if text.startswith("\ufeff") else 0
-    n = len(text)
-    while i < n:
-        if text[i] == "\r" and i + 1 < n and text[i + 1] == "\n":
-            view.append("\n")
-            orig.append(i)
-            i += 2
-            continue
-        view.append(text[i])
-        orig.append(i)
-        i += 1
-    if not view or view[-1] != "\n":
-        view.append("\n")
-        orig.append(n)
-    orig.append(n)   # the view's end
-    return "".join(view), orig
-
-
-def _hcl2_top_level_body(text: str):
-    """(the top-level `body` node of `text` parsed by python-hcl2, the view -> `text` offset map), or (None, None)
-    when unparseable / python-hcl2 is missing. Parsed through _hcl2_lexable_view (FD55-TFVARS F1): node offsets
-    index the VIEW; translate them with the map (`orig[pos]`) before slicing `text`."""
-    try:
-        import hcl2  # python-hcl2==7.3.1 (requirements.txt)
-    except ImportError:
-        return None, None
-    view, orig = _hcl2_lexable_view(text or "")
-    try:
-        tree = hcl2.parses(view)
-    except Exception:  # noqa: BLE001 - unparseable: structure unknown
-        return None, None
-    return next((c for c in _hcl2_kids(tree) if c.data == "body"), None), orig
+# The parse-tree helpers live with the policy's source reader (provider_allowlist); these names
+# stay importable from this module.
+_hcl2_kids = provider_allowlist._hcl2_kids
+_hcl2_identifier = provider_allowlist._hcl2_identifier
+_hcl2_plain_string_token = provider_allowlist._hcl2_plain_string_token
+_hcl2_lexable_view = provider_allowlist._hcl2_lexable_view
+_hcl2_top_level_body = provider_allowlist._hcl2_top_level_body
 
 
 def _hcl2_parse_error(text: str) -> str:
@@ -2477,6 +2419,12 @@ class RunnerIdentityRefused(Exception):
                 "operator_required": True}   # WF-OPERATOR-FLAG: a developer retry cannot change any of these
 
 
+class PreinitPolicyRefused(DestroyBlocked):
+    """The pre-init / post-init policy refused a run (DestroyBlocked's contract: every handler returns
+    `.result`: status FAILED, APPLY_CONTENT_POLICY, a policy stage, nothing initialized, planned or applied past it).
+    Raised by the policy backstop in `_run_subprocess`, so it never becomes a VALIDATION_FAILED or a repair."""
+
+
 class RunnerContextRefusedAtApply(DestroyBlocked):
     """FD-7L Phase 2b: the gated apply could not establish the run's state context (DestroyBlocked's contract: the
     deploy returns `.result`, status FAILED, nothing applied)."""
@@ -2491,6 +2439,7 @@ class RunnerStateContext:
     source: str                          # "platform" | "provenance"
     project_id: Optional[str] = None     # PER_WORKLOAD: the provenance project
     deployer_email: Optional[str] = None  # PER_WORKLOAD: re-derived from the provenance project
+    product_id: Optional[str] = None     # the workload this context was derived for (the policy backstop reads it)
 
     @property
     def per_workload(self) -> bool:
@@ -2691,6 +2640,31 @@ def is_bare_reference(rendered: Any, rtype: str, name: str, attrs: FrozenSet[str
         return False
     parts = rendered[2:-1].split(".")
     return (len(parts) == 3 and parts[0] == rtype and _instance_name(parts[1]) == name and parts[2] in attrs)
+
+
+def plan_provider_config_violations(plan_json: Any) -> List[Dict[str, Any]]:
+    """POLICY.PROVIDER_ATTRIBUTE_FORBIDDEN for every provider configuration of the plan's own
+    `configuration.provider_config` (root and module entries, as the engine read them) whose provider has no attribute
+    table (provider_allowlist.PROVIDER_ATTRIBUTE_ALLOWLIST; the builtin `terraform` provider has an empty one) or whose
+    `expressions` name an attribute or nested block outside it. A missing `expressions` is empty. Exact keys only."""
+    config = plan_json.get("configuration") if isinstance(plan_json, dict) else None
+    entries = config.get("provider_config") if isinstance(config, dict) else None
+    out: List[Dict[str, Any]] = []
+    for key, entry in sorted((entries or {}).items()) if isinstance(entries, dict) else ():
+        entry = entry if isinstance(entry, dict) else {}
+        full_name = entry.get("full_name")
+        allowed = (frozenset() if full_name == provider_allowlist.BUILTIN_PROVIDER else
+                   provider_allowlist.PROVIDER_ATTRIBUTE_ALLOWLIST.get(provider_allowlist.provider_table_key(full_name)))
+        if allowed is None:
+            out.append({"code": provider_allowlist.POLICY_PROVIDER_ATTRIBUTE_FORBIDDEN, "address": key,
+                        "message": f"provider configuration {key} ({full_name}) has no attribute allow-list"})
+            continue
+        expressions = entry.get("expressions") if isinstance(entry.get("expressions"), dict) else {}
+        extra = sorted(set(expressions) - allowed)
+        if extra:
+            out.append({"code": provider_allowlist.POLICY_PROVIDER_ATTRIBUTE_FORBIDDEN, "address": key,
+                        "message": f"provider configuration {key} sets {', '.join(extra)}"})
+    return out
 
 
 def platform_identity_violations(plan_json: Dict[str, Any], identity: Optional[Mapping[str, Any]],
@@ -3684,17 +3658,12 @@ class TerraformService:
                                           and cl.get("location") == workload_region})
         return found
 
-    def _ensure_binary(self, engine: str = "TERRAFORM", version: Optional[str] = None) -> str:
-        """
-        RT14-22: the requested IaC engine (terraform or tofu), downloaded and verified against binary_checksums.py
-        before it is unpacked (cached for this process by path + stat signature). Raises EngineUnverifiable
-        (ENGINE_UNVERIFIABLE) when no pinned checksum exists or the download / verification fails; never a PATH binary.
-        """
-        clean_engine = (engine or "TERRAFORM").strip().upper()
-        is_tofu = clean_engine in ("OPENTOFU", "TOFU")
-        bin_cmd = "tofu" if is_tofu else "terraform"
-
-        # Resolve version from argument, environment, or settings
+    @staticmethod
+    def _resolved_engine_version(engine: Optional[str] = "TERRAFORM", version: Optional[str] = None) -> Tuple[str, str]:
+        """("opentofu" | "terraform", version) of the requested engine: the argument, else the environment
+        (OPENTOFU_VERSION / TERRAFORM_VERSION), else Settings, else the defaults. The one resolver `_ensure_binary` and
+        the pre-init policy's engine check share."""
+        is_tofu = (engine or "TERRAFORM").strip().upper() in ("OPENTOFU", "TOFU")
         target_version = version or os.getenv("TERRAFORM_VERSION" if not is_tofu else "OPENTOFU_VERSION")
         if not target_version:
             try:
@@ -3703,6 +3672,17 @@ class TerraformService:
                 target_version = getattr(ps.orchestration, "tofu_version", "1.9.0") if is_tofu else getattr(ps.orchestration, "terraform_version", "1.5.7")
             except Exception:
                 target_version = "1.9.0" if is_tofu else "1.5.7"
+        return ("opentofu" if is_tofu else "terraform"), target_version
+
+    def _ensure_binary(self, engine: str = "TERRAFORM", version: Optional[str] = None) -> str:
+        """
+        RT14-22: the requested IaC engine (terraform or tofu), downloaded and verified against binary_checksums.py
+        before it is unpacked (cached for this process by path + stat signature). Raises EngineUnverifiable
+        (ENGINE_UNVERIFIABLE) when no pinned checksum exists or the download / verification fails; never a PATH binary.
+        """
+        engine_key, target_version = self._resolved_engine_version(engine, version)
+        is_tofu = engine_key == "opentofu"
+        bin_cmd = "tofu" if is_tofu else "terraform"
 
         # Enforce strict Terraform 1.5.7 open-source ceiling (MPL-2.0 only, no BSL). FD-4CI-b RT F4: one version
         # parse, shared with the Settings save check (shared.settings.terraform_version_accepted).
@@ -3720,7 +3700,6 @@ class TerraformService:
         # PATH is never used (it cannot be verified), and a download or checksum failure is never answered with the
         # bare command name. No pinned row (e.g. Terraform 1.5.7 today, or another Settings version) is the typed
         # ENGINE_UNVERIFIABLE (stage `engine`).
-        engine_key = "opentofu" if is_tofu else "terraform"
         # one verification per engine at a time (concurrent deploys in this process share the cache)
         with self.__dict__.setdefault("_engine_lock", threading.Lock()):
             verified = self.__dict__.setdefault("_verified_engines", {})
@@ -4343,7 +4322,9 @@ class TerraformService:
     def _run_subprocess(self, cmd: List[str], cwd: str, env: Optional[Dict[str, str]] = None, iac_engine: Optional[str] = None) -> Dict[str, Any]:
         """Executes a subprocess command safely within the target workspace directory using the requested IaC engine.
         FD-4AQ W3: every command has a time limit (`tofu_time_limits`); inside a deploy whose earlier command timed
-        out, nothing more is started and the TOFU_TIMEOUT result is returned at once."""
+        out, nothing more is started and the TOFU_TIMEOUT result is returned at once. The policy backstop runs first
+        (`_policy_backstop`; PER_WORKLOAD raises PreinitPolicyRefused)."""
+        self._policy_backstop(cmd, cwd, iac_engine)
         timeout_slot = self._tofu_timeout_slot()
         if getattr(timeout_slot, "in_deploy", False) and getattr(timeout_slot, "message", None):
             logger.warning(f"TOFU_TIMEOUT: not running `{' '.join(cmd[:2])}`; this deploy already timed out")
@@ -4651,7 +4632,8 @@ class TerraformService:
             measured = (target_project_id if target_project_id is not None
                         else self._recorded_project_id(product_id) if measure else None)
             return RunnerStateContext(mode=mode, bucket=self.state_bucket or "", source="platform",
-                                      project_id=measured if ri.is_project_id(measured) else None)
+                                      project_id=measured if ri.is_project_id(measured) else None,
+                                      product_id=product_id)
         gdb = self._guard_db_client()
         doc_path = ri.provenance_doc_path(product_id)
         try:
@@ -4684,7 +4666,7 @@ class TerraformService:
                                         f"'{product_id}': the run targets project {target_project_id!r}, its signed "
                                         f"record names {project!r}")
         return RunnerStateContext(mode=mode, bucket=rec["state_bucket"], source="provenance", project_id=project,
-                                  deployer_email=ri.deployer_email(project))
+                                  deployer_email=ri.deployer_email(project), product_id=product_id)
 
     def _refuse_state_left_in_child_bucket(self, product_id: str) -> None:
         """SAT-41 (FD-7L pre-switch RT HIGH-3), Shared path only. A workload whose runner identity record is READY
@@ -4840,39 +4822,184 @@ class TerraformService:
         except Exception as e:  # noqa: BLE001 - PER_WORKLOAD: a check that cannot run never passes; PLATFORM: logged
             touched = [{"code": POLICY_PLATFORM_IDENTITY_TOUCHED, "address": None,
                         "message": f"the platform identity check could not run ({type(e).__name__})"}]
+        touched = touched + plan_provider_config_violations(plan_json)   # provider settings as the engine read them
         if ctx.per_workload:
             return violations + touched
         if log:
             self._log_would_refuse(product_id, trace_id, "content_policy", touched)
         return violations
 
-    def _preinit_policy_stop(self, workspace_dir: str, ctx: RunnerStateContext, product_id: str,
-                             trace_id: Optional[str]) -> Optional[Dict[str, Any]]:
-        """FD-7L Phase 2b (plan 2.5, OQ-32): run before the first `init`. PER_WORKLOAD: a typed refusal (status
-        FAILED, APPLY_CONTENT_POLICY, operator_required, `preinit_policy_violations`) when anything is found; PLATFORM:
-        POLICY_WOULD_REFUSE log lines only, None."""
+    def _preinit_scan(self, workspace_dir: str, ctx: RunnerStateContext, product_id: str,
+                      iac_engine: Optional[str]) -> Tuple[List[Dict[str, Any]], Any]:
+        """(every pre-init finding, the checked module tree or None) of a workspace: the configuration rules
+        (provider_allowlist.preinit_scan) plus the engine-version rule."""
         try:
-            findings = provider_allowlist.preinit_policy_findings(
+            findings, tree = provider_allowlist.preinit_scan(
                 workspace_dir, product_id=product_id, state_bucket=ctx.bucket,
                 module_target_allowed=_module_target_allowed)
         except Exception as e:  # noqa: BLE001 - a check that cannot run never passes in PER_WORKLOAD
-            findings = [{"code": provider_allowlist.POLICY_SOURCE_UNPARSEABLE, "file": ".",
-                         "detail": f"the pre-init policy could not run ({type(e).__name__})"}]
+            findings, tree = [{"code": provider_allowlist.POLICY_SOURCE_UNPARSEABLE, "file": ".",
+                               "detail": f"the pre-init policy could not run ({type(e).__name__})"}], None
+        if iac_engine is not None:
+            findings = findings + provider_allowlist.engine_version_findings(
+                *self._resolved_engine_version(iac_engine))
+        return findings, tree
+
+    def _policy_stop(self, findings: List[Dict[str, Any]], ctx: RunnerStateContext, product_id: str,
+                     trace_id: Optional[str], stage: str) -> Optional[Dict[str, Any]]:
+        """PER_WORKLOAD: the typed refusal of `findings` (status FAILED, nothing initialized, planned or applied past
+        `stage`); APPLY_CONTENT_POLICY / operator_required, except a run whose only findings are developer-repairable
+        (a missing module directory: IAC_DEFECT, the workflow's bounded developer repair). PLATFORM: one
+        POLICY_WOULD_REFUSE log line per finding, None. No findings: None."""
         if not findings:
             return None
         if not ctx.per_workload:
-            self._log_would_refuse(product_id, trace_id, provider_allowlist.PREINIT_POLICY_STAGE, findings)
+            self._log_would_refuse(product_id, trace_id, stage, findings)
             return None
         codes = sorted({f["code"] for f in findings})
-        error = (f"{ERROR_APPLY_CONTENT_POLICY}: the workload Terraform breaks the platform's pre-init policy "
+        repairable = set(codes) <= provider_allowlist.DEVELOPER_REPAIRABLE_CODES
+        error_class = IAC_DEFECT_ERROR_CLASS if repairable else ERROR_APPLY_CONTENT_POLICY
+        error = (f"{error_class}: {codes[0]}: the workload Terraform breaks the platform's {stage.replace('_', ' ')} "
                  f"({', '.join(codes)}): " + "; ".join(f"{f['file']}: {f['detail']}" for f in findings[:20])
-                 + ". Nothing was initialized, planned or applied. Workload Terraform (including human-written and "
-                   "override files) may set only the listed provider settings, no backend, cloud or state "
-                   "encryption block, only local modules, and may read only its own state.")
+                 + ". Nothing was initialized, planned or applied past this check. Workload Terraform (including "
+                   "human-written and override files) may set only the listed provider settings, no backend, cloud "
+                   "or state encryption block and no provisioner, only plain local module paths, may read only its "
+                   "own state, and must be text both readers read alike.")
         logger.error(error)
-        return {"status": "FAILED", "error_class": ERROR_APPLY_CONTENT_POLICY, "code": codes[0], "error": error,
-                "stage": provider_allowlist.PREINIT_POLICY_STAGE, "preinit_policy_violations": findings[:50],
-                "product_id": product_id, "trace_id": trace_id, "operator_required": True}
+        return {"status": "FAILED", "error_class": error_class, "code": codes[0], "error": error,
+                "stage": stage, "preinit_policy_violations": findings[:50],
+                "product_id": product_id, "trace_id": trace_id, "operator_required": not repairable}
+
+    def _preinit_policy_stop(self, workspace_dir: str, ctx: RunnerStateContext, product_id: str,
+                             trace_id: Optional[str], iac_engine: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """FD-7L Phase 2b (plan 2.5, OQ-32): run before the first engine command. PER_WORKLOAD: a typed
+        refusal (`_policy_stop`) when anything is found; PLATFORM: POLICY_WOULD_REFUSE log lines only, None."""
+        findings, _tree = self._preinit_scan(workspace_dir, ctx, product_id, iac_engine)
+        return self._policy_stop(findings, ctx, product_id, trace_id, provider_allowlist.PREINIT_POLICY_STAGE)
+
+    def _postinit_policy_stop(self, workspace_dir: str, ctx: RunnerStateContext, product_id: str,
+                              trace_id: Optional[str], iac_engine: Optional[str],
+                              record_backend: bool = False) -> Optional[Dict[str, Any]]:
+        """After the engine installed modules, the full pre-init findings again plus the engine's module
+        set (`.terraform/modules/modules.json` must be a subset of the checked module tree). `record_backend` (after
+        the real `init`): one BACKEND_RECORD_OBSERVED log line, never a refusal in this release."""
+        findings, tree = self._preinit_scan(workspace_dir, ctx, product_id, iac_engine)
+        if tree is not None:
+            findings = findings + provider_allowlist.engine_module_set_findings(workspace_dir, tree)
+        if record_backend:
+            self._log_backend_record(workspace_dir, product_id, trace_id)
+        return self._policy_stop(findings, ctx, product_id, trace_id, provider_allowlist.POSTINIT_POLICY_STAGE)
+
+    @staticmethod
+    def _log_backend_record(workspace_dir: str, product_id: str, trace_id: Optional[str]) -> None:
+        """Log only: the shape of the backend record the engine initialized (provider_allowlist
+        .backend_record_summary: no value but `bucket` and `prefix`)."""
+        summary = provider_allowlist.backend_record_summary(workspace_dir)
+        logger.info(json.dumps({"event": provider_allowlist.BACKEND_RECORD_OBSERVED, "product_id": product_id,
+                                "trace_id": trace_id, **summary}, sort_keys=True))
+
+    def _policy_init(self, workspace_dir: str, ctx: RunnerStateContext, product_id: str, trace_id: Optional[str],
+                     iac_engine: Optional[str], run_init: Callable[[], Dict[str, Any]]
+                     ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+        """The order at an `init` site (after `_preinit_policy_stop`): a module-only install (`get`), the post-init
+        policy, the real `init` (`run_init`), the post-init policy again with the backend record logged. Returns
+        (a policy refusal or None, the engine result: `get`'s when it failed, else `init`'s)."""
+        got = self._run_subprocess(["terraform", "get", "-no-color"], cwd=workspace_dir, iac_engine=iac_engine)
+        if not got.get("success"):
+            return None, got
+        stop = self._postinit_policy_stop(workspace_dir, ctx, product_id, trace_id, iac_engine)
+        if stop is not None:
+            return stop, got
+        init_res = run_init()
+        if not init_res or not init_res.get("success"):
+            return None, init_res
+        return (self._postinit_policy_stop(workspace_dir, ctx, product_id, trace_id, iac_engine,
+                                           record_backend=True), init_res)
+
+    # The policy backstop: `_run_subprocess` re-checks the workspace before every engine command except these (the module
+    # and backend install, which `_policy_init` brackets, and commands that read nothing a workload configures).
+    POLICY_BACKSTOP_EXEMPT = frozenset({"init", "get", "fmt", "version", "output"})
+    POLICY_BACKSTOP_EXEMPT_STATE = frozenset({"pull", "list"})
+
+    @classmethod
+    def _backstop_exempt(cls, cmd: List[str]) -> bool:
+        sub = cmd[1] if len(cmd) > 1 else ""
+        if sub == "state":
+            return len(cmd) > 2 and cmd[2] in cls.POLICY_BACKSTOP_EXEMPT_STATE
+        return sub in cls.POLICY_BACKSTOP_EXEMPT
+
+    def _recorded_runner_ctx(self, workspace_dir: str) -> Optional[RunnerStateContext]:
+        """The context registered for this workspace, else None (no fallback, unlike `_workspace_runner_ctx`)."""
+        if not isinstance(workspace_dir, str):
+            return None
+        with self._RUNNER_CTX_LOCK:
+            return self.__dict__.get("_runner_ctx_by_workspace", {}).get(os.path.realpath(workspace_dir))
+
+    @staticmethod
+    def _backstop_hash(workspace_dir: str, tree: Any, ctx: RunnerStateContext, iac_engine: Optional[str]) -> str:
+        """The backstop cache key: every walked directory's fresh configuration and variables files (names and
+        bytes), the engine's module manifest and backend record, the run's context and the engine."""
+        import hashlib
+        digest = hashlib.sha256(json.dumps([ctx.mode, ctx.bucket, ctx.product_id, iac_engine]).encode())
+        dirs = {os.path.realpath(workspace_dir)} | {d for ds in (tree.dirs.values() if tree else ()) for d in ds}
+        for directory in sorted(dirs):
+            listed = provider_allowlist.configuration_files(directory) + provider_allowlist.variable_files(directory)
+            for name, path in sorted(listed):
+                digest.update(json.dumps([directory, name]).encode())
+                try:
+                    with open(path, "rb") as fh:
+                        digest.update(fh.read())
+                except OSError:
+                    digest.update(b"\0unreadable")
+        for rel in ((".terraform", "modules", "modules.json"), (".terraform", "terraform.tfstate")):
+            try:
+                with open(os.path.join(workspace_dir, *rel), "rb") as fh:
+                    digest.update(fh.read())
+            except OSError:
+                digest.update(b"\0absent")
+        return digest.hexdigest()
+
+    def _backstop_stop(self, cwd: str, ctx: RunnerStateContext, iac_engine: Optional[str]) -> Optional[Dict]:
+        """The full pre-init findings plus the engine's module set, cached per workspace by `_backstop_hash`."""
+        key = os.path.realpath(cwd)
+        with self._RUNNER_CTX_LOCK:
+            cached = self.__dict__.setdefault("_policy_backstop_cache", {}).get(key)
+        tree = cached[2] if cached else None
+        digest = self._backstop_hash(cwd, tree, ctx, iac_engine)
+        if cached and cached[0] == digest:
+            return cached[1]
+        findings, tree = self._preinit_scan(cwd, ctx, ctx.product_id or "", iac_engine)
+        if tree is not None:
+            findings = findings + provider_allowlist.engine_module_set_findings(cwd, tree)
+        stop = self._policy_stop(findings, ctx, ctx.product_id or "", None, provider_allowlist.POSTINIT_POLICY_STAGE)
+        with self._RUNNER_CTX_LOCK:
+            cache = self.__dict__.setdefault("_policy_backstop_cache", {})
+            cache[key] = (self._backstop_hash(cwd, tree, ctx, iac_engine), stop, tree)
+            while len(cache) > self.RUNNER_CTX_REGISTRY_MAX:
+                cache.pop(next(iter(cache)))
+        return stop
+
+    def _policy_backstop(self, cmd: List[str], cwd: str, iac_engine: Optional[str]) -> None:
+        """Before every engine command but the exempt ones, the workspace is checked again (files written
+        after `init` included). PER_WORKLOAD: raises PreinitPolicyRefused (also when no run context is registered
+        for the workspace: POLICY.CONTEXT_MISSING); PLATFORM: logs only."""
+        if self._backstop_exempt(cmd):
+            return
+        ctx = self._recorded_runner_ctx(cwd)
+        if ctx is None:
+            try:
+                per_workload = self._runner_identity_mode() == ri.MODE_PER_WORKLOAD
+            except ri.RunnerIdentityError:
+                per_workload = True
+            missing = [{"code": provider_allowlist.POLICY_CONTEXT_MISSING, "file": ".",
+                        "detail": f"no run context is registered for this workspace before `{' '.join(cmd[1:2])}`"}]
+            stop = self._policy_stop(missing, RunnerStateContext(
+                mode=ri.MODE_PER_WORKLOAD if per_workload else ri.MODE_PLATFORM, bucket="", source="platform"),
+                "", None, provider_allowlist.POSTINIT_POLICY_STAGE)
+        else:
+            stop = self._backstop_stop(cwd, ctx, iac_engine)
+        if stop is not None:
+            raise PreinitPolicyRefused(stop)
 
     def _check_workspace_backend(self, workspace_dir: str, ctx: "RunnerStateContext", product_id: str,
                                  what: str) -> None:
@@ -5192,7 +5319,16 @@ class TerraformService:
         self, product_id: str, trace_id: str, hcl_files: Dict[str, str], iac_engine: Optional[str] = None
     ) -> Dict[str, Any]:
         """Runs init, validate and plan (-out=tfplan) and summarizes the saved plan. Never applies.
-        ``is_safe_autonomous`` is True only for a readable plan with no destroys or replacements (FD-4AO)."""
+        ``is_safe_autonomous`` is True only for a readable plan with no destroys or replacements (FD-4AO). A
+        typed refusal raised on the way (DestroyBlocked) is returned as its `.result`."""
+        try:
+            return self._generate_plan_impl(product_id, trace_id, hcl_files, iac_engine)
+        except DestroyBlocked as refused:
+            return dict(refused.result, is_safe_autonomous=False)
+
+    def _generate_plan_impl(
+        self, product_id: str, trace_id: str, hcl_files: Dict[str, str], iac_engine: Optional[str] = None
+    ) -> Dict[str, Any]:
         active_engine = self._resolve_iac_engine(product_id, iac_engine)
 
         # Guardrail 1: One-way state gate preventing tofu -> terraform downgrade
@@ -5215,12 +5351,17 @@ class TerraformService:
         finally:
             self._take_staged_runner_ctx(trace_id, product_id)
         self._register_runner_ctx(workspace_dir, state_ctx)
-        preinit_stop = self._preinit_policy_stop(workspace_dir, state_ctx, product_id, trace_id)
+        preinit_stop = self._preinit_policy_stop(workspace_dir, state_ctx, product_id, trace_id, active_engine)
         if preinit_stop is not None:
             return dict(preinit_stop, is_safe_autonomous=False)
 
-        # 1. IaC Init
-        init_res = self._run_subprocess(["terraform", "init", "-input=false", "-no-color"], cwd=workspace_dir, iac_engine=active_engine)
+        # 1. IaC Init (modules first, then the post-init policy, then the backend)
+        policy_stop, init_res = self._policy_init(
+            workspace_dir, state_ctx, product_id, trace_id, active_engine,
+            lambda: self._run_subprocess(["terraform", "init", "-input=false", "-no-color"], cwd=workspace_dir,
+                                         iac_engine=active_engine))
+        if policy_stop is not None:
+            return dict(policy_stop, is_safe_autonomous=False)
         if not init_res["success"]:
             logger.error(f"IaC init failed: {init_res['stderr']}")
             failed = {
@@ -5284,7 +5425,14 @@ class TerraformService:
 
     def apply_plan(self, product_id: str, trace_id: str, iac_engine: Optional[str] = None) -> Dict[str, Any]:
         """Applies ONLY a previously saved plan, and only when that plan contains no destroy or replacement
-        (FD-4AO). Never runs a plan-less apply and never breaks a state lock. Writes audit logs to Firestore."""
+        (FD-4AO). Never runs a plan-less apply and never breaks a state lock. Writes audit logs to Firestore.
+        A typed refusal raised on the way (DestroyBlocked) is returned as its `.result`."""
+        try:
+            return self._apply_plan_impl(product_id, trace_id, iac_engine)
+        except DestroyBlocked as refused:
+            return dict(refused.result)
+
+    def _apply_plan_impl(self, product_id: str, trace_id: str, iac_engine: Optional[str] = None) -> Dict[str, Any]:
         active_engine = self._resolve_iac_engine(product_id, iac_engine)
 
         # Guardrail 1: One-way state gate preventing tofu -> terraform downgrade
@@ -5314,18 +5462,20 @@ class TerraformService:
         if not os.path.exists(plan_path):
             return _refused("NO_SAVED_PLAN", "No saved plan (tfplan) in the workspace. Run terraform_plan first.")
 
-        # Re-derive safety from the saved plan itself; never trust an earlier summary.
-        plan_json, plan_err = self._read_saved_plan(workspace_dir, active_engine)
-        if plan_json is None:
-            return _refused("PLAN_UNREADABLE", f"The saved plan could not be inspected: {plan_err}")
-        # FD-4AW-b: the content policy on the exact saved plan, before anything else decides to apply it.
-        # FD-7L Phase 2b: with this run's own state bucket, and PLATFORM_IDENTITY_TOUCHED in PER_WORKLOAD.
+        # FD-7L Phase 2b: this run's own state bucket, and PLATFORM_IDENTITY_TOUCHED in PER_WORKLOAD. The
+        # context is established and registered before the first engine command (`show` of the saved plan).
         try:
             state_ctx = self._workspace_runner_ctx(workspace_dir, product_id, measure=True)
             self._check_workspace_backend(workspace_dir, state_ctx, product_id, "saved-plan")
         except RunnerIdentityRefused as refused:
             return _refused(refused.error_class, refused.message, error_class=refused.error_class,
                             operator_required=True)
+        self._register_runner_ctx(workspace_dir, state_ctx)
+        # Re-derive safety from the saved plan itself; never trust an earlier summary.
+        plan_json, plan_err = self._read_saved_plan(workspace_dir, active_engine)
+        if plan_json is None:
+            return _refused("PLAN_UNREADABLE", f"The saved plan could not be inspected: {plan_err}")
+        # FD-4AW-b: the content policy on the exact saved plan, before anything else decides to apply it.
         violations = self._content_policy_findings(plan_json, state_ctx, product_id, trace_id,
                                                         workspace_dir=workspace_dir)
         if violations:
@@ -5528,7 +5678,14 @@ class TerraformService:
 
     def check_drift(self, product_id: str, trace_id: str, iac_engine: Optional[str] = None) -> Dict[str, Any]:
         """Drift detection via `plan -detailed-exitcode` with the workload's resolved engine.
-        Exit 0 = IN_SYNC, 2 = DRIFT_DETECTED, anything else = ERROR (FD-4AO: errors were reported IN_SYNC)."""
+        Exit 0 = IN_SYNC, 2 = DRIFT_DETECTED, anything else = ERROR (FD-4AO: errors were reported IN_SYNC). A
+        typed refusal raised on the way (DestroyBlocked) is returned as its `.result` (status ERROR)."""
+        try:
+            return self._check_drift_impl(product_id, trace_id, iac_engine)
+        except DestroyBlocked as refused:
+            return dict(refused.result, status="ERROR", message=refused.result.get("error"))
+
+    def _check_drift_impl(self, product_id: str, trace_id: str, iac_engine: Optional[str] = None) -> Dict[str, Any]:
         workspace_dir = self._workspace_dir(trace_id, product_id)
         if not os.path.exists(workspace_dir):
             return {"status": "ERROR", "message": "Workspace not found"}
@@ -5544,7 +5701,10 @@ class TerraformService:
         except RunnerIdentityRefused as refused:
             return dict(refused.result(product_id, trace_id), status="ERROR",
                         message=f"{refused.error_class}: {refused.message}")
-        preinit_stop = self._preinit_policy_stop(workspace_dir, state_ctx, product_id, trace_id)
+        self._register_runner_ctx(workspace_dir, state_ctx)   # registered before the first engine command
+        preinit_stop = (self._preinit_policy_stop(workspace_dir, state_ctx, product_id, trace_id, active_engine)
+                        or self._postinit_policy_stop(workspace_dir, state_ctx, product_id, trace_id, active_engine,
+                                                      record_backend=True))
         if preinit_stop is not None:
             return dict(preinit_stop, status="ERROR", message=preinit_stop["error"])
         res = self._run_subprocess(
@@ -5913,6 +6073,57 @@ class TerraformService:
         workspace_dir: Optional[str] = None,
         iac_engine: Optional[str] = None,
     ) -> Dict[str, Any]:
+        """Force-unlocks a stuck state lock (`_force_unlock_impl`). A typed refusal raised on the way
+        (DestroyBlocked) is returned as its `.result`."""
+        try:
+            return self._force_unlock_impl(product_id, lock_id, trace_id, workspace_dir, iac_engine)
+        except DestroyBlocked as refused:
+            return dict(refused.result, lock_id=lock_id)
+
+    def _prepare_unlock_workspace(self, target_dir: str, state_ctx: RunnerStateContext, product_id: str,
+                                  trace_id: Optional[str], iac_engine: Optional[str],
+                                  lock_id: str) -> Optional[Dict[str, Any]]:
+        """force_unlock's new workspace: the platform backend for the run's bucket, the pre-init policy, the module
+        install, the post-init policy and `init`. None when ready, else the result to return."""
+        os.makedirs(target_dir, exist_ok=True)
+        self._register_runner_ctx(target_dir, state_ctx)
+        backend_hcl = f"""terraform {{
+  backend "gcs" {{
+    bucket = "{state_ctx.bucket}"
+    prefix = "workloads/{product_id}"
+  }}
+}}
+"""
+        with open(os.path.join(target_dir, "backend.tf"), "w") as f:
+            f.write(backend_hcl)
+        preinit_stop = self._preinit_policy_stop(target_dir, state_ctx, product_id, trace_id, iac_engine)
+        if preinit_stop is not None:
+            return dict(preinit_stop, lock_id=lock_id)
+
+        policy_stop, init_res = self._policy_init(   # modules first, then the policy, then the backend
+            target_dir, state_ctx, product_id, trace_id, iac_engine,
+            lambda: self._run_subprocess(["terraform", "init", "-input=false", "-no-color"], cwd=target_dir,
+                                         iac_engine=iac_engine))
+        if policy_stop is not None:
+            return dict(policy_stop, lock_id=lock_id)
+        if not init_res["success"]:
+            logger.error(f"IaC init failed during force-unlock for {product_id}: {init_res['stderr']}")
+            return {
+                "status": "FAILED",
+                "error": f"IaC init failed during force-unlock: {init_res['stderr']}",
+                "product_id": product_id,
+                "lock_id": lock_id,
+            }
+        return None
+
+    def _force_unlock_impl(
+        self,
+        product_id: str,
+        lock_id: str,
+        trace_id: Optional[str] = None,
+        workspace_dir: Optional[str] = None,
+        iac_engine: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
         Force-unlocks a stuck Terraform GCS state lock for a given workload.
 
@@ -5967,30 +6178,9 @@ class TerraformService:
                                "it is never force-unlocked", state_move_lock=move_kind, lock_info=lock_info)
 
         if new_workspace:
-            os.makedirs(target_dir, exist_ok=True)
-            self._register_runner_ctx(target_dir, state_ctx)
-            backend_hcl = f"""terraform {{
-  backend "gcs" {{
-    bucket = "{state_ctx.bucket}"
-    prefix = "workloads/{product_id}"
-  }}
-}}
-"""
-            with open(os.path.join(target_dir, "backend.tf"), "w") as f:
-                f.write(backend_hcl)
-            preinit_stop = self._preinit_policy_stop(target_dir, state_ctx, product_id, trace_id)
-            if preinit_stop is not None:
-                return dict(preinit_stop, lock_id=lock_id)
-
-            init_res = self._run_subprocess(["terraform", "init", "-input=false", "-no-color"], cwd=target_dir, iac_engine=iac_engine)
-            if not init_res["success"]:
-                logger.error(f"IaC init failed during force-unlock for {product_id}: {init_res['stderr']}")
-                return {
-                    "status": "FAILED",
-                    "error": f"IaC init failed during force-unlock: {init_res['stderr']}",
-                    "product_id": product_id,
-                    "lock_id": lock_id,
-                }
+            prepared = self._prepare_unlock_workspace(target_dir, state_ctx, product_id, trace_id, iac_engine, lock_id)
+            if prepared is not None:
+                return prepared
 
         unlock_res = self._run_subprocess(
             ["terraform", "force-unlock", "-force", lock_id],
@@ -8790,7 +8980,7 @@ class TerraformService:
 
         # FD-7L Phase 2b (plan 2.5, OQ-32): the pre-init policy on everything OpenTofu will load (committed and
         # platform-written files alike), before the first `init`. PER_WORKLOAD refuses; PLATFORM only logs.
-        preinit_stop = self._preinit_policy_stop(workspace_dir, state_ctx, product_id, trace_id)
+        preinit_stop = self._preinit_policy_stop(workspace_dir, state_ctx, product_id, trace_id, active_engine)
         if preinit_stop is not None:
             self._sync_feature_requests(product_id=product_id, trace_id=trace_id, is_successful_deploy=False,
                                         error_msg=preinit_stop["error"])
@@ -8798,16 +8988,27 @@ class TerraformService:
 
         # 2. Terraform Init with exponential backoff retry for registry rate limits
         import time
-        init_res = None
-        for attempt in range(1, 7):
-            init_res = self._run_subprocess(["terraform", "init", "-upgrade", "-input=false", "-no-color"], cwd=workspace_dir, iac_engine=active_engine)
-            # FD-4AQ W1b: a typed refusal is not retried; FD-4AQ W3 F4: a timed-out init is not retried
-            if init_res["success"] or init_res.get("error_class") or init_res.get("timed_out"):
-                break
-            if attempt < 6:
-                wait_sec = attempt * 5
-                logger.warning(f"IaC init attempt {attempt}/6 failed ({init_res['stderr'][:200] if init_res else 'unknown'}). Retrying in {wait_sec}s...")
-                time.sleep(wait_sec)
+
+        def _init_with_retry() -> Optional[Dict[str, Any]]:
+            init_res = None
+            for attempt in range(1, 7):
+                init_res = self._run_subprocess(["terraform", "init", "-upgrade", "-input=false", "-no-color"], cwd=workspace_dir, iac_engine=active_engine)
+                # FD-4AQ W1b: a typed refusal is not retried; FD-4AQ W3 F4: a timed-out init is not retried
+                if init_res["success"] or init_res.get("error_class") or init_res.get("timed_out"):
+                    break
+                if attempt < 6:
+                    wait_sec = attempt * 5
+                    logger.warning(f"IaC init attempt {attempt}/6 failed ({init_res['stderr'][:200] if init_res else 'unknown'}). Retrying in {wait_sec}s...")
+                    time.sleep(wait_sec)
+            return init_res
+
+        # Modules first (`get`), the post-init policy, then the real init and the policy again
+        policy_stop, init_res = self._policy_init(workspace_dir, state_ctx, product_id, trace_id, active_engine,
+                                                  _init_with_retry)
+        if policy_stop is not None:
+            self._sync_feature_requests(product_id=product_id, trace_id=trace_id, is_successful_deploy=False,
+                                        error_msg=policy_stop["error"])
+            return policy_stop
 
         if not init_res or not init_res["success"]:
             init_err = init_res["stderr"] if init_res else "unknown error"

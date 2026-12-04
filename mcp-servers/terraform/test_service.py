@@ -170,6 +170,7 @@ def test_generate_plan_mocked(mock_tf_service):
     with patch.object(mock_tf_service, "_ensure_binary", return_value="tofu"), \
          patch.object(mock_tf_service, "_run_subprocess") as mock_sub:
         mock_sub.side_effect = [
+            {"success": True, "stdout": "", "stderr": "", "exit_code": 0},  # get (module install)
             {"success": True, "stdout": "Init success", "stderr": "", "exit_code": 0},  # init
             {"success": True, "stdout": "{}", "stderr": "", "exit_code": 0},            # validate
             {"success": True, "stdout": "Plan: 1 to add", "stderr": "", "exit_code": 0}, # plan
@@ -352,6 +353,7 @@ def test_deploy_workload_failure_reported(mock_tf_service):
         # Simulate terraform apply failing (e.g. revision rollout timeout)
         # but terraform output returning previous state URL
         mock_sub.side_effect = [
+            {"success": True, "stdout": "", "stderr": "", "exit_code": 0},  # get (module install)
             {"success": True, "stdout": "", "stderr": "", "exit_code": 0},  # init
             {"success": True, "stdout": "", "stderr": "", "exit_code": 0},  # validate
             # FD-4CY W7: no `state list` any more (Pass 0 adopts from the gated plan)
@@ -625,6 +627,7 @@ def test_deploy_workload_shift_left_no_longer_heals_undeclared_cloud_run(mock_tf
          patch.object(mock_tf_service, "_ensure_binary", return_value="tofu"), \
          patch.object(mock_tf_service, "_run_subprocess") as mock_sub:
         mock_sub.side_effect = [
+            {"success": True, "stdout": "", "stderr": "", "exit_code": 0},  # get (module install)
             {"success": True, "stdout": "", "stderr": "", "exit_code": 0},  # init
             # validate fails with undeclared google_cloud_run_v2_service.service_a: no heal, no re-validate
             {"success": False, "stdout": "", "stderr": 'Error: Reference to undeclared resource on custom.tf line 1: google_cloud_run_v2_service.service_a', "exit_code": 1},
@@ -637,7 +640,7 @@ def test_deploy_workload_shift_left_no_longer_heals_undeclared_cloud_run(mock_tf
         result = mock_tf_service.deploy_workload("test-service", "trace-shift-left", hcl_files)
         assert result["status"] == "VALIDATION_FAILED"
         assert "google_cloud_run_v2_service.service_a" in result["error"]
-        assert [c.args[0][1] for c in mock_sub.call_args_list] == ["init", "validate", "validate"]
+        assert [c.args[0][1] for c in mock_sub.call_args_list] == ["get", "init", "validate", "validate"]
         assert mock_sub.call_args_list[-1].args[0] == ["terraform", "validate", "-json", "-no-color"]
         # this tree is a repository-ROOT config (no infra/workload/, which every generated workload uses: AGENTS.md
         # invariant 4), so nothing says the AI wrote custom.tf: UNKNOWN, operator stop (the text is kept after the class)
@@ -2297,7 +2300,7 @@ def test_fd4ao_generate_plan_counts_any_delete_as_destroy(mock_tf_service, actio
     plan = _fd4ao_plan({"google_sql_database_instance.db": actions, "google_storage_bucket.b": ["create"]})
     with patch.object(mock_tf_service, "_ensure_binary", return_value="tofu"), \
          patch.object(mock_tf_service, "_run_subprocess") as mock_sub:
-        mock_sub.side_effect = [_fd4ao_ok("init"), _fd4ao_ok("{}"), _fd4ao_ok("Plan"), _fd4ao_ok(plan)]
+        mock_sub.side_effect = [_fd4ao_ok("get"), _fd4ao_ok("init"), _fd4ao_ok("{}"), _fd4ao_ok("Plan"), _fd4ao_ok(plan)]
         res = mock_tf_service.generate_plan("auth-service", "trace-ao", {"main.tf": "# x"}, iac_engine="OPENTOFU")
     assert res["status"] == "PLAN_READY"
     assert res["resource_changes"]["destroy"] == 1
@@ -2309,12 +2312,12 @@ def test_fd4ao_generate_plan_counts_any_delete_as_destroy(mock_tf_service, actio
 def test_fd4ao_generate_plan_validate_failure_fails_closed(mock_tf_service):
     with patch.object(mock_tf_service, "_ensure_binary", return_value="tofu"), \
          patch.object(mock_tf_service, "_run_subprocess") as mock_sub:
-        mock_sub.side_effect = [_fd4ao_ok("init"),
+        mock_sub.side_effect = [_fd4ao_ok("get"), _fd4ao_ok("init"),
                                 {"success": False, "exit_code": 1, "stdout": '{"valid": false}', "stderr": "bad ref"}]
         res = mock_tf_service.generate_plan("auth-service", "trace-ao", {"main.tf": "# x"}, iac_engine="OPENTOFU")
     assert res["status"] == "VALIDATE_FAILED"
     assert res["is_safe_autonomous"] is False
-    assert [c[0][0][1] for c in mock_sub.call_args_list] == ["init", "validate"]
+    assert [c[0][0][1] for c in mock_sub.call_args_list] == ["get", "init", "validate"]
 
 
 @pytest.mark.parametrize("show", [
@@ -2325,7 +2328,7 @@ def test_fd4ao_generate_plan_validate_failure_fails_closed(mock_tf_service):
 def test_fd4ao_generate_plan_unreadable_plan_is_unsafe(mock_tf_service, show):
     with patch.object(mock_tf_service, "_ensure_binary", return_value="tofu"), \
          patch.object(mock_tf_service, "_run_subprocess") as mock_sub:
-        mock_sub.side_effect = [_fd4ao_ok("init"), _fd4ao_ok("{}"), _fd4ao_ok("Plan"), show]
+        mock_sub.side_effect = [_fd4ao_ok("get"), _fd4ao_ok("init"), _fd4ao_ok("{}"), _fd4ao_ok("Plan"), show]
         res = mock_tf_service.generate_plan("auth-service", "trace-ao", {"main.tf": "# x"}, iac_engine="OPENTOFU")
     assert res["is_safe_autonomous"] is False
     assert res["plan_json_error"]
@@ -3543,13 +3546,14 @@ def test_ti5_intent_workspace_undeclared_reference_writes_no_file_and_returns_a_
                    "end": {"line": 4, "column": 9, "byte": off + 16}}}]})
     err = "Error: Reference to undeclared resource on main.tf line 2: google_cloud_run_v2_service.service_a"
     result, mock_sub = _ti5_deploy(tf_svc, files, [
+        {"success": True, "stdout": "", "stderr": "", "exit_code": 0},  # get (module install)
         {"success": True, "stdout": "", "stderr": "", "exit_code": 0},     # init
         {"success": False, "stdout": "", "stderr": err, "exit_code": 1},   # validate
         {"success": False, "stdout": vjson, "stderr": "", "exit_code": 1},  # validate -json (typed report)
     ])
     assert result["status"] == "VALIDATION_FAILED" and "Reference to undeclared resource" in result["error"]
     calls = [c.args[0] for c in mock_sub.call_args_list]
-    assert calls[-1] == ["terraform", "validate", "-json", "-no-color"] and len(calls) == 3   # no heal + re-validate
+    assert calls[-1] == ["terraform", "validate", "-json", "-no-color"] and len(calls) == 4   # no heal + re-validate
     got = _ti5_read_tree(os.path.join(tf_svc.workspace_base_dir, "trace-ti5-deploy", "ti5shop"))
     assert got["main.tf"] == _TI5_MAIN and got[_TI5_W + "main.tf"] == _TI5_MAIN
     assert "custom.tf" not in got                                   # HC-18's target is never created
@@ -3577,6 +3581,7 @@ def test_ti5_legacy_undeclared_reference_is_reported_without_healing(tf_svc):
         _TI5_MAIN + 'resource "google_cloud_scheduler_job" "c" {\n'
                     '  depends_on = [google_cloud_run_v2_service.service_a]\n}\n')
     result, mock_sub = _ti5_deploy(tf_svc, files, [
+        {"success": True, "stdout": "", "stderr": "", "exit_code": 0},   # get (module install)
         {"success": True, "stdout": "", "stderr": "", "exit_code": 0},
         {"success": False, "stdout": "", "stderr": "Error: Reference to undeclared resource on main.tf line 9: "
                                                    "google_cloud_run_v2_service.service_a", "exit_code": 1},
@@ -3584,7 +3589,7 @@ def test_ti5_legacy_undeclared_reference_is_reported_without_healing(tf_svc):
     ])
     assert result["status"] == "VALIDATION_FAILED" and "validation_report" not in result
     assert "google_cloud_run_v2_service.service_a" in result["error"]
-    assert mock_sub.call_count == 3                     # init + one validate + the read-only `validate -json`
+    assert mock_sub.call_count == 4                     # get + init + one validate + the read-only `validate -json`
     # DEPLOY-FAILURE-OWNER-ROUTER: the error is in the platform's main.tf -> PLATFORM_DEFECT, operator stop
     assert (result["error_class"], result["operator_required"]) == ("PLATFORM_DEFECT", True)
     assert result["failure_route"]["findings"][0]["file"] == _TI5_W + "main.tf"
@@ -3779,6 +3784,7 @@ def test_ti5_deploy_mutant_without_the_intent_switch_loses_the_typed_report(tf_s
         _TI5_MAIN + 'resource "google_cloud_scheduler_job" "c" {\n'
                     '  depends_on = [google_cloud_run_v2_service.service_a]\n}\n')
     result, _ = _ti5_deploy(tf_svc, files, [
+        {"success": True, "stdout": "", "stderr": "", "exit_code": 0},   # get (module install)
         {"success": True, "stdout": "", "stderr": "", "exit_code": 0},
         {"success": False, "stdout": "", "stderr": "Error: Reference to undeclared resource on main.tf line 9: "
                                                    "google_cloud_run_v2_service.service_a", "exit_code": 1},

@@ -204,6 +204,7 @@ Lock Info:
         """Verify force_unlock creates backend workspace, runs init, and runs force-unlock -force.
         FD-7L Phase 2b (P1): the lock object is read first (an ordinary OpenTofu lock here)."""
         mock_subprocess.side_effect = [
+            {"success": True, "exit_code": 0, "stdout": "modules ok", "stderr": ""},
             {"success": True, "exit_code": 0, "stdout": "init ok", "stderr": ""},
             {"success": True, "exit_code": 0, "stdout": "Lock 1725822600 cleared", "stderr": ""},
         ]
@@ -215,11 +216,12 @@ Lock Info:
 
         # Verify subprocess calls
         calls = mock_subprocess.call_args_list
-        self.assertEqual(len(calls), 2)
-        # Call 1: init
-        self.assertIn("init", calls[0][0][0])
-        # Call 2: force-unlock
-        self.assertEqual(calls[1][0][0], ["terraform", "force-unlock", "-force", "1725822600"])
+        self.assertEqual(len(calls), 3)
+        # Call 1: the module-only install; call 2: init
+        self.assertIn("get", calls[0][0][0])
+        self.assertIn("init", calls[1][0][0])
+        # Call 3: force-unlock
+        self.assertEqual(calls[2][0][0], ["terraform", "force-unlock", "-force", "1725822600"])
 
     @patch("os.path.exists", return_value=True)
     @patch.object(TerraformService, "force_unlock")
@@ -464,6 +466,7 @@ Lock Info:
         shown_after = {"success": True, "exit_code": 0, "stderr": "",
                        "stdout": '{"format_version": "1.2", "configuration": {"root_module": {}}, "resource_changes": []}'}
         mock_subprocess.side_effect = [
+            {"success": True, "exit_code": 0, "stdout": "Modules installed", "stderr": ""},
             {"success": True, "exit_code": 0, "stdout": "Initialized", "stderr": ""},
             {"success": True, "exit_code": 0, "stdout": "Success", "stderr": ""},
             planned, shown,
@@ -484,7 +487,7 @@ Lock Info:
                 )
 
         self.assertEqual(res["status"], "SUCCESS")
-        self.assertEqual(mock_subprocess.call_count, 10)
+        self.assertEqual(mock_subprocess.call_count, 11)
         # FD-4B (D-1): exactly one import -- the Universal 409 engine must not re-import the address.
         import_calls = [c for c in mock_subprocess.call_args_list if c[0][0][1] == "import"]
         self.assertEqual(len(import_calls), 1)
@@ -494,7 +497,7 @@ Lock Info:
         self.assertTrue(all(cmd[-1] == "stackvend-compliance.tfplan" for cmd in apply_cmds))
 
         # Inspect the subprocess call that imports
-        import_call_cmd = mock_subprocess.call_args_list[5][0][0]
+        import_call_cmd = mock_subprocess.call_args_list[6][0][0]
         self.assertEqual(import_call_cmd[0], "terraform")
         self.assertEqual(import_call_cmd[1], "import")
         self.assertEqual(import_call_cmd[3], "module.compute.google_cloud_run_v2_service.app")

@@ -21,6 +21,7 @@ Hermetic: no repo fetch, no Secret Manager, no ADC, no network, no mutating tofu
 call). The one real-parser test runs `tofu fmt -` on stdin only when a binary is installed (skipped otherwise).
 """
 import hermetic_guard  # noqa: F401  (first import)
+from platform_settings_defaults import default_platform_settings  # noqa: F401,E402  (autouse: the engine version reads Settings)
 
 import ast
 import os

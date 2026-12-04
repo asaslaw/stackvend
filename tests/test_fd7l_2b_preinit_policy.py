@@ -97,13 +97,19 @@ def test_module_target_rule_equals_the_service_rule():
         assert ns["_module_target_allowed"](t) == _allowed(t), t
 
 
-def test_encryption_rule_is_pinned_to_the_engine_version():
-    """State encryption is refused outright; the rule was written against OpenTofu 1.9.0 (binary_checksums.py).
-    RT14 RT D1 (owner 11-14) added 1.8.8 and 1.10.0 (the Settings versions): both have the same `terraform {
-    encryption {} }` block (since 1.7) and load the same `*.tofu` files (since 1.8), so the outright refusal and the
-    file set hold unchanged. A new engine version must be re-checked here before its row is added."""
+def test_checked_engines_equal_the_pinned_engines():
+    """The policy's reading rules (state encryption refused outright, the `*.tofu` file set, the source-reading
+    contract) were checked against exactly the checksum-pinned engines. A new engine row must be re-checked and added
+    to POLICY_CHECKED_ENGINES in the same change; until then any other engine stops with
+    POLICY.ENGINE_VERSION_NOT_CHECKED."""
     import binary_checksums
-    assert {v for (e, v, _a) in binary_checksums.BINARY_CHECKSUMS if e == "opentofu"} == {"1.8.8", "1.9.0", "1.10.0"}
+    assert {(e, v) for (e, v, _a) in binary_checksums.BINARY_CHECKSUMS} == set(PA.POLICY_CHECKED_ENGINES)
+
+
+def test_engine_outside_the_checked_set_is_a_finding():
+    assert PA.engine_version_findings("opentofu", "1.9.0") == []
+    assert [f["code"] for f in PA.engine_version_findings("opentofu", "1.11.0")] == [
+        PA.POLICY_ENGINE_VERSION_NOT_CHECKED]
 
 
 # ------------------------------------------------------------------------------------------------ provider attributes
@@ -249,8 +255,7 @@ def test_remote_state_only_own_constants(tmp_path):
 
 # ------------------------------------------------------------------------------------------------ modules / parsing
 @pytest.mark.parametrize("source,extra", [("git::https://x/y.git", ""), ("hashicorp/x/google", ""),
-                                          ("./infra/modules/m", '  version = "1.0"\n'), ("../../escape", ""),
-                                          ("${var.s}", "")])
+                                          ("./infra/modules/m", '  version = "1.0"\n'), ("../../escape", "")])
 def test_non_local_modules(tmp_path, source, extra):
     root = _write(tmp_path, {"main.tf": f'module "m" {{\n  source = "{source}"\n{extra}}}\n'})
     assert _codes(_scan(root)) == [(PA.POLICY_MODULE_SOURCE_NOT_LOCAL, "main.tf")]
@@ -264,12 +269,13 @@ def test_parent_modules_link_is_allowed_and_walked(tmp_path):
 
 
 def test_unparseable_file_fails_closed(tmp_path):
-    """A file neither python-hcl2 nor OpenTofu's own parser reads (and broken JSON) is APPLY.SOURCE_UNPARSEABLE."""
+    """An HCL file neither the platform's reader nor OpenTofu's own parser reads is APPLY.SOURCE_UNPARSEABLE; a JSON
+    file the platform cannot read is APPLY.SOURCE_NOT_CHECKABLE (no engine verdict exists for JSON syntax)."""
     tofu = _tofu()
     if tofu is None:
         pytest.skip("no OpenTofu binary on this machine (the parse fallback needs one)")
     root = _write(tmp_path, {"main.tf": 'resource "x" "y" {\n', "j.tf.json": "{not json"})
-    assert _codes(_scan(root, parser_bin=tofu)) == [(PA.POLICY_SOURCE_UNPARSEABLE, "j.tf.json"),
+    assert _codes(_scan(root, parser_bin=tofu)) == [(PA.POLICY_SOURCE_NOT_CHECKABLE, "j.tf.json"),
                                                     (PA.POLICY_SOURCE_UNPARSEABLE, "main.tf")]
 
 
@@ -298,9 +304,9 @@ def test_unreadable_to_python_hcl2_but_accepted_by_opentofu_uses_its_own_code(tm
     OpenTofu accepts -> NOT_CHECKABLE; OpenTofu rejects -> UNPARSEABLE; OpenTofu undecided -> NOT_CHECKABLE."""
     import hcl2
 
-    def boom(_fh):
+    def boom(_text):
         raise ValueError("python-hcl2 cannot read this")
-    monkeypatch.setattr(hcl2, "load", boom)
+    monkeypatch.setattr(hcl2, "parses", boom)
     for verdict, code in (([], PA.POLICY_SOURCE_NOT_CHECKABLE), (["rejects"], PA.POLICY_SOURCE_UNPARSEABLE),
                           (None, PA.POLICY_SOURCE_NOT_CHECKABLE)):
         monkeypatch.setattr(PA, "_opentofu_parse_errors", lambda *a, _v=verdict: _v)
@@ -360,8 +366,11 @@ def test_golden_main_tf_per_archetype_passes(tmp_path, archetype):
         main_tf = TE.generate_golden_main_tf(PID, archetype=archetype)
     except Exception as e:  # noqa: BLE001 - an archetype this engine does not render is not a platform output
         pytest.skip(f"{archetype}: {type(e).__name__}")
-    root = _write(tmp_path, {"main.tf": main_tf, "variables.tf": TE.generate_golden_variables_tf(PID)})
-    assert [f for f in _scan(root, allowed=lambda t: True) if f["code"] != PA.POLICY_MODULE_SOURCE_NOT_LOCAL] == []
+    root = _write(tmp_path / "ws", {"main.tf": main_tf, "variables.tf": TE.generate_golden_variables_tf(PID)})
+    src = PA.read_source(os.path.join(root, "main.tf"), "main.tf", "main.tf")
+    for _name, source, _version in PA.module_calls(src):   # the module directories the render calls
+        os.makedirs(os.path.join(root, *source.split("/")), exist_ok=True)
+    assert _scan(root, allowed=lambda t: True) == []
 
 
 def test_express_synthesizer_output_passes(tmp_path):
@@ -388,3 +397,226 @@ def test_gke_kubernetes_auto_wiring_block_passes(tmp_path):
                              'terraform {\n  required_providers {\n    kubernetes = {\n'
                              '      source  = "hashicorp/kubernetes"\n      version = ">= 2.20.0"\n    }\n  }\n}\n'})
     assert _scan(root) == []
+
+
+# ------------------------------------------------------------------------------------------------ literal module sources
+NOT_LITERAL = PA.POLICY_MODULE_SOURCE_NOT_LITERAL
+# (source expression as written in HCL, expected code): every shape that is not a plain `./` / `../` path is refused
+# before any directory is walked.
+HCL_SOURCE_SHAPES = [
+    ('"./${local.d}"', NOT_LITERAL), ('"./${var.d}"', NOT_LITERAL), ('"./\\u006d"', NOT_LITERAL),
+    ('"./m\\n"', NOT_LITERAL), ('"./$${x}"', NOT_LITERAL), ("<<EOT\n./m\nEOT", NOT_LITERAL), ('("./m")', NOT_LITERAL),
+    ('true ? "./m" : "./n"', NOT_LITERAL), ('join("", ["./", "m"])', NOT_LITERAL), ('"./m//n"', NOT_LITERAL),
+    ('"./.terraform/x"', NOT_LITERAL), ('"./m/"', NOT_LITERAL), ('"./m n"', NOT_LITERAL),
+    ('"./%{if true}m%{endif}"', PA.POLICY_SOURCE_NOT_CHECKABLE),
+]
+
+
+@pytest.mark.parametrize("suffix", [".tf", ".tofu"])
+@pytest.mark.parametrize("expr,code", HCL_SOURCE_SHAPES, ids=[s for s, _c in HCL_SOURCE_SHAPES])
+def test_module_source_must_be_a_plain_literal_path(tmp_path, suffix, expr, code):
+    for nested in (False, True):
+        base = tmp_path / str(nested)
+        call = f'module "a" {{\n  source = {expr}\n}}\n'
+        files = ({"main.tf": 'module "n" {\n  source = "./n"\n}\n', f"n/main{suffix}": call, "n/m/x.tf": ""}
+                 if nested else {f"main{suffix}": call, "m/x.tf": "", "n/x.tf": ""})
+        found = _scan(_write(base, files))
+        assert [f["code"] for f in found] == [code], (expr, nested, found)
+
+
+@pytest.mark.parametrize("source", ["./${local.d}", "./%{if true}m%{endif}", "./m//n", "./.terraform/x", "./m\n"])
+def test_json_module_source_must_be_a_plain_literal_path(tmp_path, source):
+    root = _write(tmp_path, {"main.tf.json": {"module": {"a": {"source": source}}}, "m/x.tf": ""})
+    assert _codes(_scan(root)) == [(NOT_LITERAL, "main.tf.json")]
+
+
+@pytest.mark.parametrize("source", ["./m", "./infra/modules/x-y_z.1", "../modules/x"])
+def test_plain_literal_module_paths_pass(tmp_path, source):
+    ws = tmp_path / "ws"
+    _write(ws, {"main.tf": f'module "a" {{\n  source = "{source}"\n}}\n', "m/x.tf": "",
+                "infra/modules/x-y_z.1/x.tf": ""})
+    _write(tmp_path / "modules" / "x", {"x.tf": ""})
+    assert _scan(ws) == []
+
+
+def test_module_source_literal_language():
+    for good in ("./m", "../m", "./a/b-c_d.e", "../../modules/x", "./."):
+        assert PA.module_source_literal(good) == good
+    for bad in ("m", "/abs", "./", "./m//n", "./.x", "./m/.git", "./m n", "./m\\n", "./${x}", None, 1):
+        assert PA.module_source_literal(bad) is None, bad
+
+
+def test_symlinked_module_directory_is_walked_under_every_key(tmp_path):
+    """Two calls that reach one real directory (directly, and through the parent `../modules` link) are each walked
+    with their own lexical path, so a nested call is checked as the engine resolves it from each key."""
+    trace = tmp_path / "trace"
+    ws = trace / PID
+    _write(ws, {"main.tf": 'module "a1" {\n  source = "./infra/modules/a"\n}\n'
+                           'module "a2" {\n  source = "../modules/a"\n}\n',
+                "infra/modules/a/main.tf": f'module "b" {{\n  source = "../../{PID}/infra/modules/b"\n}}\n',
+                f"infra/{PID}/infra/modules/b/main.tf": "",
+                "infra/modules/b/main.tf": 'provider "google" {\n  credentials = "x"\n}\n'})
+    os.symlink(str(ws / "infra" / "modules"), str(trace / "modules"))
+    findings, tree = PA.preinit_scan(str(ws), product_id=PID, state_bucket=BUCKET, module_target_allowed=_allowed)
+    assert {"a1", "a2", "a1.b"} <= set(tree.dirs)
+    assert [f["code"] for f in findings] == [PA.POLICY_MODULE_SOURCE_NOT_LOCAL]
+    assert "a2.b" not in tree.dirs
+
+
+def test_missing_module_directory_is_a_finding(tmp_path):
+    root = _write(tmp_path, {"main.tf": 'module "m" {\n  source = "./nope"\n}\n'})
+    assert _codes(_scan(root)) == [(PA.POLICY_MODULE_DIR_MISSING, "main.tf")]
+    assert PA.DEVELOPER_REPAIRABLE_CODES == {PA.POLICY_MODULE_DIR_MISSING}
+
+
+def test_module_cycle_is_a_finding(tmp_path):
+    root = _write(tmp_path, {"main.tf": 'module "m" {\n  source = "./m"\n}\n',
+                             "m/main.tf": 'module "again" {\n  source = "../m"\n}\n'})
+    assert _codes(_scan(root)) == [(PA.POLICY_MODULE_CYCLE, "m/main.tf")]
+
+
+def test_module_tree_size_cap(tmp_path, monkeypatch):
+    monkeypatch.setattr(PA, "MODULE_TREE_MAX_KEYS", 3)
+    calls = "".join(f'module "m{i}" {{\n  source = "./m"\n}}\n' for i in range(5))
+    root = _write(tmp_path, {"main.tf": calls, "m/x.tf": ""})
+    assert PA.POLICY_MODULE_TREE_TOO_LARGE in [f["code"] for f in _scan(root)]
+
+
+def test_override_file_source_is_walked_too(tmp_path):
+    root = _write(tmp_path, {"main.tf": 'module "m" {\n  source = "./a"\n}\n',
+                             "override.tf": 'module "m" {\n  source = "./b"\n}\n',
+                             "a/x.tf": "", "b/main.tf": 'provider "google" {\n  credentials = "x"\n}\n'})
+    findings, tree = PA.preinit_scan(root, product_id=PID, state_bucket=BUCKET, module_target_allowed=_allowed)
+    assert len(tree.dirs["m"]) == 2
+    assert _codes(findings) == [(PA.POLICY_PROVIDER_ATTRIBUTE_FORBIDDEN, "b/main.tf")]
+
+
+# ------------------------------------------------------------------------------------------------ duplicate JSON keys
+@pytest.mark.parametrize("text", [
+    '{"provider": {"google": {"project": "p"}}, "provider": {"google": {"project": "q"}}}',
+    '{"module": {"m": {"source": "./m"}, "m": {"source": "./m"}}}',
+    '{"module": {"m": {"source": "./m", "source": "./m"}}}',
+    '{"locals": {"a": {"b": {"c": 1, "c": 2}}}}',
+])
+def test_duplicate_json_keys_are_refused_at_every_depth(tmp_path, text):
+    root = _write(tmp_path, {"main.tf.json": text, "m/x.tf": ""})
+    assert _codes(_scan(root)) == [(PA.POLICY_JSON_DUPLICATE_KEY, "main.tf.json")]
+
+
+def test_repeated_json_comment_key_passes(tmp_path):
+    root = _write(tmp_path, {"main.tf.json": '{"//": "a", "//": "b", "locals": {"//": "c", "//": "d", "x": 1}}'})
+    assert _scan(root) == []
+
+
+# ------------------------------------------------------------------------------------------------ provisioners
+@pytest.mark.parametrize("files", [
+    {"main.tf": 'resource "terraform_data" "x" {\n  provisioner "local-exec" {\n    command = "true"\n  }\n}\n'},
+    {"main.tf": 'removed {\n  from = terraform_data.x\n  lifecycle {\n    destroy = true\n  }\n'
+                '  provisioner "local-exec" {\n    when    = destroy\n    command = "true"\n  }\n}\n'},
+    {"main.tf.json": {"resource": {"terraform_data": {"x": {"provisioner": [{"local-exec": {"command": "true"}}]}}}}},
+    {"main.tf.json": {"removed": [{"from": "terraform_data.x", "provisioner": [{"local-exec": {"command": "t"}}]}]}},
+])
+def test_provisioner_blocks_are_refused(tmp_path, files):
+    assert [f["code"] for f in _scan(_write(tmp_path, files))] == [PA.POLICY_PROVISIONER_FORBIDDEN]
+
+
+def test_provisioner_as_a_name_elsewhere_passes(tmp_path):
+    root = _write(tmp_path, {"main.tf": 'resource "terraform_data" "x" {\n  input = { provisioner = "x" }\n}\n'
+                                        'variable "provisioner" {\n  default = 1\n}\n'
+                                        'locals {\n  provisioner = 1\n}\n'
+                                        'output "o" {\n  value = { provisioner = 1 }\n}\n'})
+    assert _scan(root) == []
+
+
+# ------------------------------------------------------------------------------------------------ remote state in check
+def _check(inner):
+    return f'check "c" {{\n{inner}  assert {{\n    condition     = true\n    error_message = "x"\n  }}\n}}\n'
+
+
+def test_remote_state_in_check_blocks_is_checked(tmp_path):
+    root = _write(tmp_path / "own", {"main.tf": _check(_remote(BUCKET, f"workloads/{PID}"))})
+    assert _scan(root) == []
+    root = _write(tmp_path / "other", {"main.tf": _check(_remote("other-bucket", f"workloads/{PID}"))})
+    assert _codes(_scan(root)) == [(PA.POLICY_REMOTE_STATE_FORBIDDEN, "main.tf")]
+    doc = {"check": {"c": {"data": {"terraform_remote_state": {"r": {"backend": "s3", "config": {"bucket": "b"}}}}}}}
+    assert _codes(_scan(_write(tmp_path / "json", {"main.tf.json": doc}))) == [
+        (PA.POLICY_REMOTE_STATE_FORBIDDEN, "main.tf.json")]
+
+
+@pytest.mark.parametrize("config", ['{\n    bucket = "{b}"\n    bucket = "{b}"\n    prefix = "{p}"\n  }',
+                                    '{\n    bucket = "{b}\\u0041"\n    prefix = "{p}"\n  }',
+                                    '{\n    "bucket" = "{b}"\n    prefix = "{p}"\n    extra = "x"\n  }',
+                                    'merge({ bucket = "{b}" }, { prefix = "{p}" })'])
+def test_remote_state_config_must_be_this_workloads_plain_literals(tmp_path, config):
+    config = config.replace("{b}", BUCKET).replace("{p}", f"workloads/{PID}")
+    text = f'data "terraform_remote_state" "r" {{\n  backend = "gcs"\n  config = {config}\n}}\n'
+    assert _codes(_scan(_write(tmp_path, {"main.tf": text}))) == [(PA.POLICY_REMOTE_STATE_FORBIDDEN, "main.tf")]
+
+
+def test_remote_state_quoted_keys_of_own_config_pass(tmp_path):
+    text = (f'data "terraform_remote_state" "r" {{\n  backend = "gcs"\n  config = {{\n    "bucket" = "{BUCKET}"\n'
+            f'    prefix = "workloads/{PID}"\n  }}\n}}\n')
+    assert _scan(_write(tmp_path, {"main.tf": text})) == []
+
+
+# ------------------------------------------------------------------------------------------------ JSON block arrays
+def _nest(value, depth):
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+K8S_EXEC = {"alias": "h", "exec": {"api_version": "v1", "command": "true"}}
+
+
+@pytest.mark.parametrize("depth", [2, 3, 5])
+def test_json_blocks_given_as_nested_arrays_are_read(tmp_path, depth):
+    """The engine reads an array nested in an array as the same block list; every block rule sees those blocks."""
+    cases = {
+        "provider": ({"provider": {"kubernetes": _nest(K8S_EXEC, depth)}}, PA.POLICY_PROVIDER_ATTRIBUTE_FORBIDDEN),
+        "provider_kind": ({"provider": _nest({"kubernetes": K8S_EXEC}, depth)}, PA.POLICY_PROVIDER_ATTRIBUTE_FORBIDDEN),
+        "remote_state": ({"data": {"terraform_remote_state": {"r": _nest(
+            {"backend": "s3", "config": {"bucket": "b"}}, depth)}}}, PA.POLICY_REMOTE_STATE_FORBIDDEN),
+        "check": ({"check": {"c": _nest({"data": _nest({"terraform_remote_state": {"r": {
+            "backend": "s3", "config": {"bucket": "b"}}}}, depth)}, depth)}}, PA.POLICY_REMOTE_STATE_FORBIDDEN),
+        "provisioner": ({"resource": {"terraform_data": {"x": _nest({"provisioner": [{"local-exec": {
+            "command": "true"}}]}, depth)}}}, PA.POLICY_PROVISIONER_FORBIDDEN),
+        "removed": ({"removed": _nest({"from": "terraform_data.x", "provisioner": [{"local-exec": {
+            "command": "true"}}]}, depth)}, PA.POLICY_PROVISIONER_FORBIDDEN),
+        "module": ({"module": {"m": _nest({"source": "git::https://example.com/x.git"}, depth)}},
+                   PA.POLICY_MODULE_SOURCE_NOT_LOCAL),
+        "module_kind": ({"module": _nest({"m": {"source": "./${local.d}"}}, depth)}, PA.POLICY_MODULE_SOURCE_NOT_LITERAL),
+        "required_providers": ({"terraform": _nest({"required_providers": _nest({"kubernetes": {
+            "source": "example/other"}}, depth)}, depth), "provider": {"kubernetes": {"host": "x"}}},
+            PA.POLICY_PROVIDER_ATTRIBUTE_FORBIDDEN),
+        "backend": ({"terraform": _nest({"backend": {"local": {}}}, depth)}, PA.POLICY_BACKEND_NOT_PLATFORM),
+    }
+    for name, (doc, code) in cases.items():
+        root = _write(tmp_path / name, {"main.tf.json": doc})
+        assert code in [f["code"] for f in _scan(root)], name
+
+
+def test_json_nested_module_call_is_walked(tmp_path):
+    root = _write(tmp_path, {"main.tf.json": {"module": {"m": [[{"source": "./m"}]]}},
+                             "m/main.tf": 'provider "google" {\n  credentials = "x"\n}\n'})
+    assert _codes(_scan(root)) == [(PA.POLICY_PROVIDER_ATTRIBUTE_FORBIDDEN, "m/main.tf")]
+
+
+def test_single_level_json_blocks_read_unchanged(tmp_path):
+    assert PA._entries({"a": 1}) == [{"a": 1}] and PA._entries([{"a": 1}, {"b": 2}]) == [{"a": 1}, {"b": 2}]
+    assert PA._entries([[{"a": 1}], [[{"b": 2}]], 3, "x"]) == [{"a": 1}, {"b": 2}]
+    assert PA._entries("x") == [] and PA._entries(None) == []
+    good = {"terraform": [{"required_providers": [{"google": {"source": "hashicorp/google", "version": ">= 6.0"}}]}],
+            "provider": [{"google": [{"project": "p"}]}], "module": {"m": [{"source": "./m"}]},
+            "resource": {"terraform_data": {"x": [{"input": {"provisioner": "x"}}]}}}
+    root = _write(tmp_path, {"main.tf.json": good, "m/x.tf": ""})
+    assert _scan(root) == []
+
+
+@pytest.mark.parametrize("text", ["[" * 2000 + "]" * 2000, '{"locals": ' + '{"a": ' * 100000 + "1" + "}" * 100001,
+                                  '[{"locals": {"a": 1}}]', "\ufeff{}", "{not json"])
+def test_json_the_platform_cannot_read_is_not_checkable(tmp_path, text):
+    """No engine verdict exists for JSON syntax: a JSON file the platform's reader cannot read as one object (too
+    deep, an array document, a byte-order mark, broken) is refused as not checkable, never as proven broken."""
+    root = _write(tmp_path, {"main.tf.json": text})
+    assert _codes(_scan(root)) == [(PA.POLICY_SOURCE_NOT_CHECKABLE, "main.tf.json")]
