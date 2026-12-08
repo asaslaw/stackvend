@@ -58,7 +58,7 @@ VALID_TREES = {
     "future_and_pins": {
         "apps/api/main.py": FUTURE_MAIN,
         "apps/api/Procfile": "web: uvicorn main:app --host 0.0.0.0 --port $PORT\n",
-        "apps/api/requirements.txt": ("fastapi==0.115.6\nuvicorn[standard]==0.34.0\npydantic==2.10.4\n"
+        "apps/api/requirements.txt": ("fastapi==0.115.6\nopentelemetry-api>=1.24.0,!=1.46.0\nuvicorn[standard]==0.34.0\npydantic==2.10.4\n"
                                       "python-multipart==0.0.20\nemail-validator==2.2.0\n"),
     },
     "worker": {
@@ -100,7 +100,7 @@ VALID_TREES = {
         "apps/api/utils/__init__.py": "",
         "apps/api/utils/logging.py": "def setup():\n    return 'configured'\n",
         "apps/api/utils/helpers.py": "from logging import getLogger\nlog = getLogger(__name__)\n",
-        "apps/api/requirements.txt": "fastapi\n",
+        "apps/api/requirements.txt": "fastapi\nopentelemetry-api>=1.24.0,!=1.46.0\n",
     },
     "probe_fd22_2_celery_and_user_pins": {
         "apps/worker/main.py": "from celery_app import app\n",
@@ -109,12 +109,12 @@ VALID_TREES = {
     },
     "probe_fd22_3_future_import": {
         "apps/api/main.py": '"""API."""\nfrom __future__ import annotations\nfrom fastapi import FastAPI\napp = FastAPI()\n',
-        "apps/api/requirements.txt": "fastapi\n",
+        "apps/api/requirements.txt": "fastapi\nopentelemetry-api>=1.24.0,!=1.46.0\n",
     },
     "probe_fd22_3_app_factory": {
         "apps/api/main.py": ("import os\nfrom fastapi import FastAPI\n\n"
                              "def create_app():\n    app = FastAPI(title='x')\n    return app\n\napp = create_app()\n"),
-        "apps/api/requirements.txt": "fastapi\n",
+        "apps/api/requirements.txt": "fastapi\nopentelemetry-api>=1.24.0,!=1.46.0\n",
     },
     "probe_fd22_4_worker_procfile": {
         "apps/ingest/main.py": ("import time\n\ndef run():\n    while True:\n        time.sleep(1)\n\n"
@@ -132,11 +132,11 @@ VALID_TREES = {
         "apps/api/main.py": "from fastapi import FastAPI\napp = FastAPI()\n",
         "apps/api/core/types.py": "Id = int\n",
         "apps/api/core/models.py": "from types import SimpleNamespace\nX = SimpleNamespace(a=1)\n",
-        "apps/api/requirements.txt": "fastapi\n",
+        "apps/api/requirements.txt": "fastapi\nopentelemetry-api>=1.24.0,!=1.46.0\n",
     },
     "probe_fd22_pf3_root_assets": {
         "apps/api/main.py": "from fastapi import FastAPI\napp = FastAPI()\n",
-        "apps/api/requirements.txt": "fastapi\n",
+        "apps/api/requirements.txt": "fastapi\nopentelemetry-api>=1.24.0,!=1.46.0\n",
         "frontend/package.json": '{"name": "fe"}\n',
         "tools/config.py": "X = 1\n",
     },
@@ -144,7 +144,7 @@ VALID_TREES = {
         "apps/todo/main.py": ('import os\nfrom fastapi import FastAPI\n\napp = FastAPI(title=os.getenv("TITLE", "Todo"), '
                               'version="1.0")\n\n@app.get("/")\ndef root():\n    return {"ok": True}\n'),
         "apps/todo/Procfile": "web: uvicorn main:app --host 0.0.0.0 --port $PORT\n",
-        "apps/todo/requirements.txt": "pydantic==1.10.13\nfastapi==0.99.1\nuvicorn[standard]==0.23.0\n",
+        "apps/todo/requirements.txt": "pydantic==1.10.13\nfastapi==0.99.1\nopentelemetry-api>=1.24.0,!=1.46.0\nuvicorn[standard]==0.23.0\n",
         "apps/web/server.js": "require('http').createServer((q,s)=>s.end('ok')).listen(process.env.PORT)",
         "apps/web/Procfile": "web: node server.js\n",
     },
@@ -190,7 +190,7 @@ def test_contract_appends_only_proven_missing_needs_and_keeps_bytes():
     out, actions = rc.append_missing_requirements(files)
     assert out["apps/api/requirements.txt"] == (
         "FastAPI==0.115.6  # pinned\nPyYAML\n"
-        "email-validator>=2.0.0\ngunicorn>=22.0.0\nhttpx>=0.27.0\njinja2>=3.1.5\npydantic>=2.6.0\npytest>=8.0.0\n"
+        "email-validator>=2.0.0\ngunicorn>=22.0.0\nhttpx>=0.27.0\njinja2>=3.1.5\nopentelemetry-api>=1.24.0,!=1.46.0\npydantic>=2.6.0\npytest>=8.0.0\n"
         "python-multipart>=0.0.20\nuvicorn[standard]>=0.28.0\n")
     assert len(actions) == 1
     assert {k: v for k, v in out.items() if k != "apps/api/requirements.txt"} == \

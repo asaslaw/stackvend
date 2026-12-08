@@ -34,6 +34,14 @@ Facts (no regex, no substring tests on code; Invariant 2):
    anyio (`ASYNC_TEST_PLUGIN_COVERED_BY`). The QA job loads pytest-asyncio only when it is installed and then runs it
    in auto mode, so unmarked async tests run.
 
+6. KNOWN-BAD-UPSTREAM: a published release of a dependency that breaks a distribution the service uses (exact table
+   `KNOWN_BAD_UPSTREAM`: trigger -> constraint line). The constraint is a need whenever the trigger is declared or is
+   itself a proven need, whatever the trigger's own specifier says (the build's Platform BOM may rewrite that line, so
+   a cap in it proves nothing). It replaces any other spec for the same distribution among the needs (the table wins by
+   name). Add-only: a file already naming the constrained distribution is never changed. First row: fastapi ->
+   `opentelemetry-api>=1.24.0,!=1.46.0` (1.46.0 breaks FastAPI >=0.142's native telemetry; the floor is the catalog's,
+   so a file pinning an older opentelemetry-sdk stays resolvable).
+
 Known benign edges (FD-4AD RT): a Node service holding a stray `.py` file counts as a Python service; a `-r other.txt`
 line is not followed, so a need it already covers is appended once more (harmless to pip).
 
@@ -116,6 +124,15 @@ ROOT_CONFTEST = "conftest.py"
 ASYNC_TEST_PLUGIN = "pytest-asyncio==1.4.0"
 # A file naming one of these already provides an async test runner: nothing is appended (anyio has its own plugin).
 ASYNC_TEST_PLUGIN_COVERED_BY = frozenset({"pytest-asyncio", "anyio"})
+# KNOWN-BAD-UPSTREAM (fact 6): a published release of a dependency that breaks a distribution the service uses. Row:
+# trigger distribution (canonical) -> (constraint requirement, reason). The constraint is a need of the service whenever
+# the trigger is declared or is itself a proven need. Add-only like every other need.
+# fastapi: opentelemetry-api 1.46.0 (2026-12-04) breaks FastAPI's native telemetry from 0.142.0 on (every request
+# raises TypeError in fastapi/telemetry/_asgi.py). Floor = the catalog's `opentelemetry` row, so an older pinned
+# opentelemetry-sdk (which pins the api exactly) stays resolvable; FastAPI's own >=1.44.0 floor applies through it.
+KNOWN_BAD_UPSTREAM: Dict[str, Tuple[str, str]] = {
+    "fastapi": ("opentelemetry-api>=1.24.0,!=1.46.0", "opentelemetry-api 1.46.0 breaks FastAPI >=0.142 native telemetry"),
+}
 # pytest's collection rules as the QA job applies them: its own ini's `python_files` (apps/qa-runner/qa_pytest.ini:
 # `test_*.py *_test.py`) and pytest's default `python_functions` / `python_classes` prefixes (that ini sets neither).
 TEST_FILE_PREFIX, TEST_FILE_SUFFIX = "test_", "_test.py"
@@ -367,6 +384,14 @@ def async_test_needs(files: Mapping[str, str], svc: str) -> Set[str]:
     return set()
 
 
+def known_bad_upstream_needs(text: str, need_names: Set[str]) -> Set[str]:
+    """KNOWN-BAD-UPSTREAM (fact 6): the constraint lines of `KNOWN_BAD_UPSTREAM` whose trigger is declared in `text` or
+    is among `need_names` (canonical names)."""
+    declared = declared_names(text)
+    return {constraint for trigger, (constraint, _reason) in KNOWN_BAD_UPSTREAM.items()
+            if trigger in declared or trigger in need_names}
+
+
 def service_needs(files: Mapping[str, str], svc: str) -> Set[str]:
     """Every distribution the exact facts prove `apps/<svc>/` needs (requirement specifier strings)."""
     pre = f"apps/{svc}/"
@@ -379,6 +404,12 @@ def service_needs(files: Mapping[str, str], svc: str) -> Set[str]:
         needs |= {spec for spec in _file_needs(files, root_test_files(files), root_test_local_modules(files, svc))
                   if requirement_name(spec) not in QA_RUNNER_TEST_TOOLCHAIN}
     needs |= async_test_needs(files, svc)   # REQUIREMENTS-ASYNC-TEST-PLUGIN
+    text = files.get(f"{pre}requirements.txt", "") or ""
+    constraints = known_bad_upstream_needs(text if isinstance(text, str) else "",
+                                           {n for n in map(requirement_name, needs) if n})   # KNOWN-BAD-UPSTREAM
+    if constraints:   # the table wins by name: drop any other spec for a constrained distribution
+        constrained = {requirement_name(c) for c in constraints}
+        needs = {spec for spec in needs if requirement_name(spec) not in constrained} | constraints
     return needs
 
 
@@ -417,7 +448,7 @@ def append_missing_requirements(files: Mapping[str, str]) -> Tuple[Dict[str, str
     return out, actions
 
 
-__all__ = ["ASYNC_TEST_PLUGIN", "ASYNC_TEST_PLUGIN_COVERED_BY", "async_test_needs", "has_async_test",
+__all__ = ["ASYNC_TEST_PLUGIN", "ASYNC_TEST_PLUGIN_COVERED_BY", "KNOWN_BAD_UPSTREAM", "known_bad_upstream_needs", "async_test_needs", "has_async_test",
            "is_test_module_path", "service_test_modules", "IMPLIED_BY_IMPORTED_MODULE", "IMPLIED_BY_IMPORTED_NAME", "INSTALLED_BY_EXTRA", "LAUNCHER_DISTRIBUTIONS",
            "QA_RUNNER_TEST_TOOLCHAIN", "append_missing_requirements", "canonical_name", "declared_names",
            "installed_by_declared_extras", "missing_requirements", "procfile_needs",

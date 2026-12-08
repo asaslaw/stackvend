@@ -30,12 +30,12 @@ from platform_settings_defaults import default_platform_settings  # noqa: F401,E
 # ============================================================================ 19b: GK-5 judges only this run's paths
 RAW = {
     "apps/svc/main.py": "from fastapi import FastAPI\napp = FastAPI()\n\n@app.get('/')\ndef root():\n    return {'ok': True}\n",
-    "apps/svc/requirements.txt": "fastapi==0.115.0\n",
+    "apps/svc/requirements.txt": "fastapi==0.115.0\nopentelemetry-api>=1.24.0,!=1.46.0\n",
 }
 # A service from an earlier run / a brownfield repo that the pre-commit cure of THIS run never saw (uncured).
 STALE = {
     "apps/legacy/main.py": "from fastapi import FastAPI\napp = FastAPI()\n\n@app.get('/')\ndef root():\n    return {'legacy': True}\n",
-    "apps/legacy/requirements.txt": "fastapi==0.115.0\n",
+    "apps/legacy/requirements.txt": "fastapi==0.115.0\nopentelemetry-api>=1.24.0,!=1.46.0\n",
 }
 
 

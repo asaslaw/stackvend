@@ -19,6 +19,22 @@ Changes that are not released yet are listed under `## [Unreleased]`, directly a
 
 ## [Unreleased]
 
+## [0.9.1-preview.7] - 2026-12-08
+
+Keeps `opentelemetry-api` 1.46.0 out of every platform service and of generated FastAPI services. That release broke every service built with FastAPI 0.142.0 or later on every request; it was the newest on PyPI from 2026-12-04 17:20 to 21:26 UTC, when 1.46.1 fixed it. Builds after 21:26 UTC work even without this update.
+
+**requires apply.sh: no**
+
+**If you installed StackVend, pressed Update StackVend, or ran `upgrade.sh` or `deploy-services.sh` between 2026-12-04 17:20 and 21:26 UTC:** the services rebuilt then fail every request (the update still reported success), so your Control Center most likely does not load and the **Update StackVend** button is not available. Update from a terminal, in the checkout you installed from, with no uncommitted changes: `PROJECT_ID=<id> bash scripts/upgrade.sh v0.9.1-preview.7` (on `0.9.0-preview` or `0.9.1-preview.1`, first check the tag as the paragraph before **Fixed** says). It verifies the release tag's signature, shows the read-only Terraform plan and asks you to confirm, runs `apply.sh apply` (type the project id when it asks), rebuilds every service and job with the fix, and ends with a smoke check. If it stops, it names the error and prints the one command to run next. The smoke check only sees that the services started, not that they answer, so afterwards open the Control Center to check that it loads. If you had pressed **Update StackVend**, open **Settings ▸ Upgrades** once: that ends the maintenance mode the button turned on (until then new workload runs are refused with `MAINTENANCE_MODE`). Workloads deployed outside that window keep working; for a workload built or deployed in it, read **Fixed** below. [Issue #9](https://github.com/asaslaw/stackvend/issues/9) has the background.
+
+**Upgrading (everyone else):** no platform Terraform change. On `0.9.1-preview.2` to `0.9.1-preview.6`, **Update StackVend** (Settings ▸ Upgrades) installs this release: it rebuilds every service and job from the signed release tag and moves them to the new version. By default an administrator then approves the build in the Google Cloud console (Cloud Build ▸ History) within 60 minutes; approve only the build whose `_REQUEST_ID` substitution matches your request. New workload runs are refused until the update ends (runs already started continue). Without the button, run `PROJECT_ID=<id> bash scripts/upgrade.sh v0.9.1-preview.7` from the checkout you installed from.
+
+On `0.9.0-preview` or `0.9.1-preview.1` the button cannot install it (`TAG_UNRESOLVED`), and this release needs `0.9.1-preview.2`'s platform Terraform. Follow the **Upgrading** instructions of the `0.9.1-preview.2` section below (start no workload, check the tag, run `upgrade.sh`) with `v0.9.1-preview.7` in place of `v0.9.1-preview.2`; there `PROJECT_ID=<id> bash scripts/upgrade.sh v0.9.1-preview.7` runs `apply.sh apply` and then `deploy-services.sh --all-jobs`. Its Security notes (first-run sign-in client, upstream sync) apply to you too.
+
+### Fixed
+
+- **Builds can no longer pick up `opentelemetry-api` 1.46.0, which breaks FastAPI.** From 2026-12-04 17:20 to 21:26 UTC (when 1.46.1 fixed it), a fresh resolve of FastAPI 0.142.0 or later installed `opentelemetry-api` 1.46.0, and every request then failed with `TypeError: get_logger() ...` in FastAPI's telemetry. Every platform service and job that uses FastAPI now requires `opentelemetry-api>=1.44.0,!=1.46.0`. A generated Python service that uses FastAPI gets `opentelemetry-api>=1.24.0,!=1.46.0` added to its `requirements.txt` when the file does not already name `opentelemetry-api`. A FastAPI workload built or deployed in that window fails every request: rebuild it. **Fast-Path Deploy**, **Redeploy Workload** and its **GitHub Actions Deploy** workflow rebuild it as it is and now install a fixed release (1.46.1 or later); after this update, **Full Swarm Rebuild** and **Resume Developer** also add the line. A run that failed QA in that window because every test that calls the app failed can be run again. [Known limitations](documentation/known-limitations.md#other-known-issues) lists the cases the bound does not reach.
+
 ## [0.9.1-preview.6] - 2026-12-04
 
 A security update for the Terraform runner. Every install should take it; the [security advisory](https://github.com/asaslaw/stackvend/security/advisories) says who is exposed and what to do until the next hardening release.

@@ -10,7 +10,7 @@ from fd4f_support import SHA_A, FakeBackend, backend_factory, gw  # noqa: F401  
 # the pre-commit gate does before committing).
 RAW = {
     "apps/svc/main.py": "from fastapi import FastAPI\napp = FastAPI()\n\n@app.get('/')\ndef root():\n    return {'ok': True}\n",
-    "apps/svc/requirements.txt": "fastapi==0.115.0\n",
+    "apps/svc/requirements.txt": "fastapi==0.115.0\nopentelemetry-api>=1.24.0,!=1.46.0\n",
 }
 
 

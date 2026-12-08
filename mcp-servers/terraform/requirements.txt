@@ -24,3 +24,4 @@ lark==1.2.2          # python-hcl2's parser
 regex==2026.9.29     # python-hcl2 runtime dependency
 PyYAML==6.0.3
 
+opentelemetry-api>=1.44.0,!=1.46.0  # 1.46.0 broke FastAPI >=0.142 on every request (fixed in 1.46.1); keep it excluded

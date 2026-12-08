@@ -160,7 +160,7 @@ app.mount("/static", StaticFiles(directory="static"), name="static")
         cured, _, _ = SynthesisVerifierAgent("prod").verify_and_cure(dict(files), product_id="prod")
         self.assertNotIn("apps/web/requirements.txt", files)
         self.assertNotIn("apps/web/requirements.txt", cured)
-        self.assertEqual(cured["apps/api/requirements.txt"], "fastapi>=0.110.0\n")   # created: proven need only
+        self.assertEqual(cured["apps/api/requirements.txt"], "fastapi>=0.110.0\nopentelemetry-api>=1.24.0,!=1.46.0\n")   # created: proven need only
 
     def test_root_auxiliary_assets_are_not_vendored_into_services(self):
         """FD-4AD (HB-32): root scripts / contracts / pipelines are no longer copied into each service (hierarchically

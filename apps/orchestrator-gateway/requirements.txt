@@ -28,3 +28,4 @@ regex==2026.9.29     # python-hcl2 runtime dependency (regex>=2024.4.16)
 pyflakes==3.4.0      # V3a undefined-name validator (in-process; same pin as the eval oracle)
 PyYAML==6.0.3        # S2-A V3c reads Kubernetes probe paths (yaml.safe_load_all); was only transitive via uvicorn[standard]
 google-api-core>=2.11.0,<3  # S2-A V3a-sdk-attr: dir() of google.api_core.exceptions/retry is the reference (was transitive via google-cloud-*)
+opentelemetry-api>=1.44.0,!=1.46.0  # 1.46.0 broke FastAPI >=0.142 on every request (fixed in 1.46.1); keep it excluded
