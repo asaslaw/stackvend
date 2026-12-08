@@ -525,7 +525,7 @@ class _NoCallGenai:
 
 APP = {"apps/shop/main.py": "from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get('/health')\ndef health():\n"
                             "    return {'ok': True}\n",
-       "apps/shop/requirements.txt": "fastapi>=0.110.0\nuvicorn>=0.28.0\n",
+       "apps/shop/requirements.txt": "fastapi>=0.110.0\nuvicorn>=0.28.0\nopentelemetry-api>=1.24.0,!=1.46.0\n",
        "apps/shop/Procfile": "web: uvicorn main:app --host 0.0.0.0 --port $PORT\n"}
 
 

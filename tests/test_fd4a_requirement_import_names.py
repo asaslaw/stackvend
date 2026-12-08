@@ -139,7 +139,7 @@ def test_catalog_distributions_all_have_a_row():
 def test_shadow_of_the_real_import_name_is_blocked(table_only, dist, module, _folded):
     """False negative removed: the old check compared `import yaml` with `pyyaml` and let the shadow through."""
     files = {
-        "apps/svc/requirements.txt": f"fastapi>=0.110.0\n{dist}>=1.0\n",
+        "apps/svc/requirements.txt": f"fastapi>=0.110.0\nopentelemetry-api>=1.24.0,!=1.46.0\n{dist}>=1.0\n",
         "apps/svc/main.py": IMPORT_LINE[module],
         f"apps/svc/{module}/__init__.py": "",
     }
@@ -311,7 +311,7 @@ def test_namespace_list_matches_the_installed_specs():
 def test_valid_app_with_correct_requirements_has_no_finding_and_is_unchanged(table_only):
     """Negative test (Do No Harm): a valid app whose imports all differ from their requirement names."""
     files = {
-        "apps/svc/requirements.txt": ("fastapi>=0.110.0\nuvicorn[standard]>=0.28.0\nPyYAML==6.0.3\n"
+        "apps/svc/requirements.txt": ("fastapi>=0.110.0\nopentelemetry-api>=1.24.0,!=1.46.0\nuvicorn[standard]>=0.28.0\nPyYAML==6.0.3\n"
                                       "beautifulsoup4>=4.12\npython-dateutil>=2.9.0\nPillow>=10.2.0\n"
                                       "scikit-learn>=1.4\ngoogle-cloud-storage>=2.14.0\n"),
         "apps/svc/Procfile": "web: uvicorn main:app --host 0.0.0.0 --port $PORT\n",

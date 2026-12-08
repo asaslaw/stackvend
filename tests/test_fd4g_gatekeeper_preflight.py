@@ -34,7 +34,7 @@ VALID_MANIFEST = {
         "import os\nfrom fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get('/items')\n"
         "def items():\n    return {'region': os.getenv('REGION', 'us-central1')}\n"
     ),
-    "apps/api/requirements.txt": "fastapi\nuvicorn\n",
+    "apps/api/requirements.txt": "fastapi\nuvicorn\nopentelemetry-api>=1.24.0,!=1.46.0\n",
     "apps/web/main.py": "from flask import Flask\n\napp = Flask(__name__)\n\n\n@app.route('/')\ndef index():\n    return 'ok'\n",
     "apps/web/requirements.txt": "flask\ngunicorn\n",
     "infra/workload/main.tf": 'module "compute" {\n  source = "../modules/compute-cloudrun"\n}\n',

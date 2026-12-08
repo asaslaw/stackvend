@@ -196,7 +196,7 @@ app = FastAPI()
 def login(username: str = Form(...)):
     return {"user": username}
 """,
-            "apps/myapp/requirements.txt": "fastapi>=0.110.0\n",
+            "apps/myapp/requirements.txt": "fastapi>=0.110.0\nopentelemetry-api>=1.24.0,!=1.46.0\n",
         }
         healed, actions = validate_and_heal_python_requirements(files)
         self.assertEqual(len(actions), 1)
@@ -219,7 +219,7 @@ def login(username: str = Form(...)):
                 "app = FastAPI()\n"
                 "NOTE = 'uses Jinja2Templates in v2'\n"
             ),
-            "apps/myapp/requirements.txt": "fastapi>=0.110.0\n",
+            "apps/myapp/requirements.txt": "fastapi>=0.110.0\nopentelemetry-api>=1.24.0,!=1.46.0\n",
         }
         healed, actions = validate_and_heal_python_requirements(dict(files))
         self.assertEqual(healed, files)

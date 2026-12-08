@@ -177,7 +177,7 @@ def test_precommit_gate_runs_the_package_pass_once():
 
 @pytest.mark.parametrize("tree", [
     {"apps/shop/main.py": "import routers.items\n", "apps/shop/routers/items.py": "x = 1\n",
-     "apps/shop/requirements.txt": "fastapi==0.110.0\n"},
+     "apps/shop/requirements.txt": "fastapi==0.110.0\nopentelemetry-api>=1.24.0,!=1.46.0\n"},
     {"apps/shop/main.py": "import yaml\n", "apps/shop/yaml/local.py": "x = 1\n",            # shielded (PyYAML)
      "apps/shop/requirements.txt": "PyYAML==6.0.1\n", "apps/shop/migrations/env.py": "y = 2\n"},
     {"apps/shop/main.py": "print(1)\n", "apps/shop/__init__.py": "# kept\n"},             # nothing to add

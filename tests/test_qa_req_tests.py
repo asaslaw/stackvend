@@ -57,7 +57,7 @@ def single_service(**extra):
     """The live shape (testplan01-d2): one service, tests in the root `tests/`, requirements without httpx."""
     files = {
         "apps/api/main.py": MAIN,
-        "apps/api/requirements.txt": "fastapi>=0.110.0\n",
+        "apps/api/requirements.txt": "fastapi>=0.110.0\nopentelemetry-api>=1.24.0,!=1.46.0\n",
         "tests/conftest.py": CONFTEST,
         "tests/test_main.py": TEST_MAIN,
         "README.md": "# demo\n",
@@ -70,7 +70,7 @@ def single_service(**extra):
 def test_root_tests_testclient_appends_httpx_to_the_single_service():
     files = single_service()
     out, actions = rc.append_missing_requirements(files)
-    assert out["apps/api/requirements.txt"] == "fastapi>=0.110.0\n" + HTTPX + "\n"
+    assert out["apps/api/requirements.txt"] == "fastapi>=0.110.0\nopentelemetry-api>=1.24.0,!=1.46.0\n" + HTTPX + "\n"
     assert actions == [f"appended ['{HTTPX}'] to apps/api/requirements.txt"]
     assert {k: v for k, v in out.items() if k != "apps/api/requirements.txt"} == \
         {k: v for k, v in files.items() if k != "apps/api/requirements.txt"}
@@ -81,7 +81,7 @@ def test_castor_shape_root_requirements_is_never_read_or_touched():
     gains httpx; the root file stays byte-identical (the contract never touches it)."""
     files = single_service(**{"requirements.txt": "httpx>=0.27.0\npytest\npytest-asyncio\nruff\n"})
     out, _ = rc.append_missing_requirements(files)
-    assert out["apps/api/requirements.txt"] == "fastapi>=0.110.0\n" + HTTPX + "\n"
+    assert out["apps/api/requirements.txt"] == "fastapi>=0.110.0\nopentelemetry-api>=1.24.0,!=1.46.0\n" + HTTPX + "\n"
     assert out["requirements.txt"] == files["requirements.txt"]
 
 
@@ -93,7 +93,7 @@ def test_root_conftest_counts_for_the_single_service():
 
 @pytest.mark.parametrize("declared", ["httpx", "HTTPX==0.28.1", "httpx>=0.27,<1  # test client"])
 def test_negative_httpx_already_declared_is_byte_identical(declared):
-    files = single_service(**{"apps/api/requirements.txt": f"fastapi>=0.110.0\n{declared}\n"})
+    files = single_service(**{"apps/api/requirements.txt": f"fastapi>=0.110.0\nopentelemetry-api>=1.24.0,!=1.46.0\n{declared}\n"})
     out, actions = rc.append_missing_requirements(files)
     assert out == files and actions == []
 
@@ -101,7 +101,7 @@ def test_negative_httpx_already_declared_is_byte_identical(declared):
 def test_negative_runner_toolchain_is_never_appended():
     """`pytest` / `pytest-timeout` are the QA job's own pinned toolchain: a root-test import of them adds nothing."""
     files = single_service(**{"tests/test_main.py": "import pytest\nimport pytest_timeout\n\n" + TEST_MAIN,
-                              "apps/api/requirements.txt": "fastapi>=0.110.0\nhttpx\n"})
+                              "apps/api/requirements.txt": "fastapi>=0.110.0\nopentelemetry-api>=1.24.0,!=1.46.0\nhttpx\n"})
     out, actions = rc.append_missing_requirements(files)
     assert out == files and actions == []
 
@@ -144,7 +144,8 @@ def test_negative_multi_service_service_tests_unchanged():
              "apps/a/tests/test_a.py": "import pytest\nfrom fastapi.testclient import TestClient\n",
              "apps/b/main.py": "x = 1\n", "apps/b/requirements.txt": ""}
     out, _ = rc.append_missing_requirements(files)
-    assert out["apps/a/requirements.txt"] == "fastapi>=0.110.0\nhttpx>=0.27.0\npytest>=8.0.0\n"
+    assert out["apps/a/requirements.txt"] == ("fastapi>=0.110.0\nhttpx>=0.27.0\nopentelemetry-api>=1.24.0,!=1.46.0\n"
+                                             "pytest>=8.0.0\n")
     assert out["apps/b/requirements.txt"] == ""
 
 
@@ -219,7 +220,7 @@ def test_verifier_runs_the_contract_on_root_tests():
     """The gatekeeper's pre-commit pass (verifier.reconcile_service_requirements) is the caller: it gains httpx."""
     from gatekeeper_agent.verifier import SynthesisVerifierAgent
     out = SynthesisVerifierAgent("prod").reconcile_service_requirements(single_service())
-    assert out["apps/api/requirements.txt"] == "fastapi>=0.110.0\n" + HTTPX + "\n"
+    assert out["apps/api/requirements.txt"] == "fastapi>=0.110.0\nopentelemetry-api>=1.24.0,!=1.46.0\n" + HTTPX + "\n"
 
 
 # ============================================================================================ B: pytest start message
@@ -264,10 +265,13 @@ def test_chain_contract_then_qa_layout_and_requirements(tmp_path):
         return layout.services[0].requirements
 
     files = single_service()
-    assert qa_requirements(files) == ["fastapi>=0.110.0"]
+    assert qa_requirements(files) == ["fastapi>=0.110.0", OTEL_PARSED]
     out, _ = rc.append_missing_requirements(files)
-    assert qa_requirements(out) == ["fastapi>=0.110.0", HTTPX]
+    assert qa_requirements(out) == ["fastapi>=0.110.0", OTEL_PARSED, HTTPX]
 
+
+# the QA job lists a requirement as packaging prints it (specifiers sorted)
+OTEL_PARSED = "opentelemetry-api!=1.46.0,>=1.24.0"
 
 FAKE_FASTAPI = {
     "fastapi/__init__.py": (
@@ -301,6 +305,8 @@ def wheelhouse(tmp_path_factory):
     index = sup.build_wheelhouse(d)
     index["fastapi"] = [sup.build_wheel(d, "fastapi", "0.115.0", FAKE_FASTAPI)]
     index["httpx"] = [sup.build_wheel(d, "httpx", "0.28.1", {"httpx.py": "VERSION = '0.28.1'\n"})]
+    # KNOWN-BAD-UPSTREAM: the fixtures name the opentelemetry-api line the contract adds beside fastapi
+    index["opentelemetry-api"] = [sup.build_wheel(d, "opentelemetry-api", "1.45.3", {"opentelemetry_api_stub.py": ""})]
     return d, index
 
 

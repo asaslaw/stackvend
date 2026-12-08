@@ -59,7 +59,7 @@ APP_FILES = {MAIN: MAIN_PY, PROCFILE: "web: uvicorn main:app --host 0.0.0.0 --po
              SCHEMAS: "class Other:\n    pass\n", CONFTEST: "import pytest\n", TESTS_INIT: "",
              TEST_API: "def test_a():\n    assert True\n", TEST_OTHER: "def test_b():\n    assert True\n",
              PYV: PLATFORM_PYTHON_VERSION_CONTENT}
-BASE = dict(APP_FILES, **{REQS: "fastapi>=0.110.0\nuvicorn>=0.28.0\n", LEGACY: "x = 1\n", RENDERED: "# platform\n",
+BASE = dict(APP_FILES, **{REQS: "fastapi>=0.110.0\nopentelemetry-api>=1.24.0,!=1.46.0\nuvicorn>=0.28.0\n", LEGACY: "x = 1\n", RENDERED: "# platform\n",
                           WF: "on: push\n"})
 BASE_DRAFT_PATHS = sorted(set(APP_FILES) | {REQS})
 BASE_DRAFT = {p: BASE[p] for p in BASE_DRAFT_PATHS}               # repair_draft: no infra/, .github/ or LEGACY
@@ -78,7 +78,7 @@ def _fixed_delimiters(monkeypatch):
 
 
 def test_fixtures_are_what_the_cases_assume():
-    assert CONTRACT_TREE[REQS] == "fastapi>=0.110.0\npytest>=8.0.0\nuvicorn[standard]>=0.28.0\n"
+    assert CONTRACT_TREE[REQS] == "fastapi>=0.110.0\nopentelemetry-api>=1.24.0,!=1.46.0\npytest>=8.0.0\nuvicorn[standard]>=0.28.0\n"
     assert set(CONTRACT_TREE) == set(APP_FILES) | {REQS}
     assert QR.REPAIR_THROUGH == {CUSTOM: INTENT}
     assert ASYNCPG == "asyncpg>=0.30.0,<1.0.0"

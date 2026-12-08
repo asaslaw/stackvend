@@ -886,6 +886,9 @@ time and watch a build.
   stored when you save.
 * **Safe / risky:** **risky:** a bound that conflicts with a workload's other dependencies breaks that workload's next
   build, and it applies to existing workloads too.
+* **Note:** QA installs a workload's `requirements.txt` as written; these bounds apply only at the container build, so the
+  build can install other versions than QA tested. Do not list `opentelemetry-api` with a bound that allows 1.46.0, which
+  breaks FastAPI 0.142.0 and later (see [Known limitations](known-limitations.md)).
 
 ---
 

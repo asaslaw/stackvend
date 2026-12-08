@@ -92,7 +92,7 @@ def test_a_created_file_gets_the_plugin():
 
 def test_a_developer_file_is_completed_add_only():
     """The contract's existing semantics: it appends a proven need to the AI's file and keeps every line."""
-    before = "fastapi>=0.110.0\nuvicorn[standard]>=0.28.0\n"
+    before = "fastapi>=0.110.0\nopentelemetry-api>=1.24.0,!=1.46.0\nuvicorn[standard]>=0.28.0\n"
     out, actions = RC.append_missing_requirements(_tree(**{REQS: before, "apps/svc/tests/test_w.py": CLASS_TEST}))
     assert out[REQS] == before + RC.ASYNC_TEST_PLUGIN + "\n"
     assert actions == [f"appended ['{RC.ASYNC_TEST_PLUGIN}'] to {REQS}"]
@@ -107,7 +107,7 @@ def test_a_developer_file_is_completed_add_only():
     {},
 ], ids=["sync_tests", "async_helper", "conftest", "not_a_test_module", "syntax_error", "no_tests"])
 def test_n_without_an_async_test_the_file_is_unchanged(extra):
-    before = "fastapi>=0.110.0\nuvicorn[standard]>=0.28.0\n"
+    before = "fastapi>=0.110.0\nopentelemetry-api>=1.24.0,!=1.46.0\nuvicorn[standard]>=0.28.0\n"
     tree = _tree(**{REQS: before}, **extra)
     out, actions = RC.append_missing_requirements(tree)
     assert out[REQS] == before and actions == []
@@ -116,13 +116,13 @@ def test_n_without_an_async_test_the_file_is_unchanged(extra):
 @pytest.mark.parametrize("line", ["pytest-asyncio>=0.23\n", "pytest_asyncio\n", "anyio>=4\n", "AnyIO\n",
                                   "pytest-asyncio==0.21.0  # pinned\n"])
 def test_n_a_file_naming_an_async_test_runner_is_unchanged(line):
-    before = "fastapi>=0.110.0\nuvicorn[standard]>=0.28.0\n" + line
+    before = "fastapi>=0.110.0\nopentelemetry-api>=1.24.0,!=1.46.0\nuvicorn[standard]>=0.28.0\n" + line
     out, actions = RC.append_missing_requirements(_tree(**{REQS: before, "tests/test_a.py": ASYNC_TEST}))
     assert out[REQS] == before and actions == []
 
 
 def test_root_tests_count_only_for_a_single_service():
-    tree = _tree(**{REQS: "fastapi\nuvicorn[standard]\n", "tests/test_a.py": ASYNC_TEST})
+    tree = _tree(**{REQS: "fastapi\nuvicorn[standard]\nopentelemetry-api>=1.24.0,!=1.46.0\n", "tests/test_a.py": ASYNC_TEST})
     assert RC.ASYNC_TEST_PLUGIN in RC.append_missing_requirements(tree)[0][REQS]
     two = dict(tree, **{"apps/api/main.py": "x = 1\n", "apps/api/requirements.txt": ""})
     out, _ = RC.append_missing_requirements(two)                    # QA rejects a root tests/ with two services
@@ -130,7 +130,7 @@ def test_root_tests_count_only_for_a_single_service():
 
 
 def test_only_the_service_with_the_async_test_gets_it():
-    tree = _tree(**{REQS: "fastapi\nuvicorn[standard]\n", "apps/api/main.py": "x = 1\n",
+    tree = _tree(**{REQS: "fastapi\nuvicorn[standard]\nopentelemetry-api>=1.24.0,!=1.46.0\n", "apps/api/main.py": "x = 1\n",
                     "apps/api/requirements.txt": "", "apps/api/tests/test_a.py": ASYNC_TEST})
     out, _ = RC.append_missing_requirements(tree)
     assert out[REQS] == tree[REQS] and out["apps/api/requirements.txt"] == RC.ASYNC_TEST_PLUGIN + "\n"

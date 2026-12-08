@@ -115,7 +115,7 @@ def health():
     cured, passed, errors = gatekeeper.verify_and_cure(files, product_id="testplan02-a")
     assert passed is True, f"Gatekeeper failed: {errors}"
     # add-only: the AI's lines are a byte prefix; only the AST-proven SDK is appended
-    assert cured["apps/core/requirements.txt"] == reqs + "google-cloud-storage>=2.14.0\n"
+    assert cured["apps/core/requirements.txt"] == reqs + "google-cloud-storage>=2.14.0\nopentelemetry-api>=1.24.0,!=1.46.0\n"
     msgs = [d.message for d in PythonLayoutValidator().validate(ValidationContext.build(cured, ownership=lambda p: None))
             if d.code == "REQ.LOCAL_MODULE_NAME"]
     # exact: `firestore_client` / `auth` are modules of apps/shared; `contracts` names nothing in this tree (no guess)
@@ -137,7 +137,7 @@ def read_root():
 """
     files = {
         "apps/my-service/main.py": raw_py,
-        "apps/my-service/requirements.txt": "fastapi>=0.110.0\n",
+        "apps/my-service/requirements.txt": "fastapi>=0.110.0\nopentelemetry-api>=1.24.0,!=1.46.0\n",
     }
 
     gatekeeper = SynthesisVerifierAgent(product_id="my-service")

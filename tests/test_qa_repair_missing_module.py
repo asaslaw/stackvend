@@ -62,8 +62,9 @@ def _ex08_tree():
     draft = {MAIN: EX08_MAIN, PROCFILE: APP[PROCFILE], SCHEMAS: "class Other:\n    pass\n",
              "infra/workload/main.tf": "# platform\n"}
     tree, actions = append_missing_requirements(draft)
-    assert actions == [f"created {REQS} with 3 proven requirement(s): "
-                       f"['fastapi>=0.110.0', 'SQLAlchemy>=2.0.28', 'uvicorn[standard]>=0.28.0']"]
+    assert actions == [f"created {REQS} with 4 proven requirement(s): "
+                       f"['fastapi>=0.110.0', 'opentelemetry-api>=1.24.0,!=1.46.0', 'SQLAlchemy>=2.0.28', "
+                       f"'uvicorn[standard]>=0.28.0']"]
     return tree, sorted(p for p in draft if not p.startswith("infra/"))
 
 

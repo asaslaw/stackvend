@@ -103,7 +103,7 @@ class TestGatekeeperHardening(unittest.TestCase):
             "from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get('/health')\ndef health():\n"
             "    with (open(__file__) as a,\n          open(__file__) as b):\n        return {'ok': bool(a and b)}\n"
         )
-        files = {"apps/svc/main.py": main, "apps/svc/requirements.txt": "fastapi>=0.110.0\n"}
+        files = {"apps/svc/main.py": main, "apps/svc/requirements.txt": "fastapi>=0.110.0\nopentelemetry-api>=1.24.0,!=1.46.0\n"}
         cured, passed, errors = SynthesisVerifierAgent("svc").verify_and_cure(dict(files), product_id="svc")
         self.assertTrue(passed, errors)
         self.assertEqual(cured["apps/svc/main.py"], main)
@@ -120,10 +120,11 @@ class TestGatekeeperHardening(unittest.TestCase):
 
     def test_requirements_are_never_pruned_or_softened(self):
         """FD-4AD (HB-28) Do No Harm: lines naming `contracts` / `schemas` / `tests` and exact Google SDK pins are the
-        AI's; a requirements.txt that already names every proven need (fastapi) is returned byte-identical."""
+        AI's; a requirements.txt that already names every proven need (fastapi and its KNOWN-BAD-UPSTREAM
+        opentelemetry-api bound) is returned byte-identical."""
         verifier = SynthesisVerifierAgent("testplan01-a")
         reqs = (
-            "fastapi>=0.110.0\n"
+            "fastapi>=0.110.0\nopentelemetry-api>=1.24.0,!=1.46.0\n"
             "contracts\n"
             "schemas\n"
             "tests\n"
@@ -146,7 +147,7 @@ class TestGatekeeperHardening(unittest.TestCase):
             "apps/api/requirements.txt": reqs,
         }
         out = SynthesisVerifierAgent("api").reconcile_service_requirements(dict(files))
-        self.assertEqual(out["apps/api/requirements.txt"], reqs + "\nPyYAML>=6.0.1\n")
+        self.assertEqual(out["apps/api/requirements.txt"], reqs + "\nopentelemetry-api>=1.24.0,!=1.46.0\nPyYAML>=6.0.1\n")
         self.assertEqual(out["apps/api/main.py"], files["apps/api/main.py"])
 
     def test_pubsub_topic_disambiguation_prioritizes_inbound_over_dlq(self):
@@ -200,7 +201,7 @@ app = FastAPI()
 app.include_router(router)
 """
         files = {"apps/testplan01-a/main.py": main,
-                 "apps/testplan01-a/requirements.txt": "fastapi>=0.110.0\nuvicorn>=0.28.0\n"}
+                 "apps/testplan01-a/requirements.txt": "fastapi>=0.110.0\nopentelemetry-api>=1.24.0,!=1.46.0\nuvicorn>=0.28.0\n"}
         cured, passed, errors = verifier.verify_and_cure(files, product_id="testplan01-a")
         self.assertFalse(passed)
         self.assertIn("try_fallback:", cured["apps/testplan01-a/main.py"])
@@ -286,7 +287,7 @@ app.include_router(router)
         files = {
             "apps/testplan03-a/main.py": "from routers.jobs import router\n",
             "apps/testplan03-a/routers/jobs.py": "from google.cloud import compute_v1\nclient = compute_v1.InstancesClient()\n",
-            "apps/testplan03-a/requirements.txt": "fastapi>=0.110.0\nuvicorn[standard]>=0.28.0\n",
+            "apps/testplan03-a/requirements.txt": "fastapi>=0.110.0\nopentelemetry-api>=1.24.0,!=1.46.0\nuvicorn[standard]>=0.28.0\n",
             "requirements.txt": "fastapi>=0.110.0\n",
         }
         cured_files = verifier.reconcile_service_requirements(dict(files))
@@ -301,7 +302,7 @@ app.include_router(router)
             append_missing_requirements as validate_and_heal_python_requirements)
         files = {
             "apps/testplan03-a/main.py": "print('hello')\n",
-            "apps/testplan03-a/requirements.txt": "fastapi>=0.110.0\n",
+            "apps/testplan03-a/requirements.txt": "fastapi>=0.110.0\nopentelemetry-api>=1.24.0,!=1.46.0\n",
             "requirements.txt": "fastapi>=0.110.0\ngoogle-cloud-compute>=1.18.0\n",
         }
         healed, actions = validate_and_heal_python_requirements(dict(files))
