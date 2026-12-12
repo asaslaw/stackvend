@@ -7,6 +7,7 @@ bundles, Express, .tf.json); the hand-off on the existing compute-intent record 
 guards before any LLM call; the HB-05 seam (`include_siblings`) in both copies (terraform_engine + verifier twin);
 V-T3 (compute declared by the LLM). Every legacy path keeps its behavior (negative tests). Hermetic."""
 import hermetic_guard  # noqa: F401  (first import)
+from platform_settings_defaults import default_platform_settings  # noqa: F401,E402  (P8-FD198: autouse fixture)
 
 import json
 import os

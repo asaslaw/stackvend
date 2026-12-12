@@ -269,3 +269,27 @@ def pytest_runtest_protocol(item, nextitem):
         _rollback(_active["before"])
         _env_restore(_active["env"])
         _active["nodeid"] = _active["before"] = _active["env"] = None
+
+
+# ---------------------------------------------------------------------------
+# P8-FD198: every test starts with a clean platform-settings reader.
+#
+# shared/settings.py keeps process-wide state: a good value for 60 s and the last failed read for 5 s. A test that
+# makes a read fail (e.g. by patching firestore.Client to raise) left that failure for the next tests of the same
+# file, so whether a later unfaked read built a (blocked, counted) real client depended on the wall clock. Each
+# test now starts from no cached value and no remembered failure: its reads behave as when it runs alone, and the
+# Firestore ratchet count is the same in every run. Only the 8 tracked copies of settings.py are reset, matched by
+# real path after a cheap attribute filter (a realpath of every sys.modules entry would cost ~25 ms per test).
+# A test that needs settings values imports tests/platform_settings_defaults.py or patches get_platform_settings;
+# both apply after this fixture (module fixtures and the test body run later).
+# Limit (P8-FD198 code review L1): only copies present in sys.modules are reset. tests/test_ipam.py and
+# tests/test_flexible_folders.py replace sys.modules['shared.settings'] at import; the replaced copy stays reachable
+# (schemas, the shared package attribute) but is no longer reset. Neither was dirty at any test's setup (review probe).
+# ---------------------------------------------------------------------------
+from settings_reader_reset import reset_settings_readers  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _fd198_fresh_settings_reader():
+    reset_settings_readers()
+    yield

@@ -71,6 +71,7 @@ DEFAULT_DEDUP_COOLDOWN_SECONDS = 3600
 DEFAULT_OPEN_REQUEST_TTL_SECONDS = 86400
 HOST_NUMBER_RETRY_SECONDS = 300
 SPEC_TEXT_TRACE_LIMIT = 8000
+RCA_TRACE_LIMIT_CHARS = 8000
 
 CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 
@@ -492,11 +493,22 @@ class LogSRESentinel:
         """
         repo_path = affected_repository if affected_repository is not None else clf.PLATFORM_SOURCE_DIRS.get(service_name, "")
 
-        file_matches = re.findall(r'File "([^"]+)", line \d+', stack_trace)
+        rca_text = stack_trace
+        rca_truncated = False
+        if len(stack_trace) > RCA_TRACE_LIMIT_CHARS:
+            tail = stack_trace[-RCA_TRACE_LIMIT_CHARS:]
+            if stack_trace[-RCA_TRACE_LIMIT_CHARS - 1] == "\n":
+                rca_text = tail
+            else:
+                newline_idx = tail.find("\n")
+                rca_text = tail[newline_idx + 1:] if (newline_idx != -1 and newline_idx + 1 < len(tail)) else tail
+            rca_truncated = True
+
+        file_matches = re.findall(r'File "([^"]+)", line \d+', rca_text)
         failing_file = file_matches[-1] if file_matches else ""
         clean_file = failing_file.split("/")[-1] if failing_file else ""
 
-        exc_match = re.search(r'([A-Za-z]+Error|Exception|KeyError|ValueError|HTTPException): (.+)', stack_trace)
+        exc_match = re.search(r'([A-Za-z]+Error|Exception|KeyError|ValueError|HTTPException): (.+)', rca_text)
         exception_type = exc_match.group(1) if exc_match else "RuntimeError"
         exception_detail = exc_match.group(2) if exc_match else error_msg
 
@@ -504,7 +516,7 @@ class LogSRESentinel:
         root_cause = f"Unhandled {exception_type} in {location}: {exception_detail}"
         severity = "CRITICAL" if (log_severity or "").upper() in {"CRITICAL", "ALERT", "EMERGENCY"} else "HIGH"
 
-        return {
+        result: Dict[str, Any] = {
             "service_name": service_name,
             "affected_repository": repo_path,
             "failing_file": failing_file,
@@ -513,6 +525,9 @@ class LogSRESentinel:
             "severity": severity,
             "recommended_action": f"Patch {location} to handle {exception_type} gracefully and add pytest regression test.",
         }
+        if rca_truncated:
+            result["rca_trace_truncated"] = True
+        return result
 
     # ------------------------------------------------------------------------------------------------------------
     # Dispatch rules

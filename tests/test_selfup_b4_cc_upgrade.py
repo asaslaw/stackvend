@@ -1394,3 +1394,108 @@ def test_dashboard_shows_the_cc_check():
         html = f.read()
     assert "upgrades.upgrade.current.terraform_ready_cc" in html
     assert "data-upgrade-cc-ready" in html
+
+
+# ================================================================================================ pending build link
+def test_pending_build_url_pinned_format(env):
+    rid = "0123456789abcdef0123456789abcdef"
+    expected = (f"https://console.cloud.google.com/cloud-build/builds;region={REGION}"
+                f"?project={PROJ}&query=substitutions._REQUEST_ID%3D%22{rid}%22")
+    got = pu._request_build_url(rid)
+    assert got == expected
+    assert "%22" in got and "%3D" in got and " " not in got and "+" not in got
+
+
+@pytest.mark.parametrize("bad_id", [
+    "", "A" * 32, "a" * 31, "a" * 33, '"' + "a" * 31, "&" + "a" * 31, "#" + "a" * 31, "a" * 31 + "\n", None, 123,
+])
+def test_pending_build_url_rejects_invalid_request_ids(env, bad_id):
+    assert pu._request_build_url(bad_id) == ""
+
+
+def test_pending_build_url_only_in_waiting_for_build(env, monkeypatch):
+    r = start()
+    rid = r.json()["request_id"]
+    expected = pu._request_build_url(rid)
+    assert expected and r.json()["cloud_build_pending_url"] == expected
+    assert client().get("/api/settings/platform-upgrade").json()["current"]["cloud_build_pending_url"] == expected
+
+    # Approval off still uses WAITING_FOR_BUILD until step 0 claims the request
+    monkeypatch.setenv(pu.APPROVAL_ENV, "false")
+    cur_off = client().get("/api/settings/platform-upgrade").json()["current"]
+    assert cur_off["status"] == "WAITING_FOR_BUILD" and cur_off["cloud_build_pending_url"] == expected
+    monkeypatch.delenv(pu.APPROVAL_ENV, raising=False)
+
+    # Every progress status clears cloud_build_pending_url
+    for status in ("RUNNING", "SUCCEEDED", "ROLLED_BACK", "PARTIAL", "FAILED_BUILDING", "FAILED_CHECKING",
+                   "FAILED_DEPLOYING", "REFUSED_SIGNATURE_INVALID"):
+        env["db"].put(f"platform_upgrades_progress/{rid}", progress(rid, status=status, stage="DONE"))
+        view = pu.request_view(rid, env["guard"].doc(f"platform_upgrades/{rid}"),
+                               env["db"].doc(f"platform_upgrades_progress/{rid}"), "ACTIVE", True)
+        assert view["cloud_build_pending_url"] == "", status
+
+    # Stale lease and terminal request states without progress have no pending URL
+    assert pu.request_view(rid, {"status": "REQUESTED"}, None, "STALE", True)["cloud_build_pending_url"] == ""
+    assert pu.request_view(rid, {"status": "REQUESTED"}, None, None, False)["cloud_build_pending_url"] == ""
+    assert pu.request_view(rid, {"status": "NOT_SENT"}, None, None, False)["cloud_build_pending_url"] == ""
+    assert pu.request_view(rid, {"status": "CANCELLED"}, None, None, False)["cloud_build_pending_url"] == ""
+
+    # Retry and Roll back also emit cloud_build_pending_url while WAITING_FOR_BUILD
+    up = finished_partial(env)
+    monkeypatch.setattr(pu, "clock", lambda: NOW + 100)
+    rb = follow(f"/api/settings/platform-upgrade/{up}/rollback", key="rb-pending-url-00001")
+    assert rb.status_code == 202
+    assert rb.json()["cloud_build_pending_url"] == pu._request_build_url(rb.json()["request_id"])
+    env["db"].put(f"platform_upgrades_progress/{rb.json()['request_id']}",
+                  {**progress(rb.json()["request_id"], "FAILED_ROLLING_BACK", "ROLLING_BACK"), "kind": "ROLLBACK"})
+    client().get("/api/settings/platform-upgrade")
+    rt = follow(f"/api/settings/platform-upgrade/{up}/retry", key="rt-pending-url-00001")
+    assert rt.status_code == 202
+    assert rt.json()["cloud_build_pending_url"] == pu._request_build_url(rt.json()["request_id"])
+
+
+def test_pending_build_url_empty_when_upgrader_not_installed(env, monkeypatch):
+    rid = started(env)
+    monkeypatch.delenv(pu.TOPIC_ENV, raising=False)
+    body = client().get("/api/settings/platform-upgrade").json()
+    assert body["installed"] is False and body["current"] is None and body["cloud_build_history_url"] == ""
+    assert pu.request_view(rid, {"status": "REQUESTED"}, None, "ACTIVE", True)["cloud_build_pending_url"] == ""
+
+
+def test_dashboard_pending_build_link_and_approval_text():
+    with open(os.path.join(CC_DIR, "templates", "dashboard.html"), encoding="utf-8") as f:
+        html = f.read()
+    assert "Open this request's build ↗" in html
+    assert 'safeUrl(upgrades.upgrade?.current?.cloud_build_pending_url)' in html
+    assert html.index("Open this request's build ↗") < html.index("Cloud Build ▸ History ↗")
+    for line in html.splitlines():
+        if "Open this request's build ↗" in line:
+            assert 'target="_blank"' in line and 'rel="noopener noreferrer"' in line
+            assert "WAITING_FOR_BUILD" in line and "cloud_build_pending_url" in line
+            assert "approval_required" not in line
+            break
+    else:
+        raise AssertionError("pending build link line not found")
+
+    p1_plain = ("Approve only a request you made yourself, or one whose requester (named on this card) confirms it "
+                "to you outside StackVend, made in the last 60 minutes by pressing Update StackVend, Retry or "
+                "Roll back services. The console cannot show what this build installs. If no one you trust started "
+                "it, reject it and check Settings ▸ Upgrades ▸ Release source.")
+    p2_plain = ("In the console, the build's trigger must be stackvend-platform-upgrade and its state Awaiting "
+                "approval. The build's _REQUEST_ID substitution must equal the request id shown on this card. "
+                "If more than one build shows, approve only one.")
+    for plain in (p1_plain, p2_plain):
+        matches = [line for line in html.splitlines() if plain in line]
+        assert len(matches) == 1 and 'x-show="upgrades.upgrade.approval_required"' in matches[0], plain
+
+    p1_md = ("Approve only a request you made yourself, or one whose requester (named on this card) confirms it "
+             "to you outside StackVend, made in the last 60 minutes by pressing **Update StackVend**, **Retry** or "
+             "**Roll back services**. The console cannot show what this build installs. If no one you trust started "
+             "it, reject it and check Settings ▸ Upgrades ▸ Release source.")
+    p2_md = ("In the console, the build's trigger must be `stackvend-platform-upgrade` and its state Awaiting "
+             "approval. The build's `_REQUEST_ID` substitution must equal the request id shown on this card. "
+             "If more than one build shows, approve only one.")
+    for rel_path in ("documentation/settings-reference.md", "documentation/known-limitations.md", "README.md"):
+        doc_text = open(os.path.join(BASE_DIR, rel_path), encoding="utf-8").read()
+        assert "Open this request's build ↗" in doc_text, rel_path
+        assert p1_md in doc_text and p2_md in doc_text, rel_path

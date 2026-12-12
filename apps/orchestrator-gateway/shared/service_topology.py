@@ -49,7 +49,8 @@ __all__ = [
     "TOPOLOGY_RECORD_SCHEMA", "render_topology_contract", "service_label", "TOPOLOGY_JSON_PATH",
     "topology_from_record", "render_topology_json", "topology_owned_tree", "VmSpec", "WORKER_RESOURCE_ACCESS",
     "MACHINE_TYPE_PATTERN", "worker_short_name", "FOUNDATION_PROVIDED", "CATALOG_NOTES", "MODULE_ONLY_ATTRIBUTES",
-    "TYPED_IMPLIED_ATTRIBUTES", "MODULE_ONLY_ATTRIBUTE_NOTES", "PushEdge", "PUSH_PATH_PATTERN", "push_path_ok",
+    "TYPED_IMPLIED_ATTRIBUTES", "MODULE_ONLY_ATTRIBUTE_NOTES", "MODULE_ONLY_ATTRIBUTE_NOTES_GCE_WORKER",
+    "ATTRIBUTE_VALUE_NOTES", "EDGE_VALUE_NOTES", "PushEdge", "PUSH_PATH_PATTERN", "push_path_ok",
     "PUSH_TOPIC_TYPE", "PUSH_CALLEE_KIND", "PUSH_CONTRACT_LINE",
     "SECRET_RESOURCE_TYPE", "INITIAL_VALUE_RANDOM", "INITIAL_VALUE_OPERATOR", "INITIAL_VALUES", "INITIAL_VALUE_TYPES",
     "SECRET_CONTRACT_LINE", "GENERATED_SECRET_LENGTH", "GENERATED_SECRET_ATTRIBUTES", "DATABASE_PASSWORD_TYPES",
@@ -255,6 +256,135 @@ MODULE_ONLY_ATTRIBUTE_NOTES: Mapping[Tuple[str, str], str] = {
         "module's database (its `database_name`, `app_db` unless the infrastructure sets another) (never a "
         "password literal or a default)",
 }
+# Exact second text for gce-worker (no PROJECT_ID env is set on gce-worker; reads project id from metadata server).
+MODULE_ONLY_ATTRIBUTE_NOTES_GCE_WORKER: Mapping[Tuple[str, str], str] = {
+    ("google_alloydb_instance", "password_secret_id"):
+        "the Secret Manager secret id (read the project id from metadata computeMetadata/v1/project/project-id) of "
+        "the password of the AlloyDB user `postgres`; read its `latest` version with the Secret Manager API and sign "
+        "in as `postgres` with it",
+    ("google_sql_database_instance", "password_secret_id"):
+        "the Secret Manager secret id (read the project id from metadata computeMetadata/v1/project/project-id) of "
+        "the password of the Cloud SQL database user that the realizing database-cloudsql module creates (its "
+        "`db_user`, `app_user` unless the infrastructure sets another); read its `latest` version with the Secret "
+        "Manager API and sign in as that user with it to the module's database (its `database_name`, `app_db` unless "
+        "the infrastructure sets another) (never a password literal or a default)",
+}
+# Exact env value-form contract for every non-module-only (type, attribute) in BOOTSTRAP_CATALOG:
+# (language-neutral value form, optional Python builder clause). Together with MODULE_ONLY_ATTRIBUTE_NOTES this covers
+# BOOTSTRAP_CATALOG disjointly (enforced by tests).
+# Provider `id` formats confirmed against pinned hashicorp/google 6.35.0 Attributes Reference & Import docs:
+# - google_pubsub_topic.id: projects/{{project}}/topics/{{name}}
+# - google_secret_manager_secret.id: projects/{{project}}/secrets/{{secret_id}}
+# - google_vertex_ai_endpoint.id: projects/{{project}}/locations/{{location}}/endpoints/{{name}}
+ATTRIBUTE_VALUE_NOTES: Mapping[Tuple[str, str], Tuple[str, Optional[str]]] = {
+    ("google_storage_bucket", "name"): (
+        "the Cloud Storage bucket's short id (plain bucket name, e.g. `uploads`), not a `gs://` URI or resource name; "
+        "use it as is",
+        None,
+    ),
+    ("google_pubsub_topic", "name"): (
+        "the topic's short id (e.g. `orders`), not its resource name `projects/<project>/topics/<id>`, which Pub/Sub "
+        "publish calls need",
+        "build it with `pubsub_v1.PublisherClient.topic_path(PROJECT_ID, value)`",
+    ),
+    ("google_pubsub_topic", "id"): (
+        "the topic's full resource name `projects/<project>/topics/<id>`, not its short id; pass it as is to Pub/Sub "
+        "publish calls without wrapping it",
+        None,
+    ),
+    ("google_pubsub_subscription", "name"): (
+        "the subscription's short id (e.g. `orders-sub`), not its resource name "
+        "`projects/<project>/subscriptions/<id>`, which Pub/Sub subscribe and pull calls need",
+        "build it with `pubsub_v1.SubscriberClient.subscription_path(PROJECT_ID, value)`",
+    ),
+    ("google_secret_manager_secret", "secret_id"): (
+        "the Secret Manager secret's short id (e.g. `api-key`), not its resource name "
+        "`projects/<project>/secrets/<id>` or version path `projects/<project>/secrets/<id>/versions/latest`",
+        "build the version path with `secretmanager.SecretManagerServiceClient.secret_version_path(PROJECT_ID, value, "
+        "'latest')`",
+    ),
+    ("google_secret_manager_secret", "id"): (
+        "the Secret Manager secret's full resource name `projects/<project>/secrets/<id>`, not its short id; append "
+        "`/versions/latest` to access the latest version",
+        None,
+    ),
+    ("google_redis_instance", "host"): (
+        "the Redis instance's IP address (not a URI or resource name); use it as is",
+        None,
+    ),
+    ("google_redis_instance", "port"): (
+        "the Redis instance's TCP port number as text (not a URI or resource name); use it as is",
+        None,
+    ),
+    ("google_sql_database_instance", "connection_name"): (
+        "the Cloud SQL instance connection name `project:region:instance` (not a host or resource name); pass it as "
+        "is to the Cloud SQL connector",
+        None,
+    ),
+    ("google_sql_database_instance", "private_ip_address"): (
+        "the Cloud SQL instance's private IP address (not a connection name or resource name); use it as is",
+        None,
+    ),
+    ("google_firestore_database", "name"): (
+        "the Firestore database's short id (e.g. `(default)`), not a resource name "
+        "`projects/<project>/databases/<id>`; use it as is",
+        None,
+    ),
+    ("google_bigquery_dataset", "dataset_id"): (
+        "the BigQuery dataset's short id (e.g. `analytics`), not a `project.dataset` reference or resource name; "
+        "table references need `<project>.<dataset_id>.<table>`",
+        "build table references with `PROJECT_ID` as `<PROJECT_ID>.<value>.<table>`",
+    ),
+    ("google_alloydb_instance", "ip_address"): (
+        "the AlloyDB instance's private IP address (not a URI or resource name); use it as is",
+        None,
+    ),
+    ("google_vertex_ai_endpoint", "id"): (
+        "the Vertex AI endpoint's full resource name `projects/<project>/locations/<location>/endpoints/<id>`, not "
+        "its short id; use it as is",
+        None,
+    ),
+    ("google_vertex_ai_endpoint", "name"): (
+        "the Vertex AI endpoint's short id, not its resource name `projects/<project>/locations/<location>/endpoints/<id>`",
+        "build `projects/<PROJECT_ID>/locations/<region>/endpoints/<value>` using `PROJECT_ID` and the region from "
+        "the last segment of metadata `computeMetadata/v1/instance/region` (`projects/<number>/regions/<region>`)",
+    ),
+    ("google_bigtable_instance", "name"): (
+        "the Bigtable instance's short id (not its resource name `projects/<project>/instances/<id>`); use it as is",
+        None,
+    ),
+}
+# Exact value-form notes for edge env keys, keyed by every callee_outputs suffix in CAPABILITIES.
+EDGE_VALUE_NOTES: Mapping[str, Tuple[str, Optional[str]]] = {
+    "TOPIC": ATTRIBUTE_VALUE_NOTES[("google_pubsub_topic", "name")],
+    "URL": ("the callee service's full `https://` URL (not a short id or host name); use it as is", None),
+    "AUDIENCE": (
+        "the callee service's full `https://` URL used as the OIDC ID-token audience; use it as is",
+        None,
+    ),
+    "INSTANCE_TEMPLATE": (
+        "the gce-worker instance template's full self link; pass it as `sourceInstanceTemplate` to Compute Engine "
+        "`instances.insert`",
+        None,
+    ),
+    "ZONE": ("the Compute Engine zone name (e.g. `us-central1-a`) for `instances.insert`", None),
+    "NAME_PREFIX": ("the required prefix for every VM instance name passed to `instances.insert`", None),
+}
+
+
+def _format_value_note(form: str, builder: Optional[str], kind: str, *,
+                       key_type: Optional[Tuple[str, str]] = None) -> str:
+    """Kind-aware wording for one env value note (cloudrun/event-worker use PROJECT_ID + client helpers;
+    gce-worker derives project/region from metadata server)."""
+    if builder is None:
+        return form
+    if kind == "gce-worker":
+        if key_type == ("google_vertex_ai_endpoint", "name"):
+            return (f"{form}; read `<project>` from the metadata server (`computeMetadata/v1/project/project-id`) "
+                    "and derive `<location>` from metadata `computeMetadata/v1/instance/zone`")
+        return f"{form}; read `<project>` from the metadata server (`computeMetadata/v1/project/project-id`)"
+    return f"{form}; {builder}"
+
 # TI-5-R2: one exact usage note per catalog type the architect could confuse with something else (rendered into the
 # topology contract next to the type; types without a note render exactly as before).
 CATALOG_NOTES: Mapping[str, str] = {
@@ -677,6 +807,48 @@ class ValidatedTopology:
         that have a note (the typed-path developer contract states what the key holds)."""
         return {k: MODULE_ONLY_ATTRIBUTE_NOTES[ta] for k, ta in self.typed_only_bindings(service).items()
                 if ta in MODULE_ONLY_ATTRIBUTE_NOTES}
+
+    def _value_note_entries(self, service: str, typed: bool = False) -> Dict[str, Tuple[str, bool]]:
+        """{env key: (kind-aware value note, has_builder)} for the exact keys the developer contract lists on `service`."""
+        kind = self.kind(service)
+        if kind is None or not CAPABILITIES[kind].accepts_env_vars:
+            return {}
+        out: Dict[str, Tuple[str, bool]] = {}
+        for e in self.intent.edges:
+            if e.caller != service:
+                continue
+            base = e.env_key_base or env_base(e.callee)
+            for suffix, _ in CAPABILITIES[self.kind(e.callee) or ""].callee_outputs:
+                form, builder = EDGE_VALUE_NOTES[suffix]
+                out[f"{base}_{suffix}"] = (_format_value_note(form, builder, kind), builder is not None)
+        for r in self.intent.resources:
+            default_attr = BOOTSTRAP_CATALOG[r.type][0][0]
+            mod_only = MODULE_ONLY_ATTRIBUTES.get(r.type, ())
+            for c in r.consumers:
+                if c.service != service:
+                    continue
+                attr = c.attribute or default_attr
+                if attr in mod_only:
+                    continue
+                form, builder = ATTRIBUTE_VALUE_NOTES[(r.type, attr)]
+                out[c.env_key] = (
+                    _format_value_note(form, builder, kind, key_type=(r.type, attr)),
+                    builder is not None,
+                )
+        if typed:
+            table = MODULE_ONLY_ATTRIBUTE_NOTES_GCE_WORKER if kind == "gce-worker" else MODULE_ONLY_ATTRIBUTE_NOTES
+            for key, ta in self.typed_only_bindings(service).items():
+                if ta in table:
+                    out[key] = (table[ta], False)
+        return dict(sorted(out.items()))
+
+    def value_notes(self, service: str, typed: bool = False) -> Dict[str, str]:
+        """{env key: kind-aware value note} for every env key listed for `service` (`env_for` + optional typed keys)."""
+        return {k: note for k, (note, _) in self._value_note_entries(service, typed=typed).items()}
+
+    def has_value_note_builder(self, service: str, typed: bool = False) -> bool:
+        """True when any env key on `service` carries a non-None builder clause."""
+        return any(has_b for _, has_b in self._value_note_entries(service, typed=typed).values())
 
     def typed_only_env_keys(self, service: str) -> Tuple[str, ...]:
         """TI-5-R2 P3: the env keys on `service` whose binding reads a MODULE_ONLY_ATTRIBUTES attribute (the architect's

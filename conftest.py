@@ -103,7 +103,7 @@ def _patch(module):
             return real_init(self, *args, **kwargs)
         where = "".join(traceback.format_stack(limit=12)[:-1])
         ATTEMPTS.append(where)
-        hermetic_guard.record("firestore", "google.cloud.firestore Client", stack=False)
+        hermetic_guard.record("firestore", "google.cloud.firestore Client", stack_text=where)  # P8-FD198
         raise RealFirestoreClientBlocked(
             "FD-08 guard: blocked construction of a real google.cloud.firestore Client under pytest. Inject a fake db "
             "or mock.patch the client (see tests/cc_identity_harness.py).")
@@ -268,6 +268,57 @@ def _file_of(nodeid):
     return nodeid.split("::", 1)[0]
 
 
+_RATCHET_MAX_STACKS = 3
+
+
+def _firestore_counts(records):
+    """Blocked Firestore constructions per test file under tests/ (apps/ is strict per FD-08)."""
+    counts = {}
+    for r in records:
+        if r["kind"] == "firestore":
+            f = _file_of(r["nodeid"])
+            if f.startswith("tests/"):
+                counts[f] = counts.get(f, 0) + 1
+    return counts
+
+
+def _stack_call_site(stack):
+    """The innermost frame of a stored stack outside installed packages: the repository line that built the client
+    (one per distinct site). The innermost frame overall is the client library's own constructor, the same for every
+    attempt, so it is skipped; the venv lives inside the repository, so the filter is on the package directory."""
+    frames = [ln.strip() for ln in str(stack).splitlines() if ln.startswith('  File "')]
+    own = [f for f in frames if "site-packages" not in f and "dist-packages" not in f]
+    return (own or frames)[-1] if frames else ""
+
+
+def _firestore_ratchet_problems(records, allowance):
+    """P8-FD198: one problem per tests/ file over its FIRESTORE_ALLOWANCE, naming every attempt's nodeid (with a
+    count) and up to _RATCHET_MAX_STACKS stored stacks, one per distinct call site."""
+    problems = []
+    for f, n in sorted(_firestore_counts(records).items()):
+        if n <= allowance.get(f, 0):
+            continue
+        recs = [r for r in records if r["kind"] == "firestore" and _file_of(r["nodeid"]) == f]
+        per_node = {}
+        for r in recs:
+            per_node[r["nodeid"]] = per_node.get(r["nodeid"], 0) + 1
+        stacks, sites = {}, set()
+        for r in recs:
+            site = _stack_call_site(r.get("stack", ""))
+            sites.add(site)
+            if site not in stacks and len(stacks) < _RATCHET_MAX_STACKS:
+                stacks[site] = r.get("stack", "") or "(no stack recorded)"
+        lines = [f"Firestore ratchet: {f} attempted {n} real Firestore client(s), allowance {allowance.get(f, 0)} "
+                 "(tests/hermetic_known_leaks.py FIRESTORE_ALLOWANCE). Inject a fake db instead.",
+                 "  attempts by test: " + ", ".join(f"{nid} x{c}" for nid, c in per_node.items())]
+        for stack in stacks.values():
+            lines.append("  stack:\n" + stack.rstrip())
+        if len(sites) > len(stacks):
+            lines.append(f"  +{len(sites) - len(stacks)} more distinct call site(s) not shown")
+        problems.append("\n".join(lines))
+    return problems
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_sessionfinish(session, exitstatus):
     st = hermetic_guard.state()
@@ -286,18 +337,8 @@ def pytest_sessionfinish(session, exitstatus):
             _SESSION_PROBLEMS.append(f"KNOWN_LEAKS entry is stale (ran without leaking): delete {nodeid} "
                                      "from tests/hermetic_known_leaks.py")
     # 3. Firestore ratchet (tests/ only; apps/ is strict per FD-08)
-    counts = {}
-    for r in st.records:
-        if r["kind"] == "firestore":
-            f = _file_of(r["nodeid"])
-            if f.startswith("tests/"):
-                counts[f] = counts.get(f, 0) + 1
-    allowance = hermetic_known_leaks.FIRESTORE_ALLOWANCE
-    for f, n in sorted(counts.items()):
-        if n > allowance.get(f, 0):
-            _SESSION_PROBLEMS.append(f"Firestore ratchet: {f} attempted {n} real Firestore client(s), allowance "
-                                     f"{allowance.get(f, 0)} (tests/hermetic_known_leaks.py FIRESTORE_ALLOWANCE). "
-                                     "Inject a fake db instead.")
+    counts = _firestore_counts(st.records)
+    _SESSION_PROBLEMS.extend(_firestore_ratchet_problems(st.records, hermetic_known_leaks.FIRESTORE_ALLOWANCE))
     session.config.stash[_STATS_KEY] = {
         "firestore": sum(counts.values()), "firestore_by_file": counts,
         "known_leaks_seen": sorted(_SEEN_LEAKS),

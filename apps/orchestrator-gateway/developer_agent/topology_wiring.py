@@ -21,7 +21,7 @@ import json
 import posixpath
 import re
 import sys
-from typing import TYPE_CHECKING, Any, Dict, FrozenSet, List, Mapping, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Tuple
 
 if TYPE_CHECKING:  # typing only: this module must import wherever terraform_engine does (e.g. the terraform MCP
     from shared.service_topology import ValidatedTopology  # test imports terraform_engine as a top-level module)
@@ -854,9 +854,9 @@ def topology_contract_rule(vt: Optional["ValidatedTopology"], iac_intent: bool =
     its manifest clause is a contract V3c-k8s enforces).
     TI-3: `iac_intent=True` (typed-intent mode only) replaces the two IaC-address lines (declare in custom.tf / do not
     declare the foundation's types) by the intent slots (iac_intent_contract.topology_slot_lines); False = unchanged.
-    SECRET-INITIAL-VERSION (typed-intent mode only): one line per env key bound to a secret whose plan states
-    initial_value (iac_intent_contract.secret_note_lines; none without the field), and `generated_secrets` (the
-    dispatch's IntentRun.generated_secrets; None = no repository) for the slot lines.
+    SECRET-INITIAL-VERSION (typed-intent mode only): merges secret lifecycle sentences onto each secret env key's
+    value-note line (value_note_lines / iac_intent_contract.secret_lifecycle_notes; none without initial_value), and
+    `generated_secrets` (the dispatch's IntentRun.generated_secrets; None = no repository) for the slot lines.
     MANIFEST-PATH-DEFERS-TO-DAG: `manifest_paths` (plan_targets.dag_manifest_paths) names a gke-autopilot service's
     manifests after the architect's plan (gke_manifest_clause); None or a service without one = byte-identical."""
     if vt is None or (len(vt.names) <= 1 and not vt.intent.edges and not vt.intent.resources
@@ -896,13 +896,13 @@ def topology_contract_rule(vt: Optional["ValidatedTopology"], iac_intent: bool =
     lines.append("- Never declare a compute module, a google_cloud_run_v2_service or a google_container_cluster for "
                  "these services: the platform declares them (module \"compute\" and module \"compute_<service>\"). "
                  "Do not add services that are not listed.")
+    lines += value_note_lines(vt, iac_intent=iac_intent)
     if iac_intent:
         try:
-            from .iac_intent_contract import secret_note_lines, topology_slot_lines
+            from .iac_intent_contract import topology_slot_lines
         except ImportError:  # pragma: no cover
-            from developer_agent.iac_intent_contract import secret_note_lines, topology_slot_lines
-        return "\n".join(lines + typed_binding_note_lines(vt) + secret_note_lines(vt)
-                         + topology_slot_lines(vt, generated_secrets=generated_secrets))
+            from developer_agent.iac_intent_contract import topology_slot_lines
+        return "\n".join(lines + topology_slot_lines(vt, generated_secrets=generated_secrets))
     if vt.declared_resources():
         lines.append("- Declare these resources in infra/workload/custom.tf with exactly these addresses: "
                      + ", ".join(f"{t}.{n}" for t, n in vt.declared_resources()) + ".")
@@ -915,6 +915,90 @@ def topology_contract_rule(vt: Optional["ValidatedTopology"], iac_intent: bool =
                      f"declares it, and every environment variable the platform binds for it is {outs}. Where your "
                      f"IaC needs it (e.g. an output), reference {outs}.")
     return "\n".join(lines)
+
+
+VALUE_NOTE_TEST_RULE = (
+    "- Tests that mock a Google client must set this env var to the value form above and assert the argument the "
+    "client receives (e.g. that the publish call receives `projects/<project>/topics/<id>`)."
+)
+
+
+def _is_root_test_path(path: Any) -> bool:
+    try:
+        from .workload_test_layout import is_root_test_path
+    except ImportError:  # pragma: no cover
+        from developer_agent.workload_test_layout import is_root_test_path
+    return is_root_test_path(path)
+
+
+def value_note_lines(vt: Optional["ValidatedTopology"], *, iac_intent: bool = False,
+                     services: Optional[Iterable[str]] = None) -> List[str]:
+    """One line per bound env key stating the value form, builder, and (on typed secrets) lifecycle."""
+    if vt is None:
+        return []
+    secret_extra: Dict[Tuple[str, str], str] = {}
+    if iac_intent:
+        try:
+            from .iac_intent_contract import secret_lifecycle_notes
+        except ImportError:  # pragma: no cover
+            from developer_agent.iac_intent_contract import secret_lifecycle_notes
+        secret_extra = secret_lifecycle_notes(vt)
+    target = set(services) if services is not None else None
+    lines: List[str] = []
+    for name in vt.names:
+        if target is not None and name not in target:
+            continue
+        for key, note in vt.value_notes(name, typed=iac_intent).items():
+            extra = secret_extra.get((name, key))
+            if extra:
+                lines.append(f"- `{key}` on `{name}` is {note}; {extra}.")
+            else:
+                lines.append(f"- `{key}` on `{name}` is {note}.")
+    return lines
+
+
+def services_for_paths(vt: Optional["ValidatedTopology"], paths: Iterable[Any]) -> Tuple[str, ...]:
+    """Topology service names matched by exact `apps/<service>/...` paths (or root `tests/...` for 1 service)."""
+    if vt is None:
+        return ()
+    known = set(vt.names)
+    solo = vt.names[0] if len(vt.names) == 1 else None
+    matched = set()
+    for p in paths or ():
+        if not isinstance(p, str):
+            continue
+        parts = p.split("/")
+        if any(seg in ("", ".", "..") for seg in parts):
+            continue
+        if len(parts) >= 3 and parts[0] == "apps" and parts[1] in known:
+            matched.add(parts[1])
+        elif solo is not None and _is_root_test_path(p):
+            matched.add(solo)
+    return tuple(n for n in vt.names if n in matched)
+
+
+def value_notes_prompt_block(vt: Optional["ValidatedTopology"], paths: Iterable[Any], *,
+                             iac_intent: bool = False) -> str:
+    """Service-scoped value-notes block (env vars or gce-worker metadata attributes) for code-writing juniors and repair tasks."""
+    svcs = services_for_paths(vt, paths)
+    if not svcs or vt is None:
+        return ""
+    contributing = [s for s in svcs if vt.value_notes(s, typed=iac_intent)]
+    if not contributing:
+        return ""
+    note_lines = value_note_lines(vt, iac_intent=iac_intent, services=contributing)
+    if not note_lines:
+        return ""
+    all_gce_worker = all(vt.kind(s) == "gce-worker" for s in contributing)
+    header = (
+        "INSTANCE METADATA ATTRIBUTE VALUES (platform contract, computeMetadata/v1/instance/attributes/<KEY>):"
+        if all_gce_worker
+        else "ENVIRONMENT VARIABLE VALUES (platform contract):"
+    )
+    out = [header] + note_lines
+    if any(vt.kind(s) != "gce-worker" and vt.has_value_note_builder(s, typed=iac_intent) for s in contributing):
+        out.append(VALUE_NOTE_TEST_RULE)
+    return "\n".join(out)
 
 
 def typed_binding_note_lines(vt: Optional["ValidatedTopology"]) -> List[str]:

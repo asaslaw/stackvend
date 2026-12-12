@@ -467,10 +467,21 @@ def _test_layout_fact(names: Tuple[str, ...], task_dag: Optional[Sequence[Any]])
     return lines
 
 
+def _env_value_facts(topology: Any, iac_mode: str) -> List[str]:
+    """One trusted fact line per bound env key from the committed topology record."""
+    if topology is None:
+        return []
+    typed = (iac_mode == IAC_MODE_GENERATE)
+    return [f"- `{key}` on `{svc}` holds {note}."
+            for svc in topology.names
+            for key, note in topology.value_notes(svc, typed=typed).items()]
+
+
 def platform_facts_text(vcs_provider: Optional[str], iac_mode: str, task_dag: Optional[Sequence[Any]], *,
                         python_runtime_pin: Optional[str] = None, direct_iap_cloud_run: bool = False,
                         platform_handled: Optional[Mapping[str, Any]] = None,
-                        test_layout_services: Any = None, app_admin_count: Optional[int] = None) -> str:
+                        test_layout_services: Any = None, app_admin_count: Optional[int] = None,
+                        topology: Optional[Any] = None) -> str:
     """The adherence judge's PLATFORM FACTS content (trusted: built only from the platform's typed records).
     `python_runtime_pin` (QA-JUDGE-FILE-MAPPING): the platform's pinned Python version, given by the caller only when
     the committed tree holds a platform-pinned `.python-version` (developer_agent.runtime_pin); None = no such line
@@ -483,7 +494,9 @@ def platform_facts_text(vcs_provider: Optional[str], iac_mode: str, task_dag: Op
     service name = the test layout line (`layout_services`); anything else = no such line (byte-identical).
     `app_admin_count` (APP-ADMIN-IAP-CONTRACT): the number of addresses in the committed root's platform-rendered
     `app_admin_emails` default; with `direct_iap_cloud_run` True and a non-negative int, the app administrator line
-    (`_app_admin_fact`) follows the Direct IAP line; None or anything else = no such line (byte-identical)."""
+    (`_app_admin_fact`) follows the Direct IAP line; None or anything else = no such line (byte-identical).
+    `topology`: validated topology record from the commit (`infra/workload/topology.json`); adds one env value-form
+    fact line per bound key; None = no lines (byte-identical)."""
     lines = [f"- {_ci_fact(vcs_provider)}", f"- {_iac_fact(iac_mode)}"]
     layout = layout_services(test_layout_services)
     if layout:
@@ -496,6 +509,7 @@ def platform_facts_text(vcs_provider: Optional[str], iac_mode: str, task_dag: Op
             lines.append(f"- {_app_admin_fact(app_admin_count)}")
     if platform_handled:
         lines += _platform_handled_lines(platform_handled)
+    lines += _env_value_facts(topology, iac_mode)
     applied: List[str] = []
     for task in task_dag or []:
         kinds = task_fact_kinds(task)

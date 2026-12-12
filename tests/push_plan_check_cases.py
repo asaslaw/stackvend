@@ -65,28 +65,28 @@ def digests():
     return out
 
 
-# Pinned with main e7cab11b (before PUSH-PLAN-CHECK): `digests()` run on an export of that commit.
+# Pinned with main e7cab11b (before PUSH-PLAN-CHECK); contract_classic and contract_typed updated for env value-form notes.
 PINNED = {
     'batch_worker': {
         'canonical': 'cf2e1cda4690a3ecf5d6363d3c5473561a768e20710ef40b12b472123a8f6bd1',
-        'contract_classic': '42c9005cf99182b816aae3cfa2dfcb23c485e0985358a924052d616c47aea9e4',
-        'contract_typed': 'c84b87dd155d76102c92833c16b36c79f3d1b13f48aa8587c1a1e69239e942e8',
+        'contract_classic': '1f955ac92adf4d0dd20af6844ddd0fd5efba7659c34badd988a4ef2aeae1345d',
+        'contract_typed': 'ed8d413604b241a1c0e6f4560fc6a8d6ba2f5f94494c9aaebb41a6847f61dd59',
         'sha256': 'cf2e1cda4690a3ecf5d6363d3c5473561a768e20710ef40b12b472123a8f6bd1',
         'slot_lines': '7ddcb1436ee1fbad965f6af7842c95e4aad5e75f64a2bd1f18f065a975428647',
         'topology_json': '4b5fa6a7950acad2a612b90c92e9ed1a703f107a1dc06d64d91c9f39b0d509ab',
     },
     'event_router': {
         'canonical': 'f021ff56d1117840298297dc10dbca8f1613f22a74fa3034746256427f72ca0b',
-        'contract_classic': 'a07c2258ca1ea59fa229adb4d046b9d3195b9fbfa077128c2735e7d5bc740d97',
-        'contract_typed': '405cf139eb21895f590d6cd6b6e243c433dc49adf8a5f4d374b82a5273f8b5b9',
+        'contract_classic': '8a6ba0040377dea0ffc7d2bca94fadcac7ba294272cafb82e6ae2a15cfbc627b',
+        'contract_typed': 'e2e15fbb9ba1cbec9a44836030f35ddc13b70ba13ef490e956a70a02baf0d5fc',
         'sha256': 'f021ff56d1117840298297dc10dbca8f1613f22a74fa3034746256427f72ca0b',
         'slot_lines': '754b0d1365dad068caa02a28834f5149b47c87e091a5c70c82d83a41efe868ff',
         'topology_json': '7fce90a12151f7a3fc297dd08078939a811964b9fbbf4d22bf38d16149295089',
     },
     'multi': {
         'canonical': 'd39c45b604461cb57e47c6939ebaa2812a3ef006b54b086c8a86c6d49c096ea0',
-        'contract_classic': 'd574a4b0c79bc4da57701430a06bbae5f76bbbbd83e556bc8606209b045acd51',
-        'contract_typed': 'fd0502d952881269377b14a9a0f416ea213c593d2d7ead31629c2218d8a037f1',
+        'contract_classic': 'd85b6bd7b157b671d2608d0f10296d3a06fe40d516dbeaa786a0ad49754b2114',
+        'contract_typed': 'aa38fa0c5d49b4a4f4d57f4858abd771505daccc8048132b9f3c97a0ac1b7ce9',
         'sha256': 'd39c45b604461cb57e47c6939ebaa2812a3ef006b54b086c8a86c6d49c096ea0',
         'slot_lines': '670eae334413e66e31e1a6bdd17719be3476bb1e1092e0c03090fbe9fb4fbf47',
         'topology_json': '0003cf54d4b63863ce99fa1fddbaef1699192516bf1b8e79f8cfc11393e8e0f2',

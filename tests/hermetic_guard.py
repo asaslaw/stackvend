@@ -196,13 +196,19 @@ def state():
     return st
 
 
-def record(kind, detail, stack=True):
+def record(kind, detail, stack=True, stack_text=None):
+    """Record a guard event. ``stack_text`` (P8-FD198): a stack the caller already captured, stored as it is (the root
+    conftest's Firestore block passes its own, so the ratchet message can name the code path)."""
     st = state()
+    if stack_text is not None:
+        stack_value = str(stack_text)
+    else:
+        stack_value = "".join(traceback.format_stack(limit=14)[:-2]) if stack else ""
     rec = {
         "kind": kind,
         "detail": str(detail)[:400],
         "nodeid": st.current,
-        "stack": "".join(traceback.format_stack(limit=14)[:-2]) if stack else "",
+        "stack": stack_value,
     }
     st.records.append(rec)
     if st.forward_path and kind in FAIL_KINDS:  # info kinds (adc, firestore) stay local: they feed per-file ratchets

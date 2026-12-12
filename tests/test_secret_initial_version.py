@@ -405,12 +405,13 @@ def test_contract_lines_only_when_the_field_is_set():
     assert "first version" not in absent and "operator adds" not in absent
     assert C.secret_note_lines(vt_of(topo(secret()))) == []
     rnd = topology_contract_rule(vt_of(topo(secret("random"))), iac_intent=True)
-    assert "`ORDER_SIGNING_SECRET` on `service-b` is the Secret Manager secret id of `order_signing_secret`, whose " \
-           "first version the platform creates at deploy: 64 random letters and digits" in rnd
+    assert "`ORDER_SIGNING_SECRET` on `service-b` is the Secret Manager secret's short id" in rnd
+    assert "secret_version_path(PROJECT_ID, value, 'latest')" in rnd
+    assert "the platform creates the first version of `order_signing_secret` at deploy: 64 random letters and digits" in rnd
     assert "realize it with golden module security-secret; the platform creates its first version" in rnd
     assert "a google_secret_manager_secret resource" not in rnd   # only the module renders the version
     op = topology_contract_rule(vt_of(topo(secret("operator"))), iac_intent=True)
-    assert "whose value an operator adds after the deploy" in op and "answer HTTP 503" in op
+    assert "an operator adds the value of `order_signing_secret` after the deploy" in op and "answer HTTP 503" in op
     assert "an operator adds its value: never declare a google_secret_manager_secret_version for it" in op
     assert topology_contract_rule(vt_of(topo(secret("random"))), iac_intent=False) == \
         topology_contract_rule(vt_of(topo(secret())), iac_intent=False)   # classic path: unchanged

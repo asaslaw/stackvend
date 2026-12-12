@@ -30,14 +30,15 @@ try:
     from shared.artifact_ownership import (PLATFORM_RENDERED_FLOOR, USER_OWNED_BASENAMES, WORKLOAD_ROOT,
                                            _is_override_file)
     from shared.diagnostics import Diagnostic, ErrorClass
-    from shared.service_topology import FOUNDATION_PROVIDED, GENERATED_SECRET_LENGTH, MODULE_DIR, MODULE_ONLY_ATTRIBUTES
+    from shared.service_topology import (FOUNDATION_PROVIDED, GENERATED_SECRET_LENGTH, MODULE_DIR,
+                                         MODULE_ONLY_ATTRIBUTES, SECRET_RESOURCE_TYPE)
 except ImportError:  # pragma: no cover - vendored layout
     from ..shared import iac_intent as II  # type: ignore
     from ..shared.artifact_ownership import (PLATFORM_RENDERED_FLOOR, USER_OWNED_BASENAMES,  # type: ignore
                                              WORKLOAD_ROOT, _is_override_file)
     from ..shared.diagnostics import Diagnostic, ErrorClass  # type: ignore
     from ..shared.service_topology import (FOUNDATION_PROVIDED, GENERATED_SECRET_LENGTH, MODULE_DIR,  # type: ignore
-                                           MODULE_ONLY_ATTRIBUTES)
+                                           MODULE_ONLY_ATTRIBUTES, SECRET_RESOURCE_TYPE)
 
 __all__ = ["MODE_OFF", "MODE_GENERATE", "INTENT_PATH", "RENDER_PATH", "FACTS_RENDER_PATH", "IAC_PERSONA",
            "INTENT_MISSING_CODE", "IAC_HCL_NOT_ALLOWED_CODE", "INTENT_REMOVAL_CODES", "IntentRun", "IntentAssembly",
@@ -46,7 +47,8 @@ __all__ = ["MODE_OFF", "MODE_GENERATE", "INTENT_PATH", "RENDER_PATH", "FACTS_REN
            "normalize_intent_files", "intent_entry_addresses", "intent_document_addresses", "is_ai_iac_hcl_path", "iac_hcl_assignments", "LEAD_INTENT_REASK",
            "intent_response_json_schema", "SINGLE_TURN_IAC_LINE", "repair_system_instruction", "intent_path_facts",
            "intent_network_purposes", "psa_range_wanted", "context_facts", "not_wired_types", "not_wired_slots",
-           "NOT_WIRED_YET", "secret_generation", "SECRET_EXISTING_NOT_GENERATED", "secret_note_lines"]
+           "NOT_WIRED_YET", "secret_generation", "SECRET_EXISTING_NOT_GENERATED", "secret_note_lines",
+           "secret_lifecycle_notes"]
 
 logger = logging.getLogger("castor-iac-intent-contract")
 
@@ -378,6 +380,34 @@ def secret_generation(vt: Any, existing_files: Optional[Mapping[str, Any]] = Non
     return frozenset(out), tuple(warnings)
 
 
+def _secret_lifecycle_sentence(logical_name: str, initial_value: str) -> str:
+    if initial_value == "random":
+        return (f"the platform creates the first version of `{logical_name}` at deploy: {GENERATED_SECRET_LENGTH} "
+                "random letters and digits; read its `latest` version as UTF-8 text and use it as the key material "
+                "(derive a fixed-length key from it, e.g. with SHA-256, when an algorithm needs one); never generate "
+                "or store a key yourself")
+    return (f"an operator adds the value of `{logical_name}` after the deploy; until then reading its `latest` "
+            "version fails: answer HTTP 503 with a clear message at that point, never fail at start-up")
+
+
+def secret_lifecycle_notes(vt: Any) -> Dict[Tuple[str, str], str]:
+    """{(service, env_key): sentence} for secrets with `initial_value`, merged onto each value-note line."""
+    if vt is None:
+        return {}
+    values = {k: v for k, v in vt.secret_initial_values().items() if v}
+    notes: Dict[Tuple[str, str], str] = {}
+    for r in vt.intent.resources:
+        if r.type != SECRET_RESOURCE_TYPE:
+            continue
+        value = values.get(r.logical_name)
+        if value is None:
+            continue
+        sentence = _secret_lifecycle_sentence(r.logical_name, value)
+        for c in r.consumers:
+            notes[(c.service, c.env_key)] = sentence
+    return notes
+
+
 def secret_note_lines(vt: Any) -> List[str]:
     """SECRET-INITIAL-VERSION (typed-intent developer contract only): one line per service env key bound to a topology
     secret whose plan states initial_value, saying what the secret will hold. [] without one (contract unchanged)."""
@@ -390,13 +420,14 @@ def secret_note_lines(vt: Any) -> List[str]:
         if value is None:
             continue
         for c in r.consumers:
+            form_label = "resource name" if (c.attribute or "secret_id") == "id" else "secret id"
             if value == "random":
-                note = (f"the Secret Manager secret id of `{r.logical_name}`, whose first version the platform "
+                note = (f"the Secret Manager {form_label} of `{r.logical_name}`, whose first version the platform "
                         f"creates at deploy: {GENERATED_SECRET_LENGTH} random letters and digits. Read its `latest` "
                         "version as UTF-8 text and use it as the key material (derive a fixed-length key from it, "
                         "e.g. with SHA-256, when an algorithm needs one); never generate or store a key yourself")
             else:
-                note = (f"the Secret Manager secret id of `{r.logical_name}`, whose value an operator adds after the "
+                note = (f"the Secret Manager {form_label} of `{r.logical_name}`, whose value an operator adds after the "
                         "deploy. Until then reading its `latest` version fails: answer HTTP 503 with a clear message "
                         "at that point, never fail at start-up")
             lines.append(f"- `{c.env_key}` on `{c.service}` is {note}.")

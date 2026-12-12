@@ -19,6 +19,29 @@ Changes that are not released yet are listed under `## [Unreleased]`, directly a
 
 ## [Unreleased]
 
+## [0.9.1-preview.8] - 2026-12-12
+
+Generated services are now told the form of every value the platform binds to them (a short id or a full resource name), so the code writer no longer has to guess whether a Pub/Sub topic value is a bare id, and the QA judge can flag code that uses the wrong form. The upgrade card links to the build waiting for your approval, and the SRE sentinel bounds the error text it analyses.
+
+**requires apply.sh: no**
+
+**Upgrading:** no platform Terraform change. On `0.9.1-preview.2` to `0.9.1-preview.7`, **Update StackVend** (Settings ▸ Upgrades) installs this release: it rebuilds every service and job from the signed release tag and moves them to the new version. By default an administrator then approves the build in the Google Cloud console (Cloud Build ▸ History) within 60 minutes; approve only the build whose `_REQUEST_ID` substitution matches your request (after this update, the card links to it in Cloud Build ▸ History). New workload runs are refused until the update ends (runs already started continue). Without the button, run `PROJECT_ID=<id> bash scripts/upgrade.sh v0.9.1-preview.8` from the checkout you installed from.
+
+On `0.9.0-preview` or `0.9.1-preview.1` the button cannot install it (`TAG_UNRESOLVED`), and this release needs `0.9.1-preview.2`'s platform Terraform. Follow the **Upgrading** instructions of the `0.9.1-preview.2` section below (start no workload, check the tag, run `upgrade.sh`) with `v0.9.1-preview.8` in place of `v0.9.1-preview.2`; there `PROJECT_ID=<id> bash scripts/upgrade.sh v0.9.1-preview.8` runs `apply.sh apply` and then `deploy-services.sh --all-jobs`. Its Security notes (first-run sign-in client, upstream sync) apply to you too.
+
+### Changed
+
+- **Settings ▸ Upgrades: one-click link to a waiting upgrade build.** While an **Update StackVend**, **Retry** or **Roll back services** request is waiting for its build, the card shows **Open this request's build ↗** above the **Cloud Build ▸ History ↗** link, pre-filtered to that request's `_REQUEST_ID` substitution, and, when the console approval is on, displays the approval guidance.
+
+### Fixed
+
+- **Generated code is told what each bound value holds.** Every environment variable the platform binds to a resource now comes with one line in the developer's contract saying whether the value is a short id or a full resource name, and how to build the other form. Before, the code writer guessed: an event service could pass a bare Pub/Sub topic id to `publish()`, and every valid event then failed with 502. The QA judge sees the same lines, so it can now raise a finding (and a QA repair) for code that uses a value in the wrong form. A committed `topology.json` that does not validate now stops QA as `PLATFORM_DEFECT` (`QA_TOPOLOGY_FACTS_INVALID`) instead of running without these facts. Bound values, keys and Terraform are unchanged. A workload already deployed with a bare topic id keeps failing until its code is generated again (**Full Swarm Rebuild**); **Fast-Path Deploy** and **Redeploy Workload** deploy the same code.
+- The SRE sentinel's root-cause analysis reads at most the last 8,000 characters of a very long error entry.
+
+### Documentation
+
+- Documented `platform_upgrade_approval_required` and `platform_upgrade_trigger_disabled`: what turning the console approval off exposes, what still holds, who can change it and how to set it back.
+
 ## [0.9.1-preview.7] - 2026-12-08
 
 Keeps `opentelemetry-api` 1.46.0 out of every platform service and of generated FastAPI services. That release broke every service built with FastAPI 0.142.0 or later on every request; it was the newest on PyPI from 2026-12-04 17:20 to 21:26 UTC, when 1.46.1 fixed it. Builds after 21:26 UTC work even without this update.
