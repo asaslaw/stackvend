@@ -23,10 +23,10 @@ KNOWN_LEAKS = {
 FIRESTORE_ALLOWANCE = {  # measured 2026-10-12: 48 in total (matches the lane 2 red-team count)
     "tests/test_after_action_report.py": 1,
     "tests/test_approvals.py": 1,
-    "tests/test_callbacks_and_lifecycle.py": 3,
+    "tests/test_callbacks_and_lifecycle.py": 1,  # P8-FD198: 3 -> 1 (settings reads faked; the TerraformService client stays)
     "tests/test_code_generation_acceptance.py": 3,
     "tests/test_developer_swarm.py": 1,
-    "tests/test_dual_architect_consensus.py": 5,
+    "tests/test_dual_architect_consensus.py": 4,  # P8-FD198: 5 -> 4 (settings reads faked)
     "tests/test_dual_architect_ui_telemetry.py": 3,
     "tests/test_golden_modules_catalog_expansion.py": 1,
     "tests/test_opentofu_dual_engine.py": 1,
@@ -36,7 +36,6 @@ FIRESTORE_ALLOWANCE = {  # measured 2026-10-12: 48 in total (matches the lane 2 
     "tests/test_sandbox_workload_lifecycle.py": 3,
     "tests/test_serverless_git_provider.py": 1,
     "tests/test_swarm_ui_telemetry.py": 1,
-    "tests/test_vcs_provider.py": 1,
 }
 
 # NEW tests/test_*.py files that OTHER lanes add on branches not yet merged when lane 2 merges (code red-team

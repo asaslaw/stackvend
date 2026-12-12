@@ -2945,11 +2945,48 @@ def _commit_app_admin_count(head_files: Dict[str, Any]) -> Optional[int]:
     return len(default)
 
 
+def _commit_topology_for_qa(head_files: Mapping[str, Any], *, product_id: str, trace_id: str) -> Optional[Any]:
+    """Read and re-validate committed `infra/workload/topology.json` for QA platform facts; absent = None (legacy);
+    present but unparseable / invalid = PlatformDefectError."""
+    from shared.service_topology import TOPOLOGY_JSON_PATH, topology_from_record
+
+    if TOPOLOGY_JSON_PATH not in head_files:
+        return None
+    raw = head_files[TOPOLOGY_JSON_PATH]
+    details = {"product_id": product_id, "trace_id": trace_id, "path": TOPOLOGY_JSON_PATH}
+    if not isinstance(raw, str):
+        raise PlatformDefectError(
+            f"committed {TOPOLOGY_JSON_PATH} for '{product_id}' is {type(raw).__name__}, not JSON text",
+            reason="QA_TOPOLOGY_FACTS_INVALID", stage="qa", details=details,
+        )
+    try:
+        record = json.loads(raw)
+    except Exception as e:  # noqa: BLE001 - malformed committed topology is a platform defect
+        raise PlatformDefectError(
+            f"committed {TOPOLOGY_JSON_PATH} for '{product_id}' is not valid JSON: {type(e).__name__}: {e}",
+            reason="QA_TOPOLOGY_FACTS_INVALID", stage="qa", details=details,
+        ) from e
+    try:
+        vt, diags = topology_from_record(record, product_id=product_id, file=TOPOLOGY_JSON_PATH, source="qa")
+    except Exception as e:  # noqa: BLE001 - malformed committed topology is a platform defect
+        raise PlatformDefectError(
+            f"committed {TOPOLOGY_JSON_PATH} for '{product_id}' failed topology load: {type(e).__name__}: {e}",
+            reason="QA_TOPOLOGY_FACTS_INVALID", stage="qa", details=details,
+        ) from e
+    if vt is None:
+        codes = "; ".join(sorted({d.code for d in diags if d.severity == "error"})) or "invalid topology"
+        raise PlatformDefectError(
+            f"committed {TOPOLOGY_JSON_PATH} for '{product_id}' failed validation: {codes}",
+            reason="QA_TOPOLOGY_FACTS_INVALID", stage="qa", details=details,
+        )
+    return vt
+
+
 def _stage_two(req: QAVerifyRequest, tree: Any, base_files: Dict[str, Any], backend: Any, evidence_db: Any,
                outcome: Any, deadline: float, *, tests_passed: bool,
                base_branch: str = "main") -> Tuple[Any, Any, Any, Dict[str, Any]]:
     """The Stage 2 dual-lens audit of the committed `tree`: (security result, adherence result, composite report,
-    pipeline context). Raises GateUnavailableError / LensUnavailableError. `tests_passed` False
+    pipeline context). Raises GateUnavailableError / LensUnavailableError / PlatformDefectError. `tests_passed` False
     (QA-STAGE2-ON-TEST-FAIL): the same audit of a build whose sandbox tests failed; only the deterministic report
     (which feeds the composite verdict, not the judges' prompts) says so."""
     ctx = _fetch_pipeline_context_for_qa(req.product_id, req.trace_id, evidence_db, req.task_dag)
@@ -3014,6 +3051,7 @@ def _stage_two(req: QAVerifyRequest, tree: Any, base_files: Dict[str, Any], back
                          for t in (ctx["task_dag"] or [])))
     # SECURITY-LENS-PLATFORM-FACTS (owner 11-13): ONE facts object for every lens (the coordinator refuses to run
     # without it and gives the same object to each lens).
+    commit_topology = _commit_topology_for_qa(tree.files_text, product_id=req.product_id, trace_id=req.trace_id)
     facts = build_platform_facts(
         vcs_kind if vcs_kind in vcs_ledger.PROVIDERS else None,
         IAC_MODE_GENERATE if is_intent_tree(tree.files_text) else IAC_MODE_OFF,
@@ -3024,7 +3062,8 @@ def _stage_two(req: QAVerifyRequest, tree: Any, base_files: Dict[str, Any], back
         app_admin_count=_commit_app_admin_count(tree.files_text),   # APP-ADMIN-IAP-CONTRACT (Direct IAP line only)
         platform_handled=handled,
         test_layout_services=ctx.get("service_names"),   # TEST-LAYOUT-PLATFORM-FACT
-        committed_paths=tree.files_text)   # RT F1: the committed platform-rendered set (exact membership)
+        committed_paths=tree.files_text,   # RT F1: the committed platform-rendered set (exact membership)
+        topology=commit_topology)
     remaining = deadline - time.monotonic()
     coordinator = DualLensAuditorCoordinator(
         timeout_seconds=min(STAGE_TWO_DEADLINE_S, max(1.0, remaining - STAGE_TWO_MARGIN_S)))
@@ -3113,11 +3152,12 @@ def _stage_two_on_test_fail(req: QAVerifyRequest, tree: Any, base_files: Dict[st
                             evidence_db: Any, outcome: Any, deadline: float, base_branch: str = "main"
                             ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     """QA-STAGE2-ON-TEST-FAIL (register row, owner 10-28; gateway only): Stage 2 on a build whose sandbox tests failed
-    (CODE_DEFECT). Returns (the evidence record's `stage2_on_test_fail` entry, the judges' blocking findings). Never
-    raises and never changes the Stage 1 verdict: a judge that is unavailable, out of time or missing its context
-    adds nothing (the test failures still go to the repair round). Time: the pass path's own rule -- it starts only
-    when STAGE_TWO_MIN_REMAINING_S is left and is given min(STAGE_TWO_DEADLINE_S, remaining - STAGE_TWO_MARGIN_S),
-    so the request stays inside QA_REQUEST_DEADLINE_S."""
+    (CODE_DEFECT). Returns (the evidence record's `stage2_on_test_fail` entry, the judges' blocking findings).
+    Re-raises stage_deadline.STOP_ERRORS and PlatformDefectError (e.g. an invalid committed topology); otherwise
+    never raises and never changes the Stage 1 verdict: a judge that is unavailable, out of time or missing its
+    context adds nothing (the test failures still go to the repair round). Time: the pass path's own rule -- it
+    starts only when STAGE_TWO_MIN_REMAINING_S is left and is given min(STAGE_TWO_DEADLINE_S, remaining -
+    STAGE_TWO_MARGIN_S), so the request stays inside QA_REQUEST_DEADLINE_S."""
     if deadline - time.monotonic() < STAGE_TWO_MIN_REMAINING_S:
         logger.warning(f"QA Stage 2 on a failed test run skipped for '{req.product_id}' (trace {req.trace_id}): "
                        f"not enough time left")
@@ -3129,6 +3169,8 @@ def _stage_two_on_test_fail(req: QAVerifyRequest, tree: Any, base_files: Dict[st
         found = _judge_diagnostics(sec_res, adh_res, ctx, tree.files_text) if blocking else []
     except stage_deadline.STOP_ERRORS:
         raise   # RT F1: a stage stop is not a judge outage (it ends the stage, typed)
+    except PlatformDefectError:
+        raise
     except GateUnavailableError as ge:
         status, reason, detail = "UNAVAILABLE", ge.reason, ge.message
     except LensUnavailableError as le:
@@ -3264,12 +3306,27 @@ def run_qa(req: QAVerifyRequest, *, client: Any, source_backend_factory: Any, ev
                     doc["stage2_unavailable_details"] = dict(ge.details)   # e.g. QA_INPUT_BUDGET: the files left out
             except LensUnavailableError as le:
                 error_class, reason, summary = ErrorClass.GATE_UNAVAILABLE.value, "STAGE2_UNAVAILABLE", str(le)
+            except PlatformDefectError as pe:
+                error_class, reason, summary = ErrorClass.PLATFORM_DEFECT.value, pe.reason, pe.message
     elif error_class == ErrorClass.CODE_DEFECT.value:
         # QA-STAGE2-ON-TEST-FAIL (owner 10-28): the sandbox tests failed -> the judges also review this same build, so
-        # the next repair round gets both (QA-RETRIES: up to 3 rounds). The Stage 1 verdict (class, reason, retryable) never depends on Stage 2.
+        # the next repair round gets both (QA-RETRIES: up to 3 rounds). The Stage 1 verdict (class, reason, retryable)
+        # does not depend on judge findings or availability, except when Stage 2 raises PlatformDefectError (e.g. an
+        # invalid committed topology).
         stage_deadline.checkpoint("qa.stage_two")   # RT F1
-        doc["stage2_on_test_fail"], found = _stage_two_on_test_fail(req, tree, base_files, backend, evidence_db,
-                                                                    outcome, deadline, base_branch=base_branch)
+        try:
+            doc["stage2_on_test_fail"], found = _stage_two_on_test_fail(req, tree, base_files, backend, evidence_db,
+                                                                        outcome, deadline, base_branch=base_branch)
+        except PlatformDefectError as pe:
+            doc["stage2_on_test_fail"] = {
+                "status": "PLATFORM_DEFECT",
+                "reason": pe.reason,
+                "summary": pe.message,
+                "findings": 0,
+            }
+            found = []
+            error_class, reason = ErrorClass.PLATFORM_DEFECT.value, pe.reason
+            summary = f"{summary}; {pe.message}"
         if found:
             diagnostics.extend(found)   # after Stage 1's, so the test failures keep the feedback block's room first
             summary = f"{summary}; QA reviewer (Stage 2) on the same build: {len(found)} blocking finding(s)"

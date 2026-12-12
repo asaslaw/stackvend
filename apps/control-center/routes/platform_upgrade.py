@@ -604,6 +604,14 @@ def _history_url() -> str:
             f"?project={urllib.parse.quote(pr._project(), safe='')}")
 
 
+def _request_build_url(request_id: Any) -> str:
+    """Cloud Build ▸ History filtered to this request's _REQUEST_ID substitution (empty unless 32 lowercase hex)."""
+    if not _is_hex(request_id, 32):
+        return ""
+    filt = f'substitutions._REQUEST_ID="{request_id}"'
+    return f"{_history_url()}&query={urllib.parse.quote(filt, safe='')}"
+
+
 def _components(progress: Dict[str, Any]) -> List[Dict[str, Any]]:
     built = progress.get("built") if isinstance(progress.get("built"), dict) else {}
     deployed = progress.get("deployed") if isinstance(progress.get("deployed"), dict) else {}
@@ -659,6 +667,7 @@ def request_view(rid: str, req: Dict[str, Any], progress: Optional[Dict[str, Any
         "stage": p.get("stage") or "", "code": p.get("code") or "", "message": str(p.get("message") or "")[:2000],
         "steps": [s for s in (p.get("steps") or []) if isinstance(s, str)][:20] if isinstance(p.get("steps"), list) else [],
         "build_id": build_id, "build_url": _build_url(build_id),
+        "cloud_build_pending_url": _request_build_url(rid) if status == "WAITING_FOR_BUILD" and upgrade_topic()[0] else "",
         "started_at": p.get("started_at"), "updated_at": p.get("updated_at"),
         "terraform_ready": p.get("terraform_ready") if isinstance(p.get("terraform_ready"), str) else "",
         "components": _components(p) if progress is not None else [],

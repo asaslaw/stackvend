@@ -65,6 +65,7 @@ from .juniors.prompt_registry import resolve_junior_prompt
 from .prompt import with_app_auth_rule
 from .contract_registry import rerender_service_inits   # SCHEMAS-COLLISION
 from .iac_intent_contract import intent_response_json_schema, normalize_intent_envelope   # TI-3
+from .topology_wiring import value_notes_prompt_block
 
 # Repair-call transport retry (R3c, 10-13): provider statuses that are transient, and the backoff before each retry.
 # QA-JUDGE-RETRY (10-27): the rule lives in llm_transport, shared with the QA Stage 2 judge; same values.
@@ -88,6 +89,13 @@ from .swarm_schemas import (
 )
 
 logger = logging.getLogger("castor-swarm-dispatcher")
+
+VALUE_NOTE_JUNIOR_PERSONAS = frozenset({
+    JuniorPersona.BACKEND_ENGINEER,
+    JuniorPersona.FRONTEND_ENGINEER,
+    JuniorPersona.TEST_ENGINEER,
+    JuniorPersona.DATABASE_ENGINEER,
+})
 
 # SCHEMAS-COLLISION (owner 10-28): where shared models live, stated in the platform-owned anchor of every junior task
 # of a plan with Wave 0 contract files (contract_registry: the `schemas/` package and its re-export render).
@@ -280,6 +288,8 @@ class SwarmDispatcher:
         # TI-3: the dispatch's iac_intent_contract.IntentRun on the typed-intent path (set by the handler); None = mode
         # "off": every prompt, config and parse below is unchanged
         self.iac_intent: Optional[Any] = None
+        # ValidatedTopology for service-scoped env value notes (set by the handler); None = prompt unchanged
+        self.topology: Optional[Any] = None
         # DIRECT-IAP-SKILL-VERIFY: prompt.direct_iap_auth_rule for a PRIVATE_IAP workload (set by the handler); "" =
         # every junior prompt is unchanged
         self.app_auth_rule: str = ""
@@ -346,6 +356,13 @@ class SwarmDispatcher:
             + (WAVE0_SCHEMAS_RULE if getattr(plan, "wave_0_contract_files", None) else "")   # SCHEMAS-COLLISION; none: unchanged
             + "===========================================================\n\n"
         )
+        env_block = ""
+        if self.topology is not None and task.persona in VALUE_NOTE_JUNIOR_PERSONAS:
+            env_block = value_notes_prompt_block(
+                self.topology,
+                task.assigned_files,
+                iac_intent=self.iac_intent is not None,
+            )
         prompt = (
             arch_anchor
             + f"Task ID: {task.task_id}\n"
@@ -357,7 +374,8 @@ class SwarmDispatcher:
             f"{json.dumps(task.assigned_files, indent=2)}\n\n"
             f"Shared Contracts & Schemas:\n{json.dumps(task.injected_contracts or plan.shared_contracts, indent=2)}\n\n"
             f"Specific Guardrails & Rules:\n{json.dumps(task.specific_guardrails, indent=2)}\n\n"
-            f"Targeted Dependency Files From Prior Waves (Read-Only Context):\n"
+            + (f"{env_block}\n\n" if env_block else "")
+            + f"Targeted Dependency Files From Prior Waves (Read-Only Context):\n"
             f"{json.dumps(dependency_files, indent=2)}\n\n"
             f"Generate 100% complete, fully implemented code for your assigned files. "
             f"Respond strictly with a valid JSON object matching: {{\"files\": {{\"filepath\": \"content\"}}}}"

@@ -117,6 +117,11 @@ def _strip_gke_clauses(text, vt):
         if vt.kind(n) == "gke-autopilot":
             assert text.count(tw.gke_manifest_clause(n)) == 1, n
             text = text.replace(tw.gke_manifest_clause(n), "")
+    value_notes = tw.value_note_lines(vt)
+    if value_notes:
+        lines = text.splitlines()
+        assert lines[-len(value_notes):] == value_notes
+        text = "\n".join(lines[:-len(value_notes)])
     return text
 
 

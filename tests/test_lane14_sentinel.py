@@ -17,7 +17,9 @@ import base64
 import copy
 import importlib.util
 import json
+import re
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -1028,3 +1030,184 @@ def test_platform_sets_env_overrides_defaults_exactly():
     h = Harness(env={"PLATFORM_SERVICES": json.dumps(["svc-a"]), "PLATFORM_JOBS": json.dumps(["job-a"])})
     assert h.process(run_service_entry("svc-a"))["classification"]["kind"] == "service"
     assert h.process(run_service_entry("orchestrator-gateway-service"))["classification"]["reason"] == "UNKNOWN_HOST_SERVICE"
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Root-cause text is bounded (Do No Harm for traces up to the limit; bounded tail for over-limit entries)
+# ---------------------------------------------------------------------------------------------------------------
+def _pre_bound_perform_rca(stack_trace, error_msg, service_name, log_severity=None, affected_repository=None):
+    """Verbatim copy of perform_rca before RCA_TRACE_LIMIT_CHARS was added."""
+    repo_path = affected_repository if affected_repository is not None else clf.PLATFORM_SOURCE_DIRS.get(service_name, "")
+    file_matches = re.findall(r'File "([^"]+)", line \d+', stack_trace)
+    failing_file = file_matches[-1] if file_matches else ""
+    clean_file = failing_file.split("/")[-1] if failing_file else ""
+    exc_match = re.search(r'([A-Za-z]+Error|Exception|KeyError|ValueError|HTTPException): (.+)', stack_trace)
+    exception_type = exc_match.group(1) if exc_match else "RuntimeError"
+    exception_detail = exc_match.group(2) if exc_match else error_msg
+    location = clean_file or service_name or "unknown component"
+    root_cause = f"Unhandled {exception_type} in {location}: {exception_detail}"
+    severity = "CRITICAL" if (log_severity or "").upper() in {"CRITICAL", "ALERT", "EMERGENCY"} else "HIGH"
+    return {
+        "service_name": service_name,
+        "affected_repository": repo_path,
+        "failing_file": failing_file,
+        "exception_type": exception_type,
+        "root_cause_summary": root_cause,
+        "severity": severity,
+        "recommended_action": f"Patch {location} to handle {exception_type} gracefully and add pytest regression test.",
+    }
+
+
+def _exact_limit_trace():
+    suffix = '\n  File "apps/exact.py", line 7, in fn\nTypeError: exact'
+    prefix = "x" * (sentinel_mod.RCA_TRACE_LIMIT_CHARS - len(suffix))
+    trace = prefix + suffix
+    assert len(trace) == sentinel_mod.RCA_TRACE_LIMIT_CHARS
+    return trace
+
+
+@pytest.mark.parametrize("trace,error_msg,service_name,severity,repo", [
+    ('Traceback (most recent call last):\n  File "app/handler.py", line 42, in handle\nKeyError: \'doc_id\'',
+     "Unhandled service error", "orchestrator-gateway-service", "ERROR", None),
+    (('Traceback (most recent call last):\n  File "a.py", line 10, in f\nKeyError: \'k\'\n\n'
+      'During handling of the above exception, another exception occurred:\n\n'
+      'Traceback (most recent call last):\n  File "b.py", line 20, in g\nValueError: bad'),
+     "bad", "web", "CRITICAL", "acme/shop-app"),
+    (("noise " * 1000) + '\n  File "svc.py", line 99, in run\nRuntimeError: boom',
+     "boom", "mcp-workspace-connector", "ERROR", None),
+    (_exact_limit_trace(), "exact", "web", "ERROR", "acme/shop-app"),
+    (workflows_entry()["jsonPayload"]["message"], "Unhandled service error", "castor-main-orchestrator", "ERROR", None),
+    (run_service_entry("orchestrator-gateway-service")["jsonPayload"]["stack_trace"],
+     "Unhandled service error", "orchestrator-gateway-service", "ERROR", None),
+    (run_job_entry("finops-budget-enforcer-job")["textPayload"],
+     "Container called exit(3).", "finops-budget-enforcer-job", "ERROR", None),
+    (k8s_entry()["textPayload"], "panic: nil map", "web", "ERROR", "acme/shop-app"),
+])
+def test_root_cause_text_under_limit_matches_previous_output(trace, error_msg, service_name, severity, repo):
+    h = Harness()
+    actual = h.sentinel.perform_rca(trace, error_msg, service_name, severity, repo)
+    expected = _pre_bound_perform_rca(trace, error_msg, service_name, severity, repo)
+    assert actual == expected
+    assert "rca_trace_truncated" not in actual
+
+
+@pytest.mark.parametrize("letter", ["A", "E"])
+def test_root_cause_text_is_bounded_for_long_letter_runs(letter):
+    h = Harness()
+    long_letters = letter * (256 * 1024)
+    start = time.perf_counter()
+    rca = h.sentinel.perform_rca(long_letters, "err", "orchestrator-gateway-service")
+    elapsed = time.perf_counter() - start
+    assert elapsed < 2.0
+    assert rca["rca_trace_truncated"] is True
+    assert rca["exception_type"] == "RuntimeError"
+
+
+def test_root_cause_text_is_bounded_on_fallback_log_payload_and_record_keeps_full_trace():
+    h = Harness()
+    entry = {
+        "insertId": "fb-1",
+        "logName": f"projects/{HOST}/logs/run.googleapis.com%2Fstderr",
+        "resource": {
+            "type": "cloud_run_revision",
+            "labels": {"service_name": "orchestrator-gateway-service", "location": REGION, "project_id": HOST},
+        },
+        "severity": "ERROR",
+        "jsonPayload": {"blob": "A" * (256 * 1024)},
+    }
+    start = time.perf_counter()
+    res = h.process(entry)
+    elapsed = time.perf_counter() - start
+    assert elapsed < 2.0
+    rec = h.incident(res)
+    assert rec["rca"]["rca_trace_truncated"] is True
+    assert rec["stack_trace"] == str(entry)
+
+
+def test_root_cause_text_is_bounded_keeps_end_frame_and_exception():
+    h = Harness()
+    long_trace = (
+        ("A" * (sentinel_mod.RCA_TRACE_LIMIT_CHARS + 5000))
+        + '\n  File "app/outer.py", line 12, in outer\n  File "app/leaf.py", line 88, in leaf\nKeyError: "missing_key"'
+    )
+    rca = h.sentinel.perform_rca(long_trace, "err", "web", affected_repository="acme/shop-app")
+    assert rca["rca_trace_truncated"] is True
+    assert rca["failing_file"] == "app/leaf.py"
+    assert rca["exception_type"] == "KeyError"
+    assert "missing_key" in rca["root_cause_summary"]
+
+
+def test_root_cause_text_is_bounded_cuts_at_line_start():
+    h = Harness()
+    limit = sentinel_mod.RCA_TRACE_LIMIT_CHARS
+    after_first_nl = '  File "app/tail.py", line 55, in run\nKeyError: "tail_key"\n'
+    first_line_tail = "ueError: " + ("z" * (limit - len("ueError: ") - 1 - len(after_first_nl))) + "\n"
+    tail = first_line_tail + after_first_nl
+    assert len(tail) == limit
+    trace = "intro\nVal" + tail
+    rca = h.sentinel.perform_rca(trace, "err", "web", affected_repository="acme/shop-app")
+    assert rca["rca_trace_truncated"] is True
+    assert rca["exception_type"] == "KeyError"
+    assert rca["failing_file"] == "app/tail.py"
+
+
+def test_root_cause_text_is_bounded_single_line_trailing_newline_tail():
+    h = Harness()
+    suffix = ' File "app/single.py", line 12, in run KeyError: "single_line_key"\n'
+    trace = ("x" * (sentinel_mod.RCA_TRACE_LIMIT_CHARS + 500)) + suffix
+    rca = h.sentinel.perform_rca(trace, "err", "web", affected_repository="acme/shop-app")
+    assert rca["rca_trace_truncated"] is True
+    assert rca["failing_file"] == "app/single.py"
+    assert rca["exception_type"] == "KeyError"
+    assert "single_line_key" in rca["root_cause_summary"]
+
+
+def test_root_cause_text_is_bounded_preserves_first_line_when_cut_at_newline():
+    h = Harness()
+    limit = sentinel_mod.RCA_TRACE_LIMIT_CHARS
+    first_line = 'ValueError: first_tail_line\n'
+    second_line = '  File "app/clean_boundary.py", line 33, in go\n'
+    filler = "z" * (limit - len(first_line) - len(second_line))
+    tail = first_line + second_line + filler
+    assert len(tail) == limit
+    trace = "earlier_line\n" + tail
+    assert trace[-limit - 1] == "\n"
+    rca = h.sentinel.perform_rca(trace, "err", "web", affected_repository="acme/shop-app")
+    assert rca["rca_trace_truncated"] is True
+    assert rca["exception_type"] == "ValueError"
+    assert "first_tail_line" in rca["root_cause_summary"]
+    assert rca["failing_file"] == "app/clean_boundary.py"
+
+
+def test_root_cause_text_is_bounded_chained_trace_uses_first_exception_in_tail():
+    h = Harness()
+    limit = sentinel_mod.RCA_TRACE_LIMIT_CHARS
+    tail_block = (
+        '\n  File "app/mid.py", line 10, in mid\n'
+        'KeyError: "first_in_tail"\n\n'
+        'During handling of the above exception, another exception occurred:\n\n'
+        '  File "app/outer.py", line 20, in outer\n'
+        'RuntimeError: outer_in_tail\n'
+    )
+    filler = "line\n" * ((limit // 5) + 200)
+    trace = 'Traceback:\n  File "app/inner.py", line 1, in inner\nValueError: earliest\n' + filler + tail_block
+    assert len(trace) > limit
+    rca = h.sentinel.perform_rca(trace, "err", "web", affected_repository="acme/shop-app")
+    assert rca["rca_trace_truncated"] is True
+    assert rca["exception_type"] == "KeyError"
+    assert "first_in_tail" in rca["root_cause_summary"]
+
+
+def test_legacy_triage_body_root_cause_text_is_bounded(client_harness):
+    client, _ = client_harness
+    start = time.perf_counter()
+    resp = client.post("/triage", json={
+        "trace_id": "tr-bounded",
+        "incident_data": {"service_name": "mcp-workspace-connector", "stack_trace": "A" * (256 * 1024)},
+    })
+    elapsed = time.perf_counter() - start
+    assert resp.status_code == 200
+    assert elapsed < 2.0
+    body = resp.json()
+    assert body["status"] == "TRIAGED"
+    assert body["affected_repository"] == "mcp-servers/workspace/"

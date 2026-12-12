@@ -5480,7 +5480,10 @@
                     <div x-show="upgrades.upgrade?.installed || upgrades.upgradeError" class="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-3 text-xs">
                         <div class="flex items-center justify-between">
                             <h4 class="text-sm font-bold text-white">Update StackVend</h4>
-                            <a x-show="upgrades.upgrade?.cloud_build_history_url" :href="safeUrl(upgrades.upgrade?.cloud_build_history_url)" target="_blank" rel="noopener noreferrer" class="text-indigo-400 hover:text-indigo-300">Cloud Build ▸ History ↗</a>
+                            <div class="flex flex-col items-end gap-1">
+                                <a x-show="upgrades.upgrade?.current?.status === 'WAITING_FOR_BUILD' && upgrades.upgrade?.current?.cloud_build_pending_url" :href="safeUrl(upgrades.upgrade?.current?.cloud_build_pending_url)" target="_blank" rel="noopener noreferrer" class="text-indigo-400 hover:text-indigo-300 font-semibold">Open this request's build ↗</a>
+                                <a x-show="upgrades.upgrade?.cloud_build_history_url" :href="safeUrl(upgrades.upgrade?.cloud_build_history_url)" target="_blank" rel="noopener noreferrer" class="text-indigo-400 hover:text-indigo-300">Cloud Build ▸ History ↗</a>
+                            </div>
                         </div>
                         <p class="text-slate-400">Installs the newest release's services and jobs (the same result as <span class="font-mono">deploy-services.sh --all-jobs</span>). It never runs Terraform: a release that changes the platform needs <span class="font-mono">apply.sh</span> from a terminal first. New workload runs are paused (maintenance mode) while it runs; runs already in progress continue.</p>
                         <p x-show="upgrades.upgradeError" class="text-rose-300" x-text="upgrades.upgradeError"></p>
@@ -5511,7 +5514,11 @@
                                     <a x-show="upgrades.upgrade.current.build_url" :href="safeUrl(upgrades.upgrade.current.build_url)" target="_blank" rel="noopener noreferrer" class="text-indigo-400 hover:text-indigo-300">build log ↗</a>
                                 </div>
                                 <p class="text-slate-500" x-text="'Requested by ' + (upgrades.upgrade.current.requested_by || '') + ' at ' + formatDateLocal(upgrades.upgrade.current.requested_at) + ' · request ' + upgrades.upgrade.current.request_id"></p>
-                                <p x-show="upgrades.upgrade.current.status === 'WAITING_FOR_BUILD'" class="text-amber-300 font-semibold" x-text="upgrades.upgrade.current.waiting_text"></p>
+                                <div x-show="upgrades.upgrade.current.status === 'WAITING_FOR_BUILD'" class="space-y-1">
+                                    <p class="text-amber-300 font-semibold" x-text="upgrades.upgrade.current.waiting_text"></p>
+                                    <p x-show="upgrades.upgrade.approval_required" class="text-amber-200">Approve only a request you made yourself, or one whose requester (named on this card) confirms it to you outside StackVend, made in the last 60 minutes by pressing Update StackVend, Retry or Roll back services. The console cannot show what this build installs. If no one you trust started it, reject it and check Settings ▸ Upgrades ▸ Release source.</p>
+                                    <p x-show="upgrades.upgrade.approval_required" class="text-amber-200">In the console, the build's trigger must be stackvend-platform-upgrade and its state Awaiting approval. The build's _REQUEST_ID substitution must equal the request id shown on this card. If more than one build shows, approve only one.</p>
+                                </div>
                                 <p x-show="upgrades.upgrade.lease?.state === 'STALE' && upgrades.upgrade.lease?.request_id === upgrades.upgrade.current.request_id" class="text-amber-300">This upgrade's lease expired before its build reported an end. If no build is running (Cloud Build ▸ History), clear the lease.</p>
                                 <p x-show="upgrades.upgrade.current.message" class="text-slate-300" x-text="(upgrades.upgrade.current.code ? upgrades.upgrade.current.code + ': ' : '') + upgrades.upgrade.current.message"></p>
                                 <template x-for="step in (upgrades.upgrade.current.steps || [])" :key="step">

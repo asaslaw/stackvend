@@ -19,6 +19,7 @@ Hermetic checks:
 4. Plan-level contract (tofu test, MOCK providers): tests/fixtures/selfup_upgrader/*.tftest.hcl, skipped unless OpenTofu
    and STACKVEND_TOFU_PROVIDER_MIRROR (a local provider mirror) are present; nothing is ever downloaded.
 """
+import ast
 import base64
 import hashlib
 import importlib.util
@@ -716,6 +717,788 @@ class TestSelfupPlanContractMockProviders(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
             if sock_dir:
                 shutil.rmtree(sock_dir, ignore_errors=True)
+
+
+_CLOUDBUILD_PERM_RE = re.compile(r"cloudbuild\.(?!googleapis\.com(?![a-z0-9_.-]))", re.I)
+_PREDEFINED_ROLE_RE = re.compile(r"(?<![a-z0-9_./-])roles/[a-z0-9_.-]+", re.I)
+_LOCAL_REF_RE = re.compile(r"local\.([a-z0-9_]+)", re.I)
+_EXACT_LOCAL_REF_RE = re.compile(r"\$\{\s*local\.([a-z0-9_]+)\s*\}", re.I)
+_EXACT_CUSTOM_ROLE_REF_RE = re.compile(
+    r"\$\{\s*google_(?:project|organization)_iam_custom_role\.([a-z0-9_]+)\.(?:name|id)\s*\}",
+    re.I,
+)
+_EXACT_CUSTOM_ROLE_PATH_RE = re.compile(
+    r"(?:projects|organizations)/(?:[a-z0-9_.-]+|\$\{\s*(?:var|local)\.[a-z0-9_]+\s*\})/roles/([a-z0-9_.-]+)",
+    re.I,
+)
+_EXACT_EACH_ROLE_RE = re.compile(r"\$\{\s*each\.(key|value(?:\.([a-z0-9_]+))?)\s*\}", re.I)
+_TOSET_LIST_RE = re.compile(r"\$\{\s*toset\(\s*\[(.*)\]\s*\)\s*\}", re.I | re.S)
+_TOSET_LOCAL_RE = re.compile(r"\$\{\s*toset\(\s*local\.([a-z0-9_]+)\s*\)\s*\}", re.I)
+_PERSONAS_REF_RE = re.compile(
+    r'google_service_account\.stackvend_personas(?:\s*\[\s*\\?"([^"\\]+)\\?"\s*\])?',
+    re.I,
+)
+_CUSTOM_ROLE_TYPES = ("google_project_iam_custom_role", "google_organization_iam_custom_role")
+
+# Explicit allow-list of predefined roles granted to the Control Center in infra/platform/*.tf.
+# Any new or broader role (such as roles/editor, roles/owner, or a Cloud Build role) fails the static check.
+ALLOWED_CC_ROLES = frozenset({
+    "roles/aiplatform.user",
+    "roles/billing.viewer",
+    "roles/browser",
+    "roles/datastore.user",
+    "roles/logging.logWriter",
+    "roles/logging.viewer",
+    "roles/modelarmor.user",
+    "roles/pubsub.publisher",
+    "roles/run.invoker",
+    "roles/run.viewer",
+    "roles/secretmanager.secretAccessor",
+    "roles/storage.objectAdmin",
+    "roles/storage.objectViewer",
+    "roles/workflows.invoker",
+})
+ALLOWED_BILLING_IAM_ROLES = frozenset({"roles/billing.user", "roles/billing.viewer"})
+
+
+def _assert_billing_iam_roles_allowed(text, label="billing_iam.tf"):
+    assert "cloudbuild" not in text.lower(), f"{label}: mentions cloudbuild"
+    found = []
+    for line in text.splitlines():
+        if line.lstrip().startswith(("#", "//")):
+            continue
+        for role in _PREDEFINED_ROLE_RE.findall(line):
+            assert role in ALLOWED_BILLING_IAM_ROLES, f"{label}: disallowed role {role}"
+            found.append(role)
+    assert found, f"{label}: expected at least one billing role"
+
+
+def _platform_docs():
+    """[(file, parsed_hcl2)] for every parseable infra/platform/*.tf file."""
+    docs = []
+    for n in sorted(os.listdir(PLATFORM)):
+        if not n.endswith(".tf"):
+            continue
+        text = _read(os.path.join(PLATFORM, n))
+        try:
+            docs.append((n, hcl2.loads(text)))
+        except Exception:
+            assert n in PARSER_GAP_FILES, f"{n}: python-hcl2 cannot parse it"
+    return docs
+
+
+def _assert_no_cloudbuild_text(text, label):
+    low = text.lower()
+    assert "roles/cloudbuild" not in low, f"{label}: roles/cloudbuild"
+    assert not _CLOUDBUILD_PERM_RE.search(low), f"{label}: cloudbuild permission"
+
+
+def _assert_custom_role_safe(role_name, perms):
+    assert isinstance(perms, list), f"{role_name}: custom role permissions must be a literal list"
+    for perm in perms:
+        assert isinstance(perm, str) and "${" not in perm, f"{role_name}: non-literal permission {perm!r}"
+        _assert_no_cloudbuild_text(perm, role_name)
+        assert not perm.lower().startswith("cloudbuild."), f"{role_name}: {perm}"
+
+
+def _iter_named_blocks(parsed, section):
+    for block in parsed.get(section, []):
+        for kind, named in block.items():
+            for name, body in named.items():
+                yield kind, name, body
+
+
+def _register_custom_role(custom_roles, name, body):
+    entry = (name, body.get("permissions"))
+    custom_roles.setdefault(name.lower(), []).append(entry)
+    role_id = body.get("role_id")
+    if isinstance(role_id, str) and role_id:
+        custom_roles.setdefault(role_id.lower(), []).append(entry)
+
+
+def _collect_iam_inventory(parsed_docs):
+    custom_roles = {}
+    locals_map = {}
+    iam_blocks = []
+    for idx, item in enumerate(parsed_docs):
+        fname, parsed = item if isinstance(item, tuple) else (f"doc-{idx}.tf", item)
+        for loc in parsed.get("locals", []):
+            for key, val in loc.items():
+                locals_map[key] = val
+        for rtype, name, body in _iter_named_blocks(parsed, "resource"):
+            if rtype in _CUSTOM_ROLE_TYPES:
+                _register_custom_role(custom_roles, name, body)
+            if "_iam_" in rtype:
+                iam_blocks.append((fname, rtype, name, body))
+        for dtype, name, body in _iter_named_blocks(parsed, "data"):
+            if dtype == "google_iam_policy":
+                iam_blocks.append((fname, f"data.{dtype}", name, body))
+    return custom_roles, locals_map, iam_blocks
+
+
+def _expand_locals(text, locals_map):
+    """Return [text, ...] following local.<k> references transitively."""
+    parts = [text]
+    seen = set()
+    queue = list(_LOCAL_REF_RE.findall(text))
+    while queue:
+        key = queue.pop(0)
+        if key in seen or key not in locals_map:
+            continue
+        seen.add(key)
+        val_text = _s(locals_map[key])
+        parts.append(val_text)
+        queue.extend(_LOCAL_REF_RE.findall(val_text))
+    return parts
+
+
+def _has_cc_persona_ref(low):
+    """Treat stackvend_personas as CC unless every index is a literal non-CC key."""
+    for m in _PERSONAS_REF_RE.finditer(low):
+        key = m.group(1)
+        if key is None or "${" in key or key == "sa-stackvend-control-center":
+            return True
+    return False
+
+
+def _has_cc(val, locals_map):
+    # Note: transitive local expansion over-detects two non-Control-Center grants referencing
+    # lookup(local.service_runtime_sa, ...) (spec_ingestion_spec_intake_publisher and
+    # gateway_stage_runner_dispatcher). Over-detection is intentional so it fails closed by
+    # applying the stricter Control Center role allow-list to those grants too.
+    if val is None:
+        return False
+    low = "\n".join(_expand_locals(_s(val), locals_map)).lower()
+    return "local.cc_sa_email" in low or "sa-stackvend-control-center" in low or _has_cc_persona_ref(low)
+
+
+def _strip_single_quotes(item):
+    s = item.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"' and '"' not in s[1:-1]:
+        return s[1:-1]
+    return s
+
+
+def _parse_toset_expr(text, locals_map, label):
+    m = _TOSET_LIST_RE.fullmatch(text)
+    if m:
+        inner = m.group(1).strip()
+        assert "(" not in inner and ")" not in inner, f"{label}: unsupported toset() item in {text!r}"
+        if not inner:
+            return []
+        return [_strip_single_quotes(part) for part in inner.split(",") if part.strip()]
+    m = _TOSET_LOCAL_RE.fullmatch(text)
+    if m:
+        key = m.group(1)
+        assert key in locals_map, f"{label}: unresolved local.{key} in for_each"
+        val = locals_map[key]
+        assert isinstance(val, list), f"{label}: local.{key} must be a literal list for toset()"
+        for item in val:
+            assert isinstance(item, str) and "(" not in item, f"{label}: unsupported toset() item {item!r}"
+        return list(val)
+    return None
+
+
+def _parse_for_each_strict(for_each_val, locals_map, label, seen_locals=None):
+    seen = seen_locals or set()
+    if isinstance(for_each_val, dict):
+        return "map", for_each_val
+    if not isinstance(for_each_val, str):
+        raise AssertionError(f"{label}: unsupported for_each expression for CC grant {for_each_val!r}")
+    text = for_each_val.strip()
+    m_local = _EXACT_LOCAL_REF_RE.fullmatch(text)
+    if m_local:
+        key = m_local.group(1)
+        assert key in locals_map and key not in seen, f"{label}: unresolved local.{key} in for_each"
+        return _parse_for_each_strict(locals_map[key], locals_map, label, seen | {key})
+    toset_items = _parse_toset_expr(text, locals_map, label)
+    if toset_items is not None:
+        return "set", toset_items
+    if "? {} :" in text:
+        lhs, rhs = text.removeprefix("${").removesuffix("}").split("? {} :", 1)
+        assert "?" not in lhs and ":" not in lhs, f"{label}: nested conditional in for_each {text!r}"
+        try:
+            parsed = ast.literal_eval(rhs.strip())
+        except (ValueError, SyntaxError) as exc:
+            raise AssertionError(f"{label}: non-literal conditional for_each map {text!r}") from exc
+        if isinstance(parsed, dict):
+            return "map", parsed
+    raise AssertionError(f"{label}: unsupported for_each expression for CC grant {for_each_val!r}")
+
+
+def _resolve_custom_role(key, custom_roles, label, checked_custom):
+    matches = custom_roles.get(key.lower())
+    assert matches, f"{label}: unresolved custom role {key}"
+    for role_name, perms in matches:
+        checked_custom.add(role_name)
+        _assert_custom_role_safe(role_name, perms)
+
+
+def _assert_strict_role(role_val, locals_map, custom_roles, label, checked_custom, seen_locals=None):
+    seen = seen_locals or set()
+    assert isinstance(role_val, str), f"{label}: CC role must be a string expression, got {role_val!r}"
+    _assert_no_cloudbuild_text(role_val, label)
+    text = role_val.strip()
+    if text in ALLOWED_CC_ROLES:
+        return
+    m_local = _EXACT_LOCAL_REF_RE.fullmatch(text)
+    if m_local:
+        key = m_local.group(1)
+        assert key in locals_map and key not in seen, f"{label}: unresolved local.{key} in CC role"
+        _assert_strict_role(locals_map[key], locals_map, custom_roles, label, checked_custom, seen | {key})
+        return
+    m_ref = _EXACT_CUSTOM_ROLE_REF_RE.fullmatch(text)
+    if m_ref:
+        _resolve_custom_role(m_ref.group(1), custom_roles, label, checked_custom)
+        return
+    m_path = _EXACT_CUSTOM_ROLE_PATH_RE.fullmatch(text)
+    if m_path:
+        _resolve_custom_role(m_path.group(1), custom_roles, label, checked_custom)
+        return
+    raise AssertionError(f"{label}: disallowed or non-literal CC role expression {role_val!r}")
+
+
+def _select_for_each_entries(mapping, body, locals_map):
+    member_val = body.get("member") if "member" in body else body.get("members")
+    if "each.value" not in _s(member_val).lower():
+        return list(mapping.items())
+    matches = [(k, v) for k, v in mapping.items() if _has_cc((k, v), locals_map)]
+    return matches or list(mapping.items())
+
+
+def _extract_each_roles(each_match, fe_kind, fe_val, body, locals_map, label):
+    prop = each_match.group(1).lower()
+    attr = each_match.group(2)
+    if fe_kind == "set":
+        assert attr is None, f"{label}: cannot access .{attr} on for_each set"
+        return list(fe_val)
+    selected = _select_for_each_entries(fe_val, body, locals_map)
+    if prop == "key":
+        return [k for k, _ in selected]
+    if attr is None:
+        return [v for _, v in selected]
+    out = []
+    for k, v in selected:
+        assert isinstance(v, dict) and attr in v, f"{label}: for_each entry {k!r} missing {attr!r}"
+        out.append(v[attr])
+    return out
+
+
+def _assert_cc_grant_roles(body, locals_map, custom_roles, label, checked_custom):
+    fe_parsed = _parse_for_each_strict(body["for_each"], locals_map, label) if "for_each" in body else None
+    assert "role" in body, f"{label}: CC IAM grant missing role attribute"
+    role_val = body["role"]
+    m_each = _EXACT_EACH_ROLE_RE.fullmatch(role_val.strip()) if isinstance(role_val, str) else None
+    if m_each is not None:
+        assert fe_parsed is not None, f"{label}: each.* role requires for_each"
+        fe_kind, fe_val = fe_parsed
+        roles = _extract_each_roles(m_each, fe_kind, fe_val, body, locals_map, label)
+    else:
+        roles = [role_val]
+    for r in roles:
+        _assert_strict_role(r, locals_map, custom_roles, label, checked_custom)
+
+
+def _check_iam_policy_binding(binding, locals_map, custom_roles, label, checked_custom):
+    members = binding.get("members")
+    assert isinstance(members, list), f"{label}: non-literal members in data.google_iam_policy binding"
+    binding_has_cc = False
+    for member in members:
+        assert isinstance(member, str), f"{label}: non-string member {member!r} in data.google_iam_policy binding"
+        if _has_cc(member, locals_map):
+            binding_has_cc = True
+        else:
+            assert "${" not in member, f"{label}: non-literal member {member!r} in data.google_iam_policy binding"
+    if binding_has_cc:
+        _assert_strict_role(binding.get("role"), locals_map, custom_roles, label, checked_custom)
+    return binding_has_cc
+
+
+def _check_iam_policy_data_block(fname, rtype, name, body, locals_map, custom_roles, cc_grants, checked_custom):
+    label = f"{fname}: {rtype}.{name}"
+    if body.get("dynamic"):
+        raise AssertionError(f"{label}: dynamic block in data.google_iam_policy is not allowed")
+    matched = False
+    for binding in body.get("binding", []):
+        if _check_iam_policy_binding(binding, locals_map, custom_roles, label, checked_custom):
+            matched = True
+    if matched:
+        cc_grants.append((rtype, name, body, fname))
+
+
+def _assert_no_cc_cloudbuild_grants(parsed_docs):
+    custom_roles, locals_map, iam_blocks = _collect_iam_inventory(parsed_docs)
+    cc_grants = []
+    checked_custom = set()
+    for fname, rtype, name, body in iam_blocks:
+        if rtype == "data.google_iam_policy":
+            _check_iam_policy_data_block(fname, rtype, name, body, locals_map, custom_roles, cc_grants, checked_custom)
+            continue
+        if not _has_cc(body, locals_map):
+            continue
+        label = f"{fname}: {rtype}.{name}"
+        if "member" in body or "members" in body:
+            member_val = body.get("member") if "member" in body else body.get("members")
+            member_text = _s(member_val)
+            member_via_each = "each." in member_text.lower() and _has_cc(body.get("for_each"), locals_map)
+            if not _has_cc(member_val, locals_map) and not member_via_each:
+                continue
+        cc_grants.append((rtype, name, body, fname))
+        _assert_cc_grant_roles(body, locals_map, custom_roles, label, checked_custom)
+    return cc_grants, checked_custom
+
+
+class TestControlCenterNoCloudBuildGrants(unittest.TestCase):
+    def test_cc_has_no_cloudbuild_role_or_custom_role_permission(self):
+        for gap in PARSER_GAP_FILES:
+            gap_text = _read(os.path.join(PLATFORM, gap))
+            self.assertNotIn("cloudbuild", gap_text.lower(), gap)
+            if gap == "billing_iam.tf":
+                _assert_billing_iam_roles_allowed(gap_text, gap)
+        cc_grants, checked_custom = _assert_no_cc_cloudbuild_grants(_platform_docs())
+        self.assertGreater(len(cc_grants), 0)
+        self.assertIn("billing_drain_enforcer_runner", checked_custom)
+
+    def test_allows_service_api_name_and_unrelated_locals_and_resources(self):
+        doc = hcl2.loads("""
+locals {
+  services          = ["cloudbuild.googleapis.com", "run.googleapis.com"]
+  unrelated_cb_text = "roles/cloudbuild.builds.editor"
+}
+resource "google_project_iam_custom_role" "non_cc_dynamic" {
+  project     = var.project_id
+  role_id     = "nonCcDynamic"
+  title       = "Non CC Dynamic"
+  permissions = concat(["run.services.get"], var.extra_perms)
+}
+resource "google_project_iam_member" "upgrader_only" {
+  project = var.project_id
+  role    = google_project_iam_custom_role.non_cc_dynamic.name
+  member  = "serviceAccount:sa-other@example.iam.gserviceaccount.com"
+}
+resource "google_service_account_iam_member" "act_as_cc_resource_only" {
+  for_each           = toset(["sa-stackvend-control-center"])
+  service_account_id = "projects/p/serviceAccounts/${each.key}@p.iam.gserviceaccount.com"
+  role               = "roles/iam.serviceAccountUser"
+  member             = "serviceAccount:sa-other@example.iam.gserviceaccount.com"
+}
+resource "google_project_iam_member" "cc_clean" {
+  project = var.project_id
+  role    = "roles/run.viewer"
+  member  = "serviceAccount:${local.cc_sa_email}"
+}
+""")
+        cc_grants, checked_custom = _assert_no_cc_cloudbuild_grants([doc])
+        self.assertEqual(len(cc_grants), 1)
+        self.assertEqual(cc_grants[0][1], "cc_clean")
+        self.assertEqual(checked_custom, set())
+
+    def test_rejects_for_each_custom_role_bypass(self):
+        doc = hcl2.loads("""
+resource "google_project_iam_custom_role" "bad" {
+  project     = var.project_id
+  role_id     = "badCbForEach"
+  title       = "Bad"
+  permissions = ["cloudbuild.builds.create"]
+}
+resource "google_project_iam_member" "cc_bad" {
+  for_each = toset([google_project_iam_custom_role.bad.id])
+  project  = var.project_id
+  role     = each.value
+  member   = "serviceAccount:${local.cc_sa_email}"
+}
+""")
+        with self.assertRaises(AssertionError):
+            _assert_no_cc_cloudbuild_grants([doc])
+
+    def test_rejects_organization_custom_role_bypass(self):
+        doc = hcl2.loads("""
+resource "google_organization_iam_custom_role" "org_bad" {
+  org_id      = "123456"
+  role_id     = "badOrgCbRole"
+  title       = "Org Bad"
+  permissions = ["cloudbuild.builds.get"]
+}
+resource "google_organization_iam_member" "cc_org_bad" {
+  org_id = "123456"
+  role   = google_organization_iam_custom_role.org_bad.name
+  member = "serviceAccount:${local.cc_sa_email}"
+}
+""")
+        with self.assertRaises(AssertionError):
+            _assert_no_cc_cloudbuild_grants([doc])
+
+    def test_rejects_iam_policy_data_block_bypass(self):
+        doc = hcl2.loads("""
+data "google_iam_policy" "cc_pol" {
+  binding {
+    role    = "roles/cloudbuild.builds.viewer"
+    members = ["serviceAccount:${local.cc_sa_email}"]
+  }
+}
+resource "google_project_iam_policy" "cc_pol" {
+  project     = var.project_id
+  policy_data = data.google_iam_policy.cc_pol.policy_data
+}
+""")
+        with self.assertRaises(AssertionError):
+            _assert_no_cc_cloudbuild_grants([doc])
+
+    def test_rejects_locals_indirection_bypass(self):
+        doc_predefined = hcl2.loads("""
+locals {
+  cc_roles = ["roles/cloudbuild.builds.editor"]
+}
+resource "google_project_iam_member" "cc_local_roles" {
+  for_each = toset(local.cc_roles)
+  project  = var.project_id
+  role     = each.value
+  member   = "serviceAccount:${local.cc_sa_email}"
+}
+""")
+        with self.assertRaises(AssertionError):
+            _assert_no_cc_cloudbuild_grants([doc_predefined])
+
+        doc_custom = hcl2.loads("""
+resource "google_project_iam_custom_role" "bad_via_local" {
+  project     = var.project_id
+  role_id     = "badViaLocal"
+  title       = "Bad"
+  permissions = ["cloudbuild.builds.list"]
+}
+locals {
+  cc_roles = [google_project_iam_custom_role.bad_via_local.id]
+}
+resource "google_project_iam_member" "cc_local_custom" {
+  for_each = toset(local.cc_roles)
+  project  = var.project_id
+  role     = each.value
+  member   = "serviceAccount:${local.cc_sa_email}"
+}
+""")
+        with self.assertRaises(AssertionError):
+            _assert_no_cc_cloudbuild_grants([doc_custom])
+
+    def test_rejects_literal_custom_role_id_string_bypass(self):
+        doc = hcl2.loads("""
+resource "google_project_iam_custom_role" "bad_literal" {
+  project     = var.project_id
+  role_id     = "bad_cb_role"
+  title       = "Bad Literal"
+  permissions = ["cloudbuild.builds.approve"]
+}
+resource "google_project_iam_member" "cc_literal" {
+  project = var.project_id
+  role    = "projects/${var.project_id}/roles/bad_cb_role"
+  member  = "serviceAccount:${local.cc_sa_email}"
+}
+""")
+        with self.assertRaises(AssertionError):
+            _assert_no_cc_cloudbuild_grants([doc])
+
+    def test_rejects_member_via_locals_and_for_each_map_bypass(self):
+        doc_local_map = hcl2.loads("""
+locals {
+  invoker_targets = {
+    cc = { sa = local.cc_sa_email, role = "roles/cloudbuild.builds.editor" }
+  }
+}
+resource "google_project_iam_member" "cc_map_local" {
+  for_each = local.invoker_targets
+  project  = var.project_id
+  role     = each.value.role
+  member   = "serviceAccount:${each.value.sa}"
+}
+""")
+        with self.assertRaises(AssertionError):
+            _assert_no_cc_cloudbuild_grants([doc_local_map])
+
+        doc_inline_map = hcl2.loads("""
+resource "google_project_iam_member" "cc_inline_map" {
+  for_each = {
+    cc = { sa = local.cc_sa_email, role = "roles/editor" }
+  }
+  project = var.project_id
+  role    = each.value.role
+  member  = "serviceAccount:${each.value.sa}"
+}
+""")
+        with self.assertRaises(AssertionError):
+            _assert_no_cc_cloudbuild_grants([doc_inline_map])
+
+    def test_rejects_member_alias_local_bypass(self):
+        doc = hcl2.loads("""
+locals {
+  cc_primary = local.cc_sa_email
+  cc_alias   = local.cc_primary
+}
+resource "google_project_iam_member" "cc_aliased" {
+  project = var.project_id
+  role    = "roles/cloudbuild.builds.create"
+  member  = "serviceAccount:${local.cc_alias}"
+}
+""")
+        with self.assertRaises(AssertionError):
+            _assert_no_cc_cloudbuild_grants([doc])
+
+    def test_rejects_broad_or_non_allowlisted_roles_for_cc(self):
+        for role in ("roles/editor", "roles/owner", "roles/viewer", "roles/iam.securityAdmin"):
+            doc = hcl2.loads(f"""
+resource "google_project_iam_member" "cc_broad" {{
+  project = var.project_id
+  role    = "{role}"
+  member  = "serviceAccount:${{local.cc_sa_email}}"
+}}
+""")
+            with self.assertRaises(AssertionError, msg=role):
+                _assert_no_cc_cloudbuild_grants([doc])
+
+    def test_rejects_custom_role_with_non_literal_permissions_for_cc(self):
+        doc_var = hcl2.loads("""
+resource "google_project_iam_custom_role" "var_perms" {
+  project     = var.project_id
+  role_id     = "ccVarPerms"
+  title       = "Var Perms"
+  permissions = var.extra_cc_permissions
+}
+resource "google_project_iam_member" "cc_var_perms" {
+  project = var.project_id
+  role    = google_project_iam_custom_role.var_perms.name
+  member  = "serviceAccount:${local.cc_sa_email}"
+}
+""")
+        with self.assertRaises(AssertionError):
+            _assert_no_cc_cloudbuild_grants([doc_var])
+
+        doc_concat = hcl2.loads("""
+resource "google_project_iam_custom_role" "concat_perms" {
+  project     = var.project_id
+  role_id     = "ccConcatPerms"
+  title       = "Concat Perms"
+  permissions = concat(["run.services.get"], var.extra_cc_permissions)
+}
+resource "google_project_iam_member" "cc_concat_perms" {
+  project = var.project_id
+  role    = google_project_iam_custom_role.concat_perms.name
+  member  = "serviceAccount:${local.cc_sa_email}"
+}
+""")
+        with self.assertRaises(AssertionError):
+            _assert_no_cc_cloudbuild_grants([doc_concat])
+
+    def test_rejects_unindexed_personas_for_each_bypass(self):
+        doc_for_each = hcl2.loads("""
+resource "google_project_iam_member" "all_personas_cb" {
+  for_each = google_service_account.stackvend_personas
+  project  = var.project_id
+  role     = "roles/cloudbuild.builds.editor"
+  member   = "serviceAccount:${each.value.email}"
+}
+""")
+        with self.assertRaises(AssertionError):
+            _assert_no_cc_cloudbuild_grants([doc_for_each])
+
+        doc_dynamic_index = hcl2.loads("""
+resource "google_project_iam_member" "dyn_persona_cb" {
+  project = var.project_id
+  role    = "roles/cloudbuild.builds.editor"
+  member  = "serviceAccount:${google_service_account.stackvend_personas[var.persona].email}"
+}
+""")
+        with self.assertRaises(AssertionError):
+            _assert_no_cc_cloudbuild_grants([doc_dynamic_index])
+
+        doc_literal_non_cc = hcl2.loads("""
+resource "google_project_iam_member" "cleaner_only" {
+  project = var.project_id
+  role    = "roles/viewer"
+  member  = "serviceAccount:${google_service_account.stackvend_personas["sa-stackvend-sandbox-cleaner"].email}"
+}
+""")
+        cc_grants, _ = _assert_no_cc_cloudbuild_grants([doc_literal_non_cc])
+        self.assertEqual(cc_grants, [])
+
+    def test_rejects_role_expression_bypasses(self):
+        cases = [
+            ('role = var.flag ? "roles/run.viewer" : "roles/cloudbuild.builds.editor"', "ternary"),
+            ('role = replace("roles/run.viewer", "run.viewer", "cloudbuild.builds.editor")', "replace"),
+            ('role = try(var.evil, "roles/run.viewer")', "try"),
+            ('role = lookup(var.role_map, "k", "roles/run.viewer")', "lookup"),
+            ('role = "roles/run.viewer${var.suffix}"', "interpolated_suffix"),
+        ]
+        for role_line, msg in cases:
+            doc = hcl2.loads(f"""
+resource "google_project_iam_member" "cc_bypass" {{
+  project = var.project_id
+  {role_line}
+  member  = "serviceAccount:${{local.cc_sa_email}}"
+}}
+""")
+            with self.assertRaises(AssertionError, msg=msg):
+                _assert_no_cc_cloudbuild_grants([doc])
+
+        doc_local_expr = hcl2.loads("""
+locals {
+  bad_role = replace("roles/run.viewer", "run.viewer", "cloudbuild.builds.editor")
+}
+resource "google_project_iam_member" "cc_local_expr" {
+  project = var.project_id
+  role    = local.bad_role
+  member  = "serviceAccount:${local.cc_sa_email}"
+}
+""")
+        with self.assertRaises(AssertionError, msg="local_replace"):
+            _assert_no_cc_cloudbuild_grants([doc_local_expr])
+
+    def test_rejects_for_each_merge_and_non_literal_bypasses(self):
+        doc_merge_each = hcl2.loads("""
+resource "google_project_iam_member" "cc_merge_each" {
+  for_each = merge({ a = "roles/run.viewer" }, var.extra)
+  project  = var.project_id
+  role     = each.value
+  member   = "serviceAccount:${local.cc_sa_email}"
+}
+""")
+        with self.assertRaises(AssertionError):
+            _assert_no_cc_cloudbuild_grants([doc_merge_each])
+
+        doc_merge_fixed = hcl2.loads("""
+resource "google_project_iam_member" "cc_merge_fixed" {
+  for_each = merge({ a = "roles/run.viewer" }, var.extra)
+  project  = var.project_id
+  role     = "roles/run.viewer"
+  member   = "serviceAccount:${local.cc_sa_email}"
+}
+""")
+        with self.assertRaises(AssertionError):
+            _assert_no_cc_cloudbuild_grants([doc_merge_fixed])
+
+        doc_var_for_each = hcl2.loads("""
+resource "google_project_iam_member" "cc_var_fe" {
+  for_each = var.extra_roles
+  project  = var.project_id
+  role     = each.value
+  member   = "serviceAccount:${local.cc_sa_email}"
+}
+""")
+        with self.assertRaises(AssertionError):
+            _assert_no_cc_cloudbuild_grants([doc_var_for_each])
+
+        doc_valid = hcl2.loads("""
+locals {
+  safe_role = "roles/run.viewer"
+}
+resource "google_project_iam_custom_role" "safe_custom" {
+  project     = var.project_id
+  role_id     = "safeCustomRole"
+  title       = "Safe"
+  permissions = ["run.services.get"]
+}
+resource "google_project_iam_member" "cc_toset" {
+  for_each = toset(["roles/run.viewer", "roles/browser"])
+  project  = var.project_id
+  role     = each.key
+  member   = "serviceAccount:${local.cc_sa_email}"
+}
+resource "google_project_iam_member" "cc_local_ok" {
+  project = var.project_id
+  role    = local.safe_role
+  member  = "serviceAccount:${local.cc_sa_email}"
+}
+resource "google_project_iam_member" "cc_path_ok" {
+  project = var.project_id
+  role    = "projects/${var.project_id}/roles/safeCustomRole"
+  member  = "serviceAccount:${local.cc_sa_email}"
+}
+""")
+        cc_grants, checked_custom = _assert_no_cc_cloudbuild_grants([doc_valid])
+        self.assertEqual(len(cc_grants), 3)
+        self.assertIn("safe_custom", checked_custom)
+
+    def test_rejects_fixed_member_for_each_partition_bypass(self):
+        doc = hcl2.loads("""
+resource "google_project_iam_member" "cc_fixed_member" {
+  for_each = {
+    cc    = { sa = local.cc_sa_email, role = "roles/run.viewer" }
+    other = { sa = "sa-other@example.iam.gserviceaccount.com", role = "roles/cloudbuild.builds.editor" }
+  }
+  project = var.project_id
+  role    = each.value.role
+  member  = "serviceAccount:${local.cc_sa_email}"
+}
+""")
+        with self.assertRaises(AssertionError):
+            _assert_no_cc_cloudbuild_grants([doc])
+
+    def test_rejects_for_each_key_identified_cc_bypass(self):
+        doc_bad = hcl2.loads("""
+resource "google_project_iam_member" "cc_keyed" {
+  for_each = {
+    "sa-stackvend-control-center" = { sa = "other@example.iam.gserviceaccount.com", role = "roles/cloudbuild.builds.editor" }
+    other                         = { sa = "other2@example.iam.gserviceaccount.com", role = "roles/run.viewer" }
+  }
+  project = var.project_id
+  role    = each.value.role
+  member  = "serviceAccount:${each.value.sa}"
+}
+""")
+        with self.assertRaises(AssertionError):
+            _assert_no_cc_cloudbuild_grants([doc_bad])
+
+        doc_partitioned_ok = hcl2.loads("""
+resource "google_project_iam_member" "partitioned_ok" {
+  for_each = {
+    cc    = { member = "serviceAccount:${local.cc_sa_email}", role = "roles/browser" }
+    other = { member = "serviceAccount:sa-other@example.iam.gserviceaccount.com", role = "roles/viewer" }
+  }
+  project = var.project_id
+  role    = each.value.role
+  member  = each.value.member
+}
+""")
+        cc_grants, _ = _assert_no_cc_cloudbuild_grants([doc_partitioned_ok])
+        self.assertEqual(len(cc_grants), 1)
+
+    def test_rejects_disallowed_role_in_billing_iam_parser_gap(self):
+        with self.assertRaises(AssertionError):
+            _assert_billing_iam_roles_allowed('resource "x" "y" {\n  role = "roles/editor"\n}\n')
+        with self.assertRaises(AssertionError):
+            _assert_billing_iam_roles_allowed('resource "x" "y" {\n  role = "roles/billing.admin"\n}\n')
+        _assert_billing_iam_roles_allowed('# roles/editor\nresource "x" "y" {\n  role = "roles/billing.viewer"\n}\n')
+
+    def test_rejects_iam_policy_data_block_non_literal_members(self):
+        doc_var = hcl2.loads("""
+data "google_iam_policy" "dyn_var" {
+  binding {
+    role    = "roles/cloudbuild.builds.editor"
+    members = var.dynamic_members
+  }
+}
+""")
+        with self.assertRaises(AssertionError):
+            _assert_no_cc_cloudbuild_grants([doc_var])
+
+        doc_interp = hcl2.loads("""
+data "google_iam_policy" "dyn_interp" {
+  binding {
+    role    = "roles/cloudbuild.builds.editor"
+    members = ["serviceAccount:${var.dynamic_sa}"]
+  }
+}
+""")
+        with self.assertRaises(AssertionError):
+            _assert_no_cc_cloudbuild_grants([doc_interp])
+
+        doc_ok = hcl2.loads("""
+data "google_iam_policy" "literal_non_cc" {
+  binding {
+    role    = "roles/viewer"
+    members = ["serviceAccount:sa-other@example.iam.gserviceaccount.com"]
+  }
+}
+""")
+        cc_grants, _ = _assert_no_cc_cloudbuild_grants([doc_ok])
+        self.assertEqual(cc_grants, [])
 
 
 if __name__ == "__main__":

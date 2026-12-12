@@ -78,7 +78,7 @@ from .preflight_validator import (
 )
 from .lead_orchestrator import LeadDeveloperOrchestrator
 from .swarm_dispatcher import FILES_REASK_PREVIOUS_ATTEMPT, JSON_REASK_PREVIOUS_ATTEMPT, SwarmDispatcher
-from .swarm_schemas import SwarmExecutionMode, LeadDeveloperDecompositionPlan
+from .swarm_schemas import JuniorPersona, SwarmExecutionMode, LeadDeveloperDecompositionPlan
 from .terraform_engine import (
     AppAdminEnvCollision,
     FirestoreIndexIdInvalid,
@@ -120,7 +120,7 @@ try:
     from .topology_wiring import (cloudrun_probe_services, deployed_view, health_probe_rule, legacy_vpc_connector,
                                   non_cloudrun_services, primary_network_purposes, topology_contract_rule, topology_env_vars,
                                   topology_network_purposes, topology_scaling, topology_vpc_connector,
-                                  workflow_services)
+                                  value_notes_prompt_block, workflow_services)
     from .hallucination_runtime import get_runtime, wait_for_validate_ready
     from .platform_facts import (FACT_PURPOSE, FactsHolder, FactsUnavailable, committed_fact_values,
                                  has_existing_network, load_ipam_pool, render_fact_tfvars, render_fact_variables,
@@ -137,7 +137,7 @@ except ImportError:
                                                  legacy_vpc_connector,
                                                  non_cloudrun_services, primary_network_purposes, topology_contract_rule,
                                                  topology_env_vars, topology_network_purposes, topology_scaling,
-                                                 topology_vpc_connector, workflow_services)
+                                                 topology_vpc_connector, value_notes_prompt_block, workflow_services)
     from developer_agent.hallucination_runtime import get_runtime, wait_for_validate_ready
     from developer_agent.platform_facts import (FACT_PURPOSE, FactsHolder, FactsUnavailable,  # noqa: F401
                                                 committed_fact_values, has_existing_network, load_ipam_pool,
@@ -2067,6 +2067,7 @@ class DeveloperAgent:
                     dispatcher = SwarmDispatcher(genai_client=self.genai_client, model_name=model, db=self.db)
                     if intent_run is not None:   # TI-3: the IaC persona writes the typed intent
                         dispatcher.iac_intent = intent_run
+                    dispatcher.topology = compute_intent.topology
                     dispatcher.app_auth_rule = app_auth_rule   # DIRECT-IAP-SKILL-VERIFY
                     dispatcher.read_view = self._committed_read_view(product_id)   # COMMITTED-READ-VIEW
                     dispatcher.deadline = deadline   # SLOW-CALL-FALLBACK: None = no stage bound
@@ -3020,14 +3021,18 @@ class DeveloperAgent:
             dispatcher.iac_intent = inputs.iac_intent
 
         def repair(task: Any) -> Dict[str, Any]:
+            used_fallback_contract = False
             try:
                 from .juniors.prompt_registry import resolve_junior_prompt
                 system_instruction = resolve_junior_prompt(task.persona, db=self.db)
             except Exception:  # noqa: BLE001 - single-turn / lead files: the developer system prompt
+                used_fallback_contract = True
                 system_instruction = build_developer_system_prompt(
                     service_names=inputs.compute_intent.service_names,  # row L3-PRB-t
                     **({"wiring_contract": topology_contract_rule(
                         inputs.compute_intent.topology,
+                        iac_intent=inputs.iac_intent is not None,
+                        generated_secrets=getattr(inputs.iac_intent, "generated_secrets", None),
                         manifest_paths=dag_manifest_paths(inputs.task_dag, inputs.compute_intent.topology) or None)}
                        if inputs.compute_intent.topology is not None else {}))  # lane 10
             system_instruction = with_app_auth_rule(system_instruction, inputs.app_auth_rule,
@@ -3035,6 +3040,15 @@ class DeveloperAgent:
             if inputs.iac_intent is not None and intent_contract.repair_task_needs_intent_prompt(task.files_to_fix):
                 system_instruction = intent_contract.repair_system_instruction(inputs.iac_intent, task.persona,
                                                                                system_instruction, task.files_to_fix)
+            if (not used_fallback_contract and inputs.compute_intent.topology is not None
+                    and task.persona not in (JuniorPersona.IAC_ENGINEER.value, JuniorPersona.DEVOPS_ENGINEER.value)):
+                env_block = value_notes_prompt_block(
+                    inputs.compute_intent.topology,
+                    task.files_to_fix,
+                    iac_intent=inputs.iac_intent is not None,
+                )
+                if env_block:
+                    system_instruction = f"{system_instruction}\n\n{env_block}\n"
             size = getattr(task, "files_to_fix_tokens", None)
             # SLOW-CALL-FALLBACK: a fallback model's bound is sized for its own family from the same task size
             sizing = ((lambda m: (repair_call_max_output_tokens(rt.settings, size, model=m),

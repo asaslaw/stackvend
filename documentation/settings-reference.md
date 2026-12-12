@@ -1069,15 +1069,18 @@ works on an install that already runs `0.9.1-preview.2` or later, for the releas
   workload runs are refused (maintenance mode) until it ends; runs already in progress continue.
 * **Approval.** By default an administrator must approve this build in the Google Cloud console (Cloud Build ▸ History)
   within 60 minutes of the request; the card says so while it waits. A build approved later refuses to start (its
-  lease no longer covers a whole 2-hour build); clear the lease and request again. Approve only a build whose
-  `_REQUEST_ID` substitution matches a request you just made: find the build in Cloud Build ▸ History by that
-  substitution (the card links Cloud Build ▸ History; its link to this build appears only once the build starts,
-  after approval). An operator can turn the approval off in the install's tfvars.
+  lease no longer covers a whole 2-hour build); clear the lease and request again. While the request waits, the card
+  shows **Open this request's build ↗**, which opens Cloud Build ▸ History filtered to that request's `_REQUEST_ID`
+  substitution (its direct build log link appears only once the build starts, after approval).
+  Approve only a request you made yourself, or one whose requester (named on this card) confirms it to you outside StackVend, made in the last 60 minutes by pressing **Update StackVend**, **Retry** or **Roll back services**. The console cannot show what this build installs. If no one you trust started it, reject it and check Settings ▸ Upgrades ▸ Release source.
+  In the console, the build's trigger must be `stackvend-platform-upgrade` and its state Awaiting approval. The build's `_REQUEST_ID` substitution must equal the request id shown on this card. If more than one build shows, approve only one.
+  An operator can turn the approval off with `platform_upgrade_approval_required` ([Configuration](configuration.md#platform-variables-project_idtfvars)): with it off, a taken-over Control Center can deploy code signed by a key it chooses; keep it on.
 * **What the build checks again** before it changes anything: the tag's signature against the trusted keys of the
   release source, that the tag still points at the commit you confirmed, no downgrade, the platform guard
   (`NEEDS_APPLY_SH` stops it with the terminal steps), that the update check is on and that the release source did not
-  change since you pressed the button. Then it builds every image (nothing is deployed unless all build), deploys them
-  with the Control Center last, and checks health.
+  change since you pressed the button. The trusted keys and the release source are the ones set in Settings ▸ Upgrades,
+  so these checks stop a change made after the request, not a source chosen by whoever controls the Control Center. Then
+  it builds every image (nothing is deployed unless all build), deploys them with the Control Center last, and checks health.
 * **Progress.** The card shows the stage, each component's result (built, deployed, healthy, check failed, rolled
   back), the build log link and any refusal with its code and steps.
 * **One at a time.** A second upgrade is refused while one holds the lease, and the release source cannot be changed
