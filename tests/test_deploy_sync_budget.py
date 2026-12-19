@@ -5,7 +5,8 @@ deploy's start every OpenTofu command of that deploy runs for at most min(its ow
 due to start after the deadline is not started, and at the deadline the AQ-5 behavior applies unchanged (SIGINT, the
 grace period, SIGKILL; result and deploy error_class TOFU_TIMEOUT). Fable RT F1: the budget is the 1800 s request
 limit minus the SIGINT grace, the pipe drain and a 60 s response margin (1470 s); the 1800 s is pinned to
-infra/platform/main.tf and to both sync callers (Control Center Express, vending redeploy).
+infra/platform/main.tf and to both sync callers (vending redeploy waits exactly the limit; Control Center Express waits
+60 s past it, so the server or Cloud Run answers first).
 
 Negative tests (Do No Harm): a fast deploy with a budget returns the impl's result object unchanged and its commands'
 results exactly as before; commands outside a deploy, a deploy without a budget, the in-process /deploy-async path and
@@ -105,7 +106,7 @@ def _module_constant(relpath, name):
     return values[0]
 
 
-def test_request_limit_matches_the_platform_service_timeout_and_both_sync_callers():
+def test_request_limit_matches_the_platform_service_timeout_and_pins_the_sync_callers():
     hcl2 = pytest.importorskip("hcl2", reason="python-hcl2 (terraform MCP requirement) not installed")
     tf = _import_service()
     with open(os.path.join(REPO, "infra", "platform", "main.tf"), encoding="utf-8") as fh:
@@ -119,9 +120,10 @@ def test_request_limit_matches_the_platform_service_timeout_and_both_sync_caller
     template = services[0]["template"]
     template = template[0] if isinstance(template, list) else template
     assert template["timeout"] == f"{tf.SYNC_REQUEST_LIMIT_S:.0f}s" == "1800s"
-    # the two sync /deploy callers wait exactly the same request limit
+    # vending's redeploy waits exactly the request limit; the Control Center's Express deploy waits 60 s past it, so
+    # the server's typed answer or Cloud Run's 504 arrives before the client gives up
     assert _module_constant("apps/control-center/routes/workloads.py", "EXPRESS_DEPLOY_TIMEOUT_SECONDS") \
-        == tf.SYNC_REQUEST_LIMIT_S
+        == tf.SYNC_REQUEST_LIMIT_S + 60
     assert _module_constant("apps/project-vending/vending.py", "REDEPLOY_REQUEST_BUDGET_S") == tf.SYNC_REQUEST_LIMIT_S
 
 

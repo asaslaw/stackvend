@@ -1,0 +1,35 @@
+{
+  "_fixture": "FD-281 step 1 G2 fixture: a read-only GET answer for child project ex01-p9b (example 01, Private (IAP)), taken 2026-12-17 19:25Z with the stackvend13 admin login. Redacted: service-account emails (no project number appeared). Label values exactly as Google returned them. Query: timeSeries.list, filter metric.type=pubsub.googleapis.com/subscription/push_request_count, interval 2026-12-17T18:25:55Z..19:25:55Z, ALIGN_DELTA 3600s, REDUCE_SUM, group by resource.label.subscription_id, metric.label.response_class, metric.label.response_code. The canary's query (since the Fable review) also groups by resource.label.project_id, so the label is asked for; this answer already carried it.",
+  "timeSeries": [
+    {
+      "metric": {
+        "labels": {
+          "response_class": "remote_server_4xx",
+          "response_code": "auth_required_401"
+        },
+        "type": "pubsub.googleapis.com/subscription/push_request_count"
+      },
+      "resource": {
+        "type": "pubsub_subscription",
+        "labels": {
+          "subscription_id": "ex01-p9b-test-events-inbound-sub",
+          "project_id": "ex01-p9b"
+        }
+      },
+      "metricKind": "DELTA",
+      "valueType": "INT64",
+      "points": [
+        {
+          "interval": {
+            "startTime": "2026-12-17T18:25:55Z",
+            "endTime": "2026-12-17T19:25:55Z"
+          },
+          "value": {
+            "int64Value": "2050"
+          }
+        }
+      ]
+    }
+  ],
+  "unit": "1"
+}

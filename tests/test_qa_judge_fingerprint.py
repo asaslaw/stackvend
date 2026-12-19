@@ -5,6 +5,7 @@ that task's committed target file (so QA-FEEDBACK can repair it); since QA-JUDGE
 exactly one committed target (tests/test_qa_judge_file_mapping.py covers the typed path and the multi-target case)."""
 
 import hermetic_guard  # noqa: F401,E402  (must stay the first import: tests/hermetic_guard.py)
+from platform_settings_defaults import default_platform_settings  # noqa: F401,E402  (autouse)
 
 import hashlib
 import json

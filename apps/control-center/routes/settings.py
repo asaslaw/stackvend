@@ -10,7 +10,7 @@ import os
 import re
 import sys
 import time
-from typing import Any, Dict, List, Literal, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Union
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -53,6 +53,9 @@ from schemas import (
     UpdateBundleRequest,
     CustomBundlesListResponse,
 )
+
+if TYPE_CHECKING:
+    import httpx
 
 try:
     from shared.module_inspector import (
@@ -1767,7 +1770,7 @@ def make_vending_request(
     method: str,
     path: str,
     json_body: Optional[Dict[str, Any]] = None,
-    timeout: float = 60.0,
+    timeout: Union[float, "httpx.Timeout"] = 60.0,
     request: Optional[Request] = None,
 ) -> Optional[Any]:
     main_mod = get_caller_main_module()
@@ -1803,7 +1806,7 @@ def make_terraform_request(
     method: str,
     path: str,
     json_body: Optional[Dict[str, Any]] = None,
-    timeout: float = 120.0,
+    timeout: Union[float, "httpx.Timeout"] = 120.0,
     request: Optional[Request] = None,
 ) -> Optional[Any]:
     main_mod = get_caller_main_module()

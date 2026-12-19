@@ -2,7 +2,7 @@
 Pydantic schemas for the Compliance Agent with fallback support.
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from . import profiles as _profiles
 
@@ -63,6 +63,10 @@ class ComplianceAuditResponse(BaseModel):
     # (compliance_agent/access_advisory.py). Non-empty: the run waits for plan approval and the card shows it.
     access_advisories: List[Dict[str, Any]] = Field(default_factory=list, description="Typed access warnings (plan approval)")
     access_advisories_omitted: int = Field(default=0, ge=0, description="Advisories beyond the first 50, counted only")
+    # FD-281 §7.5: the stored access mode (`workloads/{pid}.access.mode`, None = no record) the advisories were computed
+    # on. Set only when it was read; the decision record carries it only then (`model_fields_set`).
+    access_mode_basis: Optional[Literal["PUBLIC_APP", "PRIVATE_IAM", "PRIVATE_IAP"]] = Field(
+        default=None, description="Stored access mode the access advisories were computed on")
 
 
 

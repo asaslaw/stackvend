@@ -390,13 +390,11 @@ def test_force_unlock_per_workload_without_a_brokered_deployer_is_typed(tf, tmp_
     assert (res["status"], res["error_class"]) == ("FAILED", "RUNNER_IDENTITY_NOT_REGISTERED")
 
 
-@pytest.mark.parametrize("found", [None, "ordinary"])
-def test_force_unlock_proceeds_for_an_ordinary_or_absent_lock(tf, tmp_path, monkeypatch, found):
-    """Negative (Do No Harm): an ordinary OpenTofu lock, or no lock object, unlocks exactly as before."""
+def test_force_unlock_proceeds_for_an_ordinary_lock(tf, tmp_path, monkeypatch):
+    """Negative (Do No Harm): an ordinary OpenTofu lock matching the request ID unlocks exactly as before."""
     svc = _svc(tf, tmp_path)
     body = {"ID": "x", "Operation": "OperationTypeApply", "Who": "cnb@localhost"}
-    monkeypatch.setattr(svc, "_read_state_lock_object",
-                        lambda pid, bucket, **kw: None if found is None else (_info(body), body))
+    monkeypatch.setattr(svc, "_read_state_lock_object", lambda pid, bucket, **kw: (_info(body), body))
     calls = []
 
     def run(cmd, cwd, env=None, iac_engine=None):
@@ -410,6 +408,23 @@ def test_force_unlock_proceeds_for_an_ordinary_or_absent_lock(tf, tmp_path, monk
     backend = _read(os.path.join(calls[0][1], "backend.tf"))
     assert backend == ('terraform {\n  backend "gcs" {\n    bucket = "' + PLATFORM_BUCKET + '"\n    prefix = '
                        f'"workloads/{PID}"\n  }}\n}}\n')
+
+
+def test_force_unlock_refuses_when_no_lock_object_exists(tf, tmp_path, monkeypatch):
+    """When no lock object exists in the state bucket, force_unlock refuses with STATE_NOT_LOCKED and runs nothing."""
+    svc = _svc(tf, tmp_path)
+    monkeypatch.setattr(svc, "_read_state_lock_object", lambda pid, bucket, **kw: None)
+    monkeypatch.setattr(svc, "_run_subprocess", lambda *a, **kw: pytest.fail("tofu must not run"))
+    res = svc.force_unlock(product_id=PID, lock_id="77", trace_id="t1")
+    assert res == {
+        "status": "FAILED",
+        "error_class": "STATE_NOT_LOCKED",
+        "error": f"STATE_NOT_LOCKED: no lock object exists at gs://{PLATFORM_BUCKET}/workloads/{PID}/default.tflock. "
+                 "Nothing was unlocked.",
+        "product_id": PID,
+        "lock_id": "77",
+        "operator_required": True,
+    }
 
 
 # ------------------------------------------------------------------------------------------------ STATE_LOCKED text

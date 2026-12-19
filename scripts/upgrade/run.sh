@@ -19,6 +19,8 @@ UP_HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "${UP_HERE}/lib.sh"
 up_load || exit $?
 W="${SV_UP_WORK}"
+# no failure record from an earlier run: summary() reads failure.json on every call
+rm -f "${W}/build-failure.json" "${W}/failure.json"
 
 # progress fields from the stage results (JSON files that exist)
 summary() {
@@ -33,6 +35,20 @@ for stem in stems:
 p = os.path.join(w, "ready.txt")
 if os.path.exists(p):
     out["terraform_ready"] = open(p).read().strip()
+# a failed BUILDING stage's reason: exactly code, message and build_failed, never another key; never fatal
+fp = os.path.join(w, "failure.json")
+if os.path.exists(fp):
+    try:
+        with open(fp, encoding="utf-8") as fh:
+            f = json.load(fh)
+        ok = (isinstance(f, dict) and isinstance(f.get("code"), str) and isinstance(f.get("message"), str)
+              and isinstance(f.get("build_failed"), list) and all(isinstance(n, str) for n in f["build_failed"]))
+    except Exception:
+        ok = False
+    if ok:
+        out.update({k: f[k] for k in ("code", "message", "build_failed")})
+    else:
+        print("stackvend-upgrade: warning: failure.json unreadable; the record keeps no reason", file=sys.stderr)
 json.dump(out, sys.stdout)
 PY
     echo "${W}/summary.json"
@@ -78,10 +94,17 @@ rc=$?
 if [ "${rc}" -eq 80 ]; then finish REFUSED_PLATFORM_NOT_READY PREFLIGHT "${rc}"; fi
 [ "${rc}" -eq 0 ] || finish FAILED_PREFLIGHT PREFLIGHT "${rc}"
 
-up_progress RUNNING BUILDING
+up_progress RUNNING BUILDING "$(summary preflight)"
 bash "${UP_HERE}/build.sh"
 rc=$?
-[ "${rc}" -eq 0 ] || finish FAILED_BUILDING BUILDING "${rc}"
+if [ "${rc}" -ne 0 ]; then
+    known=()
+    for e in "${SERVICES[@]}" "${JOBS[@]}"; do known+=("${e%%:*}"); done
+    up_stage_py failure-of --status "${rc}" --file "${W}/build-failure.json" --out "${W}/failure.json" \
+        --known "${known[@]}" \
+        || { rm -f "${W}/failure.json"; echo "stackvend-upgrade: warning: the failure reason was not recorded" >&2; }
+    finish FAILED_BUILDING BUILDING "${rc}"
+fi
 
 bash "${UP_HERE}/deploy.sh"
 dep=$?

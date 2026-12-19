@@ -30,6 +30,8 @@ _tf_service_spec.loader.exec_module(tf_service_mod)
 TerraformService = tf_service_mod.TerraformService
 IaCEngineDowngradeBlockedError = tf_service_mod.IaCEngineDowngradeBlockedError
 
+_PINNED_ENGINE_OS_ARCH = "linux_amd64"   # P9-FD240: the Cloud Run platform; never the machine running the test
+
 
 class TestOpenTofuDualEngine(unittest.TestCase):
     """Test suite for OpenTofu v1.9.0 and Terraform v1.5.7 dual-engine runtime."""
@@ -48,12 +50,23 @@ class TestOpenTofuDualEngine(unittest.TestCase):
     def test_opentofu_binary_resolution(self):
         """OpenTofu engine resolves to the verified `tofu_<version>` binary (RT14-22: never a PATH or a cached
         unverified file; a failed download is the typed EngineUnverifiable, never the bare name)."""
+        # P9-FD240: the platform is pinned (bound patch on this file-loaded module) and must have the 1.9.0 row, so
+        # the failed-download path is what runs on every host (not the early no-row refusal).
+        self.assertTrue(
+            tf_service_mod._binary_checksums_module().expected_sha256("opentofu", "1.9.0", _PINNED_ENGINE_OS_ARCH),
+            "P9-FD240: pinned platform lost its row")
         with patch.dict(os.environ, {"OPENTOFU_VERSION": "1.9.0"}), \
                 patch.object(tf_service_mod.shutil, "which", return_value="/usr/local/bin/tofu"), \
-                patch.object(tf_service_mod._binary_checksums_module(), "fetch_to", side_effect=OSError("offline")):
+                patch.object(tf_service_mod, "engine_os_arch", return_value=_PINNED_ENGINE_OS_ARCH) as os_arch, \
+                patch.object(tf_service_mod._binary_checksums_module(), "fetch_to",
+                             side_effect=OSError("offline")) as fetch:
             with self.assertRaises(tf_service_mod.EngineUnverifiable) as ctx:
                 self.service._ensure_binary(engine="tofu")
         self.assertEqual(ctx.exception.error_class, "ENGINE_UNVERIFIABLE")
+        self.assertIn("OSError", str(ctx.exception))
+        self.assertEqual(fetch.call_count, 1)
+        self.assertTrue(fetch.call_args[0][0].endswith("tofu_1.9.0_linux_amd64.zip"), fetch.call_args)
+        os_arch.assert_called_once_with()
 
     def test_guardrail_1_downgrade_blocked_when_prior_state_is_tofu(self):
         """G1: Blocking OpenTofu -> Terraform downgrade with IaCEngineDowngradeBlockedError."""

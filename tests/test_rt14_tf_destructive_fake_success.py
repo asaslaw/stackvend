@@ -696,6 +696,58 @@ def test_rt14_22_os_arch_equals_the_validate_service():
     assert "fetch_to" in attrs and not attrs & {"urlretrieve", "urlopen"}
 
 
+@pytest.mark.parametrize("system,machine,expected", [
+    ("Linux", "x86_64", "linux_amd64"),      # Cloud Run
+    ("Linux", "aarch64", "linux_arm64"),     # the P9-FD236 sandbox VM
+    ("Darwin", "arm64", "darwin_arm64"),     # owner/dev Macs
+    ("Darwin", "x86_64", "darwin_amd64"),
+    ("Linux", "AMD64", "linux_amd64"),
+    ("Linux", "riscv64", "linux_riscv64"),   # an unknown machine is passed through
+])
+def test_p9_fd240_os_arch_mapping_is_host_independent(monkeypatch, system, machine, expected):
+    """P9-FD240: the engine tests pin `engine_os_arch`, so the mapping itself (and its parity with /validate's
+    `host_os_arch`) is checked here for every platform, on any host."""
+    import importlib.util
+    import sys
+    sys.path.insert(0, str(TF_DIR))
+    try:
+        spec = importlib.util.spec_from_file_location("rt14_validate_probe", TF_DIR / "validate_service.py")
+        vs = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(vs)
+    finally:
+        sys.path.remove(str(TF_DIR))
+    svc_mod = _service_mod()
+    monkeypatch.setattr("platform.system", lambda: system)
+    monkeypatch.setattr("platform.machine", lambda: machine)
+    assert svc_mod.engine_os_arch() == vs.host_os_arch() == expected
+
+
+@pytest.mark.parametrize("engine,version,engine_key", [("OPENTOFU", "1.9.0", "opentofu"),
+                                                       ("TERRAFORM", "1.5.7", "terraform")])
+def test_p9_fd240_unpinned_platform_is_refused_before_any_download(tmp_path, engine, version, engine_key):
+    """P9-FD240 negative test. Unlike test_rt14_22_no_pinned_row_is_refused_before_any_download (rows removed by
+    engine/version through `_pin`), this uses the real BINARY_CHECKSUMS, whose rows exist for these versions, and
+    makes them missing by platform only (the P9-FD236 sandbox's situation). The platform is synthetic, so this stays
+    true if arm rows are ever added. Every patch goes on the module `_engine_svc` built the service from."""
+    from unittest.mock import patch
+    svc_mod, svc = _engine_svc(tmp_path)
+    bc = svc_mod._binary_checksums_module()
+    assert bc.expected_sha256(engine_key, version, "linux_amd64")   # the version itself is pinned (real table)
+    with patch.object(svc_mod, "engine_os_arch", return_value="plan9_mips") as os_arch, \
+            patch.object(bc, "fetch_to", side_effect=AssertionError("must not download")) as fetch, \
+            patch.object(svc_mod.shutil, "which", return_value="/usr/local/bin/tofu") as which:
+        with pytest.raises(svc_mod.EngineUnverifiable) as ei:
+            svc._ensure_binary(engine, version)
+    # the message tells the early refusal apart from a reached fetch_to (whose AssertionError the download's
+    # `except Exception` would also turn into EngineUnverifiable)
+    assert "no owner-verified checksum" in str(ei.value) and "plan9_mips" in str(ei.value)
+    assert ei.value.error_class == "ENGINE_UNVERIFIABLE" and ei.value.stage == "engine"
+    fetch.assert_not_called()
+    which.assert_not_called()
+    os_arch.assert_called_once_with()
+    assert not (Path(svc.tooling_dir) / "bin").exists()   # refused before the bin directory is made
+
+
 def test_rt14_04_negative_no_manifest_documents_is_nothing_to_do(tmp_path):
     mod = _k8s_mod()
     sess = _GoogleSession(_CLUSTER_OK)

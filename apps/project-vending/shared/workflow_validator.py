@@ -20,6 +20,46 @@ class WorkflowValidationError(Exception):
         super().__init__(f"{loc}{message}")
 
 
+_SA_RUN = re.compile(r'[a-zA-Z0-9_-]+')
+_SA_TAIL = re.compile(r'[a-zA-Z0-9_-]+\.iam\.gserviceaccount\.com')
+_WORD = re.compile(r'\w')
+
+
+def _iter_expressions(line: str):
+    """The bodies of the GitHub expressions on one line: exactly what the earlier finditer pattern gave
+    (leftmost, non-overlapping, each ending at the first closing pair after its opening), in linear time."""
+    pos = 0
+    while True:
+        start = line.find("${{", pos)
+        if start < 0:
+            return
+        end = line.find("}}", start + 3)
+        if end < 0:
+            return            # no closing pair after this opening, so none after any later opening either
+        yield line[start + 3:end]
+        pos = end + 2
+
+
+def _is_word(line: str, i: int) -> bool:
+    return 0 <= i < len(line) and _WORD.match(line, i) is not None
+
+
+def _find_legacy_sa(line: str):
+    """The text the earlier legacy service-account search matched (a name ending in -sa, not after sa-, followed
+    by @<project>.iam.gserviceaccount.com), or None; in linear time."""
+    for run in _SA_RUN.finditer(line):                  # maximal runs: the old class+ always reaches the run's end
+        r0, e = run.span()
+        if e - r0 < 4 or line[e - 3:e] != "-sa" or not line.startswith("@", e):
+            continue
+        tail = _SA_TAIL.match(line, e + 1)              # one possible split: '.' is not in the class
+        if not tail:
+            continue
+        for s in range(r0, e - 3):                      # leftmost start with a word boundary, not after 'sa-'
+            if _is_word(line, s - 1) != _is_word(line, s) and line[max(0, s - 3):s] != "sa-":
+                return line[s:tail.end()]
+    return None
+
+
 def validate_github_workflow_yaml(content: str, filename: str = "") -> None:
     """
     Validates a GitHub Actions workflow YAML file before commit.
@@ -34,7 +74,7 @@ def validate_github_workflow_yaml(content: str, filename: str = "") -> None:
         raise WorkflowValidationError("Workflow file is empty", filename=filename)
 
     # 1. Check top-level required sections
-    has_name = bool(re.search(r'^name:\s*.+$', content, re.MULTILINE))
+    has_name = bool(re.search(r'^name:(?=\n*[^\n])', content, re.MULTILINE))
     has_on = bool(re.search(r'^on:\s*', content, re.MULTILINE))
     has_jobs = bool(re.search(r'^jobs:\s*', content, re.MULTILINE))
     if not (has_name and has_on and has_jobs):
@@ -72,8 +112,7 @@ def validate_github_workflow_yaml(content: str, filename: str = "") -> None:
             in_top_level_env = stripped.startswith("env:")
 
         # Expression syntax checks on every non-comment line (even inside multiline bash)
-        for match in re.finditer(r'\$\{\{([\s\S]*?)\}\}', line):
-            expr = match.group(1)
+        for expr in _iter_expressions(line):
             # Check for illegal vars.env. or secrets.env. context prefixes
             if re.search(r'\b(?:vars|secrets)\.env\.', expr):
                 raise WorkflowValidationError(
@@ -94,10 +133,10 @@ def validate_github_workflow_yaml(content: str, filename: str = "") -> None:
         # Service Account Naming Convention Guard
         # Prevents legacy non-canonical format like 'example-workload-sa@...'
         # Golden Foundation requires 'sa-<name>@...' (e.g. 'sa-example-workload@...' or 'sa-gh-deployer@...')
-        sa_legacy = re.search(r'\b(?<!sa-)([a-zA-Z0-9_-]+-sa)@[a-zA-Z0-9_-]+\.iam\.gserviceaccount\.com', line)
+        sa_legacy = _find_legacy_sa(line)
         if sa_legacy:
             raise WorkflowValidationError(
-                f"Non-canonical service account format '{sa_legacy.group(0)}' detected at line {idx}. "
+                f"Non-canonical service account format '{sa_legacy}' detected at line {idx}. "
                 "The StackVend Golden Foundation requires service accounts to follow the 'sa-<name>@...' naming convention, not '<name>-sa@...'.",
                 line_number=idx,
                 filename=filename,
@@ -119,7 +158,7 @@ def validate_github_workflow_yaml(content: str, filename: str = "") -> None:
         key_text = stripped[2:].strip() if is_list else stripped
 
         # Match a mapping key definition e.g. "key:", "'key':", or "key: value"
-        key_match = re.match(r'^(?:["\']?([A-Za-z0-9_-]+)["\']?):(?:\s+.*)?$', key_text)
+        key_match = re.match(r'^(?:["\']?([A-Za-z0-9_-]+)["\']?):(?:\s.*)?$', key_text)
         if not key_match:
             continue
 

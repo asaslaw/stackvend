@@ -30,10 +30,12 @@ from google.genai import types  # noqa: E402
 
 import qa_auditor.judge as judge_mod  # noqa: E402
 import shared.gemini_model_config as gmc  # noqa: E402
+import shared.settings as settings_mod  # noqa: E402
 from qa_auditor import DualLensAuditorCoordinator, LensUnavailableError, build_platform_facts  # noqa: E402
 from qa_auditor.adherence_lens import ADHERENCE_RESPONSE_SCHEMA, evaluate_adherence_lens  # noqa: E402
 from qa_auditor.lens_common import parse_judge_json  # noqa: E402
 from qa_auditor.security_lens import SECURITY_RESPONSE_SCHEMA  # noqa: E402
+from shared.agent_evaluator import get_evaluation_model  # noqa: E402
 
 CARBON = "gemini-4-carbon"
 FLASH_IDS = ("gemini-3.8-flash", "gemini-3.7-flash")
@@ -369,3 +371,46 @@ def test_agent_evaluator_copies_are_byte_identical():
     src = os.path.join(REPO_ROOT, "shared", "agent_evaluator.py")
     for d in ("apps/control-center/shared", "apps/orchestrator-gateway/shared", "mcp-servers/terraform/shared"):
         assert filecmp.cmp(src, os.path.join(REPO_ROOT, d, "agent_evaluator.py"), shallow=False), d
+
+
+def _reset_settings_reader(monkeypatch, reader):
+    monkeypatch.setattr(settings_mod, "_read_stored_document", reader)
+    monkeypatch.setattr(settings_mod, "_SETTINGS_CACHE", None)
+    monkeypatch.setattr(settings_mod, "_LAST_FETCH_TIME", 0.0)
+    monkeypatch.setattr(settings_mod, "_LAST_FAILURE", None)
+    monkeypatch.setattr(settings_mod, "_LAST_FAILURE_TIME", 0.0)
+    monkeypatch.setattr(settings_mod, "_WARNED_MODEL_DEFAULTS", set())
+
+
+@pytest.mark.parametrize("env_model,expected", [("gemini-3.7-flash", "gemini-3.7-flash"), (None, gmc.DEFAULT_PRIMARY_MODEL)])
+def test_security_lens_with_empty_stored_architect_model_uses_rule_never_empty(monkeypatch, env_model, expected):
+    from qa_auditor.security_lens import evaluate_security_lens
+    _reset_settings_reader(monkeypatch, lambda project_id=None: {"version": 3, "models": {"architect_model": ""}})
+    if env_model is None:
+        monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    else:
+        monkeypatch.setenv("GEMINI_MODEL", env_model)
+    c = _Client(sdk_response(SEC_OK))
+    seen_models = []
+    orig_gc = c.generate_content
+
+    def record_gc(model, contents, config):
+        seen_models.append(model)
+        return orig_gc(model, contents, config)
+
+    c.generate_content = record_gc
+    monkeypatch.setattr(judge_mod, "_client", c)
+    res = evaluate_security_lens("+x")
+    assert res.passed is True
+    assert seen_models == [expected]
+    assert res.eval_judge_model == expected
+
+
+def test_valid_stored_architect_model_matches_evaluator_and_judge_chain_head(monkeypatch):
+    _reset_settings_reader(
+        monkeypatch,
+        lambda project_id=None: {"version": 3, "models": {"architect_model": "gemini-3.8-flash"}},
+    )
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.7-flash")
+    eval_model = get_evaluation_model()
+    assert eval_model == settings_mod.get_model_cascade_for_agent("architect")[0] == "gemini-3.8-flash"

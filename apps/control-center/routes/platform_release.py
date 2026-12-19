@@ -45,7 +45,7 @@ import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, StrictBool, StrictInt
@@ -705,6 +705,55 @@ def manual_steps(tag: str) -> List[str]:
     return [f"PROJECT_ID=<project> bash scripts/upgrade.sh {tag}"]
 
 
+def installed_range(view: Mapping[str, Any], stamp: Optional[rm.PlatformStamp]
+                    ) -> Tuple[Optional[rm.SemVer], Optional[rm.SemVer]]:
+    """Lowest recorded component release and highest release across recorded components and the platform stamp."""
+    releases: List[rm.SemVer] = []
+    for group in view.get("groups") or []:
+        ver = rm.parse_semver(group.get("release")) if isinstance(group, Mapping) else None
+        if ver is not None:
+            releases.append(ver)
+    low = min(releases, key=lambda v: v.key()) if releases else None
+    stamp_ver = rm.parse_semver(stamp.release) if stamp is not None and stamp.present else None
+    high_pool = releases + ([stamp_ver] if stamp_ver is not None else [])
+    high = max(high_pool, key=lambda v: v.key()) if high_pool else None
+    return low, high
+
+
+def _release_sort_key(item: Tuple[str, List[str]]) -> Tuple[int, Tuple, str]:
+    ver = rm.parse_semver(item[0])
+    return (0, ver.key(), item[0]) if ver is not None else (1, (), item[0])
+
+
+def _installed_releases(view: Mapping[str, Any]) -> Optional[List[Dict[str, Any]]]:
+    """Distinct releases in `view["groups"]` with their components merged; None unless two or more exist."""
+    by_release: Dict[str, List[str]] = {}
+    for group in view.get("groups") or []:
+        rel_str = group.get("release") if isinstance(group, Mapping) else None
+        if isinstance(rel_str, str):
+            by_release.setdefault(rel_str, []).extend(group.get("components") or [])
+    if len(by_release) < 2:
+        return None
+    return [{"release": rel_str, "components": sorted(set(comps))}
+            for rel_str, comps in sorted(by_release.items(), key=_release_sort_key)]
+
+
+def newest_older_than_floor(updates: Optional[Mapping[str, Any]]) -> bool:
+    """True when `floor` is set and the newest release is older than it, or when `floor` is set and either release
+    does not parse (fail closed)."""
+    if not isinstance(updates, Mapping):
+        return False
+    floor_raw = updates.get("floor")
+    if floor_raw is None or floor_raw == "":
+        return False
+    floor = rm.parse_semver(floor_raw)
+    latest = updates.get("latest")
+    newest = rm.parse_semver(latest.get("release") if isinstance(latest, Mapping) else None)
+    if floor is None or newest is None:
+        return True
+    return rm.compare(newest, floor) < 0
+
+
 def check_tags(src: rsrc.ReleaseSource, installed: Optional[str], stamp: Optional[rm.PlatformStamp]) -> Dict[str, Any]:
     try:
         status, body = _github("GET", f"/repos/{src.repository}/releases?per_page=50")
@@ -788,10 +837,12 @@ def get_platform_updates(request: Request, force: bool = False):
                 "update_available": False, "message": UPDATE_CHECK_OFF_MESSAGE,
                 "manual_steps": manual_steps("<tag>"),
                 "changed_by": (doc or {}).get("updated_by"), "changed_at": (doc or {}).get("updated_at")}
-    installed = view["services_release"] or (release_info.current_release().get("release")
-                                             if release_info.current_release().get("release") != "unknown" else None)
     cc_live = live.get(rm.CONTROL_CENTER_SERVICE) or {"error": "READ_FAILED"}
     stamp = None if cc_live.get("error") else rm.stamp_from_annotations(cc_live.get("annotations") or {})
+    low, high = installed_range(view, stamp)
+    installed = str(low) if low is not None else (
+        view["services_release"] or (release_info.current_release().get("release")
+                                    if release_info.current_release().get("release") != "unknown" else None))
     key = (effective.fingerprint, effective.include_previews, installed, stamp)
     now = clock()
     with _cache_lock:
@@ -807,7 +858,13 @@ def get_platform_updates(request: Request, force: bool = False):
         if result.get("status") in CACHED_STATUSES and not manifest_failed:
             with _cache_lock:
                 _updates_cache[key] = (now, result)
-    return {"source": source_view, "platform": view["platform"], **result}
+    response: Dict[str, Any] = {"source": source_view, "platform": view["platform"], **result,
+                                "floor": str(high) if high is not None else None}
+    installed_releases = _installed_releases(view)
+    if installed_releases is not None:
+        response["installed_releases"] = installed_releases
+    response["older_than_install"] = newest_older_than_floor(response)
+    return response
 
 
 # ------------------------------------------------------------------------------------------------ upstream sync toggle

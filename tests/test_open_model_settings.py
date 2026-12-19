@@ -508,6 +508,23 @@ def test_default_client_is_the_agents_client(monkeypatch):
     assert made[-1]["api_key"] == "k" * 20
 
 
+def test_model_check_default_client_defaults_to_global_location(monkeypatch):
+    if CC_DIR not in sys.path:
+        monkeypatch.syspath_prepend(CC_DIR)
+    from services import model_check as mc
+    made = []
+    monkeypatch.setattr("google.genai.Client", lambda **kw: made.append(kw) or SimpleNamespace())
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_LOCATION", raising=False)
+    monkeypatch.delenv("VERTEX_LOCATION", raising=False)
+    monkeypatch.setenv("PROJECT_ID", "mock-stackvend-project")
+    mc.default_client_factory(20.0)
+    assert len(made) == 1
+    assert made[0]["vertexai"] is True
+    assert made[0]["project"] == "mock-stackvend-project"
+    assert made[0]["location"] == "global"
+
+
 # ================================================================================================ FD-7Z page
 def _html():
     return open(os.path.join(CC_DIR, "templates", "dashboard.html"), encoding="utf-8").read()

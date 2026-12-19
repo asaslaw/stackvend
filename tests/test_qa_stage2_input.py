@@ -3,6 +3,7 @@ first, copied golden modules by name only (exact vendoring source), one size bud
 every file the plan names."""
 
 import hermetic_guard  # noqa: F401,E402  (must stay the first import: tests/hermetic_guard.py)
+from platform_settings_defaults import default_platform_settings  # noqa: F401,E402  (autouse)
 
 import difflib
 import os

@@ -450,6 +450,10 @@ TARGET_IS_PLATFORM = "VENDING.TARGET_IS_PLATFORM"
 # other operation error is raised exactly as before. Only the project-create waits classify (a folder create keeps its
 # untyped error).
 PROJECT_QUOTA_EXCEEDED = "VENDING.PROJECT_QUOTA_EXCEEDED"
+LATE_VEND_COMPLETED = "VENDING.LATE_VEND_COMPLETED"
+LATE_VEND_AFTER_ABANDON = "VENDING.LATE_VEND_AFTER_ABANDON"
+LATE_VEND_NOTE_UNWRITTEN = "VENDING.LATE_VEND_NOTE_UNWRITTEN"
+ABANDON_CHECK_UNREAD = "VENDING.ABANDON_CHECK_UNREAD"
 GRPC_RESOURCE_EXHAUSTED = 8
 QUOTA_FAILURE_TYPE = "type.googleapis.com/google.rpc.QuotaFailure"
 PROJECT_QUOTA_DOC = ("documentation/known-limitations.md, section 'Every workload uses one Google Cloud project: the "
@@ -858,6 +862,18 @@ def _deploy_error_text(res: Any) -> str:
     return f"HTTP {res.status_code}: {text[:2000]}"
 
 
+def _log_api_enablement(target: str, pending_ops: List[str], failed: List[str], fallback: bool) -> None:
+    if pending_ops:
+        logger.warning(
+            f"VENDING.API_ENABLE_PENDING: API enablement on '{target}' not confirmed done after 60 s "
+            f"(operations {', '.join(pending_ops)}); the runner identity step waits for the APIs it needs, "
+            "the first apply enables the rest"
+        )
+    elif not failed:
+        suffix = " (sequential fallback)" if fallback else ""
+        logger.info(f"Enabled essential GCP APIs on '{target}'{suffix}")
+
+
 class ProjectRepoVendingEngine:
     def __init__(
         self,
@@ -1034,14 +1050,15 @@ class ProjectRepoVendingEngine:
             logger.error(f"Could not record {err.code} on workloads/{product_id}: {rec_err}")
 
     def _ensure_runner_identity(self, product_id: str, project_id: str, project_number: str,
-                                workload: Dict[str, Any]) -> Dict[str, Any]:
+                                workload: Dict[str, Any],
+                                api_wait_s: float = rb.API_CHECK_SYNC_WAIT_S) -> Dict[str, Any]:
         """FD-7L Phase 1, PER_WORKLOAD only: the vend-order ensure_* steps (runner_broker.RunnerIdentityProvisioner)
         after billing, API enablement and the 3c grants. A failure leaves a billed project without a deployer, records
         the class on the workload and fails the vend (the backfill or a re-vend resumes it)."""
         provisioner = rb.RunnerIdentityProvisioner(self.runner_deps)
         try:
             record = provisioner.ensure(product_id=product_id, project_id=project_id, project_number=project_number,
-                                        region=self._runner_identity_region(workload))
+                                        region=self._runner_identity_region(workload), api_wait_s=api_wait_s)
         except ri.RunnerIdentityError as e:
             self._record_runner_identity_failure(product_id, e)
             raise VendingFailure(e.code, e.detail) from None
@@ -1305,7 +1322,7 @@ class ProjectRepoVendingEngine:
         apis = best_effort + [a for a in required if a not in best_effort]
         result["required"], result["requested"] = required, list(apis)
         failed: List[str] = []
-        pending = False
+        pending_ops: List[str] = []
         try:
             if serviceusage is None:
                 from googleapiclient.discovery import build
@@ -1319,7 +1336,7 @@ class ProjectRepoVendingEngine:
                         body={"serviceIds": batch}
                     ).execute()
                     op_name = op.get("name") if isinstance(op, dict) else None
-                    done, op_error = not op_name, None
+                    op_error = None
                     if op_name:
                         logger.info(f"Initiated batch API enablement for {len(batch)} child APIs: {op_name}")
                         poll_start = time.time()
@@ -1331,7 +1348,6 @@ class ProjectRepoVendingEngine:
                                 f"Service Usage operation '{op_name}'",
                             )
                             if answered and isinstance(op_status, dict) and op_status.get("done"):
-                                done = True
                                 if op_status.get("error"):
                                     op_error = json.dumps(op_status.get("error"))[:500]
                                     result["error"] = op_error
@@ -1339,15 +1355,16 @@ class ProjectRepoVendingEngine:
                                     logger.info(f"Batch API enablement completed successfully on '{target_project_id}'.")
                                 break
                             time.sleep(2.0)
+                        else:
+                            pending_ops.append(op_name)
                         if op_error:
                             # atomic batch failed (e.g. one id refused): enable each id on its own, so one refused
                             # REQUIRED id never takes the baseline down with it
                             raise RuntimeError(f"batchEnable operation failed: {op_error}")
-                    pending = pending or not done
-                logger.info(f"Enabled essential GCP APIs on '{target_project_id}'")
+                _log_api_enablement(target_project_id, pending_ops, failed, False)
             except Exception as batch_err:
                 logger.warning(f"Batch API enablement notice ({batch_err}); falling back to sequential enablement...")
-                failed, pending = [], False
+                failed, pending_ops = [], []
                 for api_name in apis:
                     def _enable_api(name=api_name):
                         return serviceusage.services().enable(
@@ -1363,13 +1380,13 @@ class ProjectRepoVendingEngine:
                         )
                     except Exception:
                         failed.append(api_name)
-                logger.info(f"Enabled essential GCP APIs on '{target_project_id}' (sequential fallback)")
+                _log_api_enablement(target_project_id, pending_ops, failed, True)
         except Exception as api_err:
             logger.warning(f"Could not enable APIs via Service Usage: {api_err}")
             failed = list(apis)
             result["error"] = f"{type(api_err).__name__}: {api_err}"[:500]
         result["failed"] = sorted(set(failed))
-        result["status"] = "FAILED" if failed else ("PENDING" if pending else "ENABLED")
+        result["status"] = "FAILED" if failed else ("PENDING" if pending_ops else "ENABLED")
         failed_required = sorted(set(failed) & set(required))
         if failed_required and result["code"] is None:
             result["code"] = "VENDING.API_ENABLE_FAILED"
@@ -1752,6 +1769,7 @@ class ProjectRepoVendingEngine:
         sandbox_designation_source: Optional[str] = None,
         sandbox_ttl_days: Optional[int] = None,
         runner_mode: Optional[str] = None,
+        runner_api_wait_s: float = rb.API_CHECK_SYNC_WAIT_S,
     ) -> Dict[str, Any]:
         """
         Creates a new isolated GCP child project under the Managed Workloads folder,
@@ -2205,11 +2223,13 @@ class ProjectRepoVendingEngine:
         existing_budget = None    # FD-4CI-b: a record that already has a budget keeps it
         kept_switches: List[str] = []   # FD-4CU-b: SRE / scanner switches the existing record already has
         record_unread = False
+        abandoned = None
         if self.db:
             try:
                 cur_doc = self.db.collection("workloads").document(product_id).get()
                 if cur_doc.exists:
-                    cur_data = cur_doc.to_dict() or {}
+                    raw_cur = cur_doc.to_dict()
+                    cur_data = raw_cur if isinstance(raw_cur, dict) else {}
                     if "require_human_code_review" in cur_data:
                         existing_require_review = cur_data.get("require_human_code_review")
                     if "auto_merge" in cur_data:
@@ -2218,6 +2238,7 @@ class ProjectRepoVendingEngine:
                     existing_budget = cur_data.get("budget_ceiling_monthly_usd")
                     kept_switches = [k for k in ("sre_auto_healing_enabled", "refactor_scanner_enabled")
                                      if k in cur_data]
+                    abandoned = cur_data.get("express_vend_abandoned")
             except Exception as e:
                 logger.debug(f"Could not read existing workload record for review settings: {e}")
                 record_unread = True
@@ -2298,6 +2319,20 @@ class ProjectRepoVendingEngine:
             initial_freeze = _freeze_new_workloads_default(self.platform_project_id)
             if initial_freeze or not record_unread:
                 workload_record["code_freeze"] = initial_freeze
+        abandoned_here = isinstance(abandoned, dict) and abandoned.get("trace_id") == trace_id
+        if abandoned_here:
+            workload_record.pop("status", None)
+            logger.warning(
+                f"{LATE_VEND_AFTER_ABANDON}: workloads/{product_id} trace={trace_id} "
+                f"project={target_project_id}; keeping existing workload status"
+            )
+        elif record_unread:
+            unread_at = datetime.now(timezone.utc).isoformat()
+            logger.warning(
+                f"{ABANDON_CHECK_UNREAD}: could not read workloads/{product_id} for trace={trace_id}; "
+                "abandoned-run guard did not run"
+            )
+            workload_record["abandon_check_unread"] = {"trace_id": trace_id, "at": unread_at}
         try:
             self.db.collection("workloads").document(product_id).set(workload_record, merge=True)
             logger.info(f"Registered workload record in Firestore: workloads/{product_id}")
@@ -2319,7 +2354,8 @@ class ProjectRepoVendingEngine:
         #    enablement (3b) and the 3c grants, for every provenanced project (new, re-vend, retry: idempotent).
         runner_identity = None
         if runner_mode == ri.MODE_PER_WORKLOAD:
-            runner_identity = self._ensure_runner_identity(product_id, target_project_id, project_number, doc_data)
+            runner_identity = self._ensure_runner_identity(
+                product_id, target_project_id, project_number, doc_data, api_wait_s=runner_api_wait_s)
 
         result = {
             "status": "PROJECT_VENDED",
@@ -3172,6 +3208,7 @@ class ProjectRepoVendingEngine:
         sandbox_auto_decommission: bool = False,
         sandbox_designation_source: Optional[str] = None,
         sandbox_ttl_days: Optional[int] = None,
+        runner_api_wait_s: float = rb.API_CHECK_SYNC_WAIT_S,
     ) -> Dict[str, Any]:
         """Atomic vending pipeline: creates GCP Project, links Billing, creates GitHub repo, registers in Firestore."""
         clean_pid = product_id.strip().lower()
@@ -3218,6 +3255,7 @@ class ProjectRepoVendingEngine:
             sandbox_designation_source=sandbox_designation_source,
             sandbox_ttl_days=sandbox_ttl_days,
             runner_mode=runner_mode,
+            runner_api_wait_s=runner_api_wait_s,
         )
 
         is_serverless_git = (
@@ -3333,10 +3371,13 @@ class ProjectRepoVendingEngine:
                     workload_update.get(GITHUB_REPOSITORY_IDENTITY_FIELD, existing_repo_identity), repo_full_name)
             self._pin_runner_repository(clean_pid, provider, repo_full_name, repo_id)
 
+        vended_project_id = gcp_res.get("project_id", product_id.lower().replace('_', '-'))
+        self._record_late_vend_completion(clean_pid, trace_id, vended_project_id)
+
         return {
             "status": "WORKLOAD_VENDED",
             "product_id": product_id,
-            "project_id": gcp_res.get("project_id", product_id.lower().replace('_', '-')),
+            "project_id": vended_project_id,
             "project_number": gcp_res.get("project_number", ""),
             "trace_id": trace_id,
             "gcp_project": gcp_res,
@@ -3345,6 +3386,59 @@ class ProjectRepoVendingEngine:
             "summary": (f"Vended GCP Project '{gcp_res.get('project_id')}' and "
                         f"{_vended_repository_label(github_res)} '{github_res.get('repo_name')}' for {product_id}"),
         }
+
+    def _record_late_vend_completion(self, product_id: str, trace_id: str, project_id: str) -> None:
+        """Record a completion note when an abandoned Express vend finishes and still owns a FAILED record."""
+        if not self.db:
+            return
+        try:
+            snap = self.db.collection("workloads").document(product_id).get()
+            data = snap.to_dict() if getattr(snap, "exists", False) else None
+        except Exception as read_err:
+            # Nothing is known about an abandoned run here (most vends have none): a WARNING, not an ERROR.
+            logger.warning(
+                f"{LATE_VEND_NOTE_UNWRITTEN}: could not read workloads/{product_id} to check for an abandoned run "
+                f"of trace={trace_id}; no completion note was checked ({type(read_err).__name__}: {read_err})"
+            )
+            return
+        if not isinstance(data, dict):
+            return
+        abandoned = data.get("express_vend_abandoned")
+        if not isinstance(abandoned, dict):
+            return
+        if (
+            abandoned.get("trace_id") != trace_id
+            or data.get("express_run_trace_id") != trace_id
+            or data.get("status") != "FAILED"
+        ):
+            return
+        abandoned_class = abandoned.get("error_class")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        prev_reason = data.get("failure_reason")
+        try:
+            self.db.collection("workloads").document(product_id).set(
+                {
+                    "failure_reason": (
+                        f"{LATE_VEND_COMPLETED}: the vend of run {trace_id} finished after the Control Center "
+                        f"stopped waiting ({abandoned_class}). Project '{project_id}' exists; nothing was "
+                        "synthesized or deployed. Submit the workload again to deploy it (the vend reuses this "
+                        "project while the workload record names it)."
+                    ),
+                    "late_vend_completion": {
+                        "trace_id": trace_id,
+                        "project_id": project_id,
+                        "completed_at": now_iso,
+                        "abandoned_class": abandoned_class,
+                        "previous_failure_reason": prev_reason,
+                    },
+                },
+                merge=True,
+            )
+        except Exception as note_err:
+            logger.error(
+                f"{LATE_VEND_NOTE_UNWRITTEN}: could not update workloads/{product_id} "
+                f"for late vend trace={trace_id} ({type(note_err).__name__}: {note_err})"
+            )
 
     def _repository_shared_with_other_workload(self, product_id: str, repo_full_name: str) -> Optional[bool]:
         """FD-4CI-b-R1-WIF: True when a workload record other than `product_id`'s names the repository

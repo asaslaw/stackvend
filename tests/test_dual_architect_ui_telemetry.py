@@ -3,10 +3,11 @@ Project Castor: Test Suite for Dual-Architect Flight Deck & UI Observability
 Tests consensus telemetry serialization into StageExecutionDetail,
 Architecture Council roster resolution in /api/platform/agents/{agent_id}/details,
 Glass Pane dynamic subagent resolution (?subagent=critic),
-and graceful fallback handling.
+and the critic record without consensus telemetry (no evaluation synthesized).
 """
 
 import hermetic_guard  # noqa: F401,E402  (must stay the first import: tests/hermetic_guard.py)
+from platform_settings_defaults import default_platform_settings  # noqa: F401,E402  (autouse)
 
 import json
 import os
@@ -119,6 +120,11 @@ class TestDualArchitectUIObservability(unittest.TestCase):
             self.assertEqual(resp.agent_role, "ARCHITECT_RED_TEAM_CRITIC")
             self.assertEqual(resp.avatar_icon, "🧐")
             self.assertIn("Principal Red-Team Reviewer", resp.base_prompt)
+            # no database: the configuration is still shown; the figures are None with the typed read error
+            self.assertEqual(resp.agent_id, "architect_critic")
+            self.assertIsNone(resp.average_adherence)
+            self.assertEqual(resp.metrics_status.code, "METRICS_UNAVAILABLE")
+            self.assertEqual(resp.evaluation_status, "NO_RECORDED_OUTPUT")
 
     def test_lead_architect_roster_resolution(self):
         """Test that get_agent_details resolves primary architect."""
@@ -213,9 +219,12 @@ class TestDualArchitectUIObservability(unittest.TestCase):
             output_obj = json.loads(record.agent_output)
             self.assertEqual(output_obj["consensus_status"], "CONSENSUS_VERIFIED")
             self.assertEqual(len(output_obj["gauntlet_checks"]), 2)
-            self.assertIsNotNone(record.eval_metric)
-            self.assertEqual(record.eval_metric.instruction_adherence_score, 0.98)
-            self.assertEqual(len(record.eval_metric.constraint_violations), 1)
+            self.assertEqual(len(output_obj["findings"]), 1)
+            # the critic's own soundness score is shown as itself, never as an evaluation of the critic
+            self.assertIsNone(record.eval_metric)
+            self.assertEqual(record.critic_soundness, 0.98)
+            self.assertEqual(record.status, "NOTHING_RECORDED")
+            self.assertEqual(record.created_at, "2026-09-23T20:00:00Z")
 
     def test_glass_pane_architect_fallback_when_empty(self):
         """Test graceful degradation when trace has no consensus recorded."""
@@ -243,6 +252,9 @@ class TestDualArchitectUIObservability(unittest.TestCase):
             self.assertEqual(record.stage_name, "architect_critic")
             output_obj = json.loads(record.agent_output)
             self.assertIn("message", output_obj)
+            self.assertIsNone(record.eval_metric)
+            self.assertIsNone(record.critic_soundness)
+            self.assertEqual(record.status, "NOTHING_RECORDED")
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ workload file attribution serialization, and persona attribution in constraint v
 
 import hermetic_guard  # noqa: F401,E402  (must stay the first import: tests/hermetic_guard.py)
 
+import json
 import os
 import sys
 import unittest
@@ -108,6 +109,8 @@ class TestDeveloperSwarmUITelemetry(unittest.TestCase):
             constraint_violations=["Forbidden Dockerfile created: apps/service/Dockerfile"],
             attributed_violations=[violation],
             eval_summary="1 constraint violation detected",
+            eval_judge_model="judge-model",
+            evaluated_at="2026-12-01T00:00:00+00:00",
         )
         dumped = metric.model_dump()
         self.assertEqual(len(dumped["attributed_violations"]), 1)
@@ -115,25 +118,46 @@ class TestDeveloperSwarmUITelemetry(unittest.TestCase):
         self.assertEqual(dumped["attributed_violations"][0]["file_path"], "apps/service/Dockerfile")
 
     def test_evaluator_persona_attribution_parsing(self):
-        """Verify evaluate_agent_execution correctly tags persona and file_path in attributed_violations."""
+        """Verify evaluate_agent_execution keeps the persona and file_path the judge model attributed each violation
+        to (the model's answer is mocked; there is no heuristic attribution)."""
         raw_output = """
         Generated files:
         apps/api/main.py
         apps/api/Dockerfile
         """
-        # Test evaluation with Dockerfile violation
-        metric = evaluate_agent_execution(
-            stage_name="developer",
-            agent_output=raw_output,
-            rendered_prompt="Do not create Dockerfiles. Use Cloud Native Buildpacks.",
-        )
-        self.assertTrue(len(metric.get("constraint_violations", [])) > 0)
-        self.assertTrue(len(metric.get("attributed_violations", [])) > 0)
-        found_docker = any(
-            "Dockerfile" in av.get("violation_message", "") or av.get("file_path") == "Dockerfile"
-            for av in metric.get("attributed_violations", [])
-        )
-        self.assertTrue(found_docker)
+        answer = json.dumps({
+            "instruction_adherence_score": 0.6,
+            "grounding_score": 1.0,
+            "tool_efficiency_score": 0.9,
+            "eval_summary": "A Dockerfile was created despite the Buildpacks rule.",
+            "constraint_violations": ["Forbidden Dockerfile created: apps/api/Dockerfile"],
+            "attributed_violations": [{
+                "persona": "BACKEND_ENGINEER",
+                "file_path": "apps/api/Dockerfile",
+                "violation": "Forbidden Dockerfile created: apps/api/Dockerfile",
+                "severity": "ERROR",
+            }],
+        })
+        # patched in the evaluator's own globals (robust to which `shared` package copy was imported first)
+        with patch.dict(evaluate_agent_execution.__globals__, {
+            "_call_gemini_inference": lambda prompt, model: answer,
+            "get_evaluation_model": lambda db_client=None: "judge-model",
+        }):
+            metric = evaluate_agent_execution(
+                stage_name="developer",
+                agent_output=raw_output,
+                rendered_prompt="Do not create Dockerfiles. Use Cloud Native Buildpacks.",
+            )
+        self.assertEqual(metric["constraint_violations"], ["Forbidden Dockerfile created: apps/api/Dockerfile"])
+        self.assertEqual(metric["attributed_violations"], [{
+            "violation": "Forbidden Dockerfile created: apps/api/Dockerfile", "persona": "BACKEND_ENGINEER",
+            "file_path": "apps/api/Dockerfile", "severity": "ERROR"}])
+        self.assertEqual(metric["eval_judge_model"], "judge-model")
+        # the answer round-trips into the API model with the persona and file kept
+        dumped = AgentEvalMetric(**metric).model_dump()
+        self.assertEqual(dumped["attributed_violations"][0]["persona"], "BACKEND_ENGINEER")
+        self.assertEqual(dumped["attributed_violations"][0]["violation_message"],
+                         "Forbidden Dockerfile created: apps/api/Dockerfile")
 
     def test_builtin_prompts_and_roster_registry(self):
         """Verify junior persona prompts and display metadata are properly registered."""

@@ -14,7 +14,18 @@ up_load || exit $?
 cd "${REPO_ROOT}" || exit 89
 
 W="${SV_UP_WORK}"
-fail() { echo "stackvend-upgrade: FAILED $1: $2" >&2; exit "$3"; }
+fail() {   # fail CODE MESSAGE STATUS: the stderr line, then the typed failure record for the progress record
+    echo "stackvend-upgrade: FAILED $1: $2" >&2
+    up_stage_py failure --code "$1" --message "$2" --out "${W}/build-failure.json" \
+        || echo "stackvend-upgrade: warning: the failure record was not written" >&2
+    exit "$3"
+}
+fail_builds() {   # the aggregate: the same stderr line; stage.py composes the message from the failed names
+    echo "stackvend-upgrade: FAILED BUILD_FAILED ${failed[*]}: nothing was deployed" >&2
+    up_stage_py failure --code BUILD_FAILED --out "${W}/build-failure.json" --builds "${names[@]+"${names[@]}"}" \
+        --failed "${failed[@]+"${failed[@]}"}" || echo "stackvend-upgrade: warning: the failure record was not written" >&2
+    exit 82
+}
 
 pins="$(up_stage_py pins --file "${SV_UP_DIR}/builder-pins.json")" || exit $?
 read -r PACK_VERSION PACK_SHA BUILDER_DEFAULT BUILDER_QA RUN_IMAGE LIFECYCLE_IMAGE <<EOF
@@ -31,7 +42,7 @@ STACKVEND_SOURCE_REPO="${repository}" python3 "${REPO_ROOT}/scripts/common/relea
     || fail BUILD_FAILED "release.json could not be computed" 82
 
 # the pinned pack CLI (SHA-256 checked before it runs)
-mkdir -p "${W}/pack" "${W}/build" "${W}/docker" || exit 89
+mkdir -p "${W}/pack" "${W}/build" "${W}/docker" "${W}/pack-home" || exit 89
 curl -fsSL -o "${W}/pack/pack.tgz" \
     "https://github.com/buildpacks/pack/releases/download/v${PACK_VERSION}/pack-v${PACK_VERSION}-linux.tgz" \
     || fail BUILD_FAILED "could not download pack v${PACK_VERSION}" 82
@@ -65,6 +76,8 @@ build_one() {
     cp "${W}/release.json" "${dir}/release.json" || return 1
     up_stage_py docker-config --region "${UP_REGION}" --out "${W}/docker/${name}" || return 1
     mkdir -p "${W}/report/${name}" || return 1
+    # a new, empty pack home for this build alone (pack keeps volume-keys.toml there; never -p: an existing path fails)
+    mkdir "${W}/pack-home/${name}" || return 1
     # checked again right before this component's build (the up-front pass above refuses before anything is built;
     # this narrows the window for an image planted meanwhile)
     up_stage_py tag-absent --image "${image}" || return 1
@@ -78,7 +91,7 @@ build_one() {
     # --report-output-dir: the digest deployed is the one pack exported (report.toml), never a re-read of the tag.
     # NEVER add pack's trust-builder flag (the builder's own lifecycle would get the registry credentials) or its
     # network flag (build containers must not reach the metadata server and the build identity's token).
-    DOCKER_CONFIG="${W}/docker/${name}" "${PACK}" build "${image}" --builder "${builder}" \
+    DOCKER_CONFIG="${W}/docker/${name}" PACK_HOME="${W}/pack-home/${name}" "${PACK}" build "${image}" --builder "${builder}" \
         --run-image "${RUN_IMAGE}" --lifecycle-image "${LIFECYCLE_IMAGE}" \
         --env "GOOGLE_RUNTIME_IMAGE_REGION=${UP_REGION}" --env GOOGLE_USE_SERVERLESS_RUNTIMES_TARBALLS=true \
         --report-output-dir "${W}/report/${name}" \
@@ -106,11 +119,17 @@ for i in "${!names[@]}"; do
     if wait "${pids[$i]}" && [ -s "${W}/build/${names[$i]}.ref" ]; then
         echo "  built ${names[$i]} -> $(cat "${W}/build/${names[$i]}.ref")"
     else
-        echo "  FAILED ${names[$i]} (log: ${W}/build/${names[$i]}.log)"; tail -20 "${W}/build/${names[$i]}.log" || true
+        echo "  FAILED ${names[$i]} (log: ${W}/build/${names[$i]}.log)"; tail -20 "${W}/build/${names[$i]}.log" | tr -d '\000-\010\013-\037\177' | sed 's/^/    | /' || true
         failed+=("${names[$i]}")
     fi
 done
-[ "${#failed[@]}" -eq 0 ] || fail "BUILD_FAILED ${failed[*]}" "nothing was deployed" 82
+# information only: whether pack kept its keys in the per-component homes (never in the shared one)
+k=0
+for n in "${names[@]+"${names[@]}"}"; do [ ! -f "${W}/pack-home/${n}/volume-keys.toml" ] || k=$((k + 1)); done
+shared=absent
+[ ! -e "${HOME:-}/.pack/volume-keys.toml" ] || shared=PRESENT
+echo "stackvend-upgrade: pack homes: shared=${shared} per-component=${k}/${#names[@]}"
+[ "${#failed[@]}" -eq 0 ] || fail_builds
 
 python3 - "${W}" "${names[@]}" <<'PY'
 import json, os, sys

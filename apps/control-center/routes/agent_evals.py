@@ -1,15 +1,19 @@
 """
-Project Castor: Agent Glass Pane & Continuous Evaluation Routes
-Exposes endpoints for prompt/output trace inspection, Gemini 3.7 Flash LLM-as-a-Judge audits,
-human-in-the-loop ratings, prompt directives, and AI prompt streamlining.
+StackVend: Agent Glass Pane & Evaluation Routes
+Exposes endpoints for prompt/output trace inspection, model-as-a-judge evaluations of recorded agent output (logged in
+`agent_evaluations`), operator reviews (`agent_feedback`), the figures computed from those two logs, prompt directives,
+and prompt streamlining.
 """
 
 from datetime import datetime, timezone
 import json
 import logging
 import os
+import threading
+import time
 import uuid
-from typing import Any, Dict, List, Optional
+from collections import Counter
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Request
 from authz import ADMIN, TRACE, require
@@ -28,6 +32,7 @@ from schemas import (
     FeedbackRating,
     GlassPaneOverviewResponse,
     HumanFeedbackRecord,
+    MetricsStatus,
     StageExecutionTraceRecord,
     SubmitFeedbackRequest,
     StreamlinePromptResponse,
@@ -36,21 +41,43 @@ from schemas import (
 
 try:
     from shared.agent_evaluator import (
+        JUDGED_OUTPUT_CHARS,
+        SCORE_FIELDS,
+        EvaluationUnavailable,
         evaluate_agent_execution,
         get_evaluation_model,
+        is_unit_score,
         streamline_agent_prompt,
     )
 except ImportError:
     from .shared.agent_evaluator import (
+        JUDGED_OUTPUT_CHARS,
+        SCORE_FIELDS,
+        EvaluationUnavailable,
         evaluate_agent_execution,
         get_evaluation_model,
+        is_unit_score,
         streamline_agent_prompt,
     )
 
 try:
-    from shared.settings import PlatformSettingsInvalid, invalidate_settings_cache, validate_settings_document
+    from shared.settings import (
+        PlatformSettingsInvalid,
+        get_model_cascade_for_agent,
+        get_platform_settings,
+        invalidate_settings_cache,
+        model_default_reason,
+        validate_settings_document,
+    )
 except ImportError:
-    from .shared.settings import PlatformSettingsInvalid, invalidate_settings_cache, validate_settings_document
+    from .shared.settings import (
+        PlatformSettingsInvalid,
+        get_model_cascade_for_agent,
+        get_platform_settings,
+        invalidate_settings_cache,
+        model_default_reason,
+        validate_settings_document,
+    )
 
 logger = logging.getLogger("control-center-agent-evals")
 
@@ -73,6 +100,302 @@ def _write_validated_settings(doc_ref, settings_dict):
 router = APIRouter(tags=["Agent Glass Pane & Evals"])
 
 
+# ==============================================================================
+# Evaluate, the evaluation log and reviews
+# ==============================================================================
+
+EVAL_LOG_COLLECTION = "agent_evaluations"   # one small record per evaluation made with Evaluate (the record of truth)
+FEEDBACK_COLLECTION = "agent_feedback"      # one record per operator review
+EVAL_LOG_READ = 1000                        # the newest evaluations read (single-field order, automatic index)
+EVAL_LOG_FIELDS = [
+    "evaluation_id", "trace_id", "stage_doc_id", "role_key", "persona", "task_id", "output_created_at",
+    "evaluated_at", "evaluated_by", "instruction_adherence_score", "grounding_score", "tool_efficiency_score",
+    "judge_model", "constraint_violations", "attributed_violations", "summary", "output_snippet", "output_chars",
+    "judged_chars", "workload_id",
+]
+LOG_MAX_VIOLATIONS = 20
+LOG_MAX_VIOLATION_CHARS = 300
+LOG_MAX_SUMMARY_CHARS = 2000
+LOG_SNIPPET_CHARS = 400
+JUNIOR_PREFIX = "developer_junior_"
+# The rendered prompt the Control Center itself wrote into stand-in architect records before evaluations were logged.
+STANDIN_ARCHITECT_PROMPT = "System prompt for stage: architect"
+
+# Typed status of a stage record in the Evaluate modal.
+STATUS_EVALUATED = "EVALUATED"                  # a logged evaluation of the current output
+STATUS_OUTPUT_CHANGED = "OUTPUT_CHANGED"        # logged evaluations exist, of an earlier output of this record
+STATUS_LEGACY_UNCHECKED = "LEGACY_UNCHECKED"    # an evaluation stored before the log existed: not checked, not counted
+STATUS_STORED_UNREADABLE = "STORED_UNREADABLE"  # a stored evaluation that does not validate
+STATUS_NOT_EVALUATED = "NOT_EVALUATED"          # recorded agent output, no evaluation yet
+STATUS_NOTHING_RECORDED = "NOTHING_RECORDED"    # no recorded agent output that Evaluate can score
+STATUS_EVALUATION_UNREADABLE = "EVALUATION_UNREADABLE"  # the evaluation log could not be read (see metrics_status)
+
+# Review -> role (roster key) for stages without a sub-agent; any other (stage, sub-agent) pair is not counted.
+REVIEW_ROLE_BY_STAGE = {"compliance": "compliance", "qa": "qa-reviewer", "finops": "finops",
+                        "terraform": "gcp-devops", "sre": "sre"}
+
+
+def _junior_personas() -> Tuple[str, ...]:
+    """The six junior persona values, from the roster keys developer_junior_<persona lower case>."""
+    return tuple(k[len(JUNIOR_PREFIX):].upper() for k in AGENT_ROSTER_REGISTRY if k.startswith(JUNIOR_PREFIX))
+
+
+def _eval_target(stage: str, subagent: Optional[str]) -> Optional[Tuple[str, Optional[str]]]:
+    """(recorded document id, persona) Evaluate scores for (stage, subagent), by exact ids only; the document id is
+    also the role key. None: nothing is recorded for that pair (the critic writes only the consensus record; no
+    other stage records agent output)."""
+    sub = (subagent or "").strip()
+    if stage == "architect" and sub in ("", "lead"):
+        return "architect", None
+    if stage == "developer" and sub.upper() in _junior_personas():
+        return f"{JUNIOR_PREFIX}{sub.lower()}", sub.upper()
+    return None
+
+
+def _recorded(doc_id: str, persona: Optional[str], data: Dict[str, Any]) -> bool:
+    """True when the stage record holds output an agent wrote, by exact values: the architect's record names its
+    stage and is not a Control Center stand-in; a persona record carries the persona the swarm wrote; the output is
+    a non-empty string that is not the stand-in text."""
+    output = data.get("agent_output")
+    if not isinstance(output, str) or not output or output == f"Stage {doc_id} executed successfully.":
+        return False
+    if persona is None:
+        return data.get("stage_name") == "architect" and data.get("rendered_prompt") != STANDIN_ARCHITECT_PROMPT
+    return data.get("subagent_persona") == persona
+
+
+def _review_role(stage: str, subagent: Optional[str]) -> Optional[str]:
+    """The roster key a review on (stage, subagent) counts for, or None (not counted)."""
+    sub = (subagent or "").strip()
+    if stage == "architect":
+        return {"": "architect", "lead": "architect", "critic": "architect_critic"}.get(sub)
+    if stage == "developer":
+        if not sub:
+            return "developer"
+        return f"{JUNIOR_PREFIX}{sub.lower()}" if sub.upper() in _junior_personas() else None
+    return None if sub else REVIEW_ROLE_BY_STAGE.get(stage)
+
+
+def _stage_trace_ref(trace_id: str, doc_id: str) -> Any:
+    return db.collection("pipeline_executions").document(trace_id).collection("stage_traces").document(doc_id)
+
+
+def _recorded_target(trace_id: str, stage: str, subagent: Optional[str]) -> Optional[Tuple[str, Optional[str], Any, Dict[str, Any]]]:
+    """(document id, persona, document reference, data) of the recorded agent output for the request, or None."""
+    target = _eval_target(stage, subagent)
+    if target is None:
+        return None
+    doc_id, persona = target
+    ref = _stage_trace_ref(trace_id, doc_id)
+    snap = ref.get()
+    data = (snap.to_dict() or {}) if snap.exists else {}
+    if not snap.exists or not _recorded(doc_id, persona, data):
+        return None
+    return doc_id, persona, ref, data
+
+
+def _signed_in_email(request: Any) -> Optional[str]:
+    """The authenticated user's e-mail address (set by the auth middleware), or None."""
+    email = getattr(getattr(request, "state", None), "user_email", None)
+    return email.strip() if isinstance(email, str) and email.strip() else None
+
+
+def _no_identity(code: str, what: str) -> HTTPException:
+    return HTTPException(status_code=500, detail={"code": code, "message": f"The request has no signed-in user; {what}."})
+
+
+def _cut_metric(metric: Dict[str, Any]) -> Dict[str, Any]:
+    """The evaluation with its texts cut to the log's bounds (the same values go to the log, the stage record and the
+    answer); every text of an attributed violation (violation, persona, file path, severity) is cut like a violation."""
+    return {
+        **metric,
+        "eval_summary": metric["eval_summary"][:LOG_MAX_SUMMARY_CHARS],
+        "constraint_violations": [v[:LOG_MAX_VIOLATION_CHARS] for v in metric["constraint_violations"][:LOG_MAX_VIOLATIONS]],
+        "attributed_violations": [{k: v[:LOG_MAX_VIOLATION_CHARS] if isinstance(v, str) else v for k, v in av.items()}
+                                  for av in metric["attributed_violations"][:LOG_MAX_VIOLATIONS]],
+    }
+
+
+def _run_workload_id(trace_id: str) -> Optional[str]:
+    """The run's workload id (its `product_id`), read with a field mask; None when it is not recorded."""
+    try:
+        snap = db.collection("pipeline_executions").document(trace_id).get(field_paths=["product_id"])
+    except Exception as e:  # noqa: BLE001 - an optional label of the log record; the evaluation itself is valid
+        logger.error(f"EVAL_WORKLOAD_ID_UNREAD: pipeline_executions/{trace_id} product_id not read "
+                     f"({type(e).__name__}: {e}); the evaluation is logged without a workload id")
+        return None
+    value = (snap.to_dict() or {}).get("product_id") if snap.exists else None
+    return value if isinstance(value, str) and value else None
+
+
+def _evaluation_log_record(evaluation_id: str, trace_id: str, doc_id: str, persona: Optional[str],
+                           data: Dict[str, Any], metric: Dict[str, Any], evaluated_by: str) -> Dict[str, Any]:
+    """The log record of one evaluation: scores, judge, cut texts and the start of the judged output; no prompt text
+    and no full output."""
+    output = data["agent_output"]
+    task_id, created = data.get("task_id"), data.get("created_at")
+    return {
+        "evaluation_id": evaluation_id,
+        "trace_id": trace_id,
+        "stage_doc_id": doc_id,
+        "role_key": doc_id,
+        "persona": persona,
+        "task_id": task_id if persona and isinstance(task_id, str) else None,
+        "output_created_at": created if isinstance(created, str) else None,
+        "evaluated_at": metric["evaluated_at"],
+        "evaluated_by": evaluated_by,
+        **{f: metric[f] for f in SCORE_FIELDS},
+        "judge_model": metric["eval_judge_model"],
+        "input_source": "RECORDED",
+        "judge": "MODEL",
+        "constraint_violations": metric["constraint_violations"],
+        "attributed_violations": metric["attributed_violations"],
+        "summary": metric["eval_summary"],
+        "output_snippet": output[:LOG_SNIPPET_CHARS],
+        "output_chars": len(output),
+        "judged_chars": min(len(output), JUDGED_OUTPUT_CHARS),
+        "workload_id": _run_workload_id(trace_id),
+    }
+
+
+def _metric_from(fields: Dict[str, Any]) -> Optional[AgentEvalMetric]:
+    """An AgentEvalMetric from stored evaluation fields, or None when they do not validate (a score that is not a real
+    number in 0..1, a missing judge or time, a wrong type)."""
+    if not isinstance(fields, dict) or not all(is_unit_score(fields.get(f)) for f in SCORE_FIELDS):
+        return None
+    try:
+        return AgentEvalMetric(**fields)
+    except (TypeError, ValueError):   # pydantic's ValidationError is a ValueError
+        return None
+
+
+def _metric_from_log(rec: Dict[str, Any]) -> Optional[AgentEvalMetric]:
+    return _metric_from({
+        **{f: rec.get(f) for f in SCORE_FIELDS},
+        "eval_judge_model": rec.get("judge_model"),
+        "eval_summary": rec.get("summary") or "",
+        "constraint_violations": rec.get("constraint_violations") or [],
+        "attributed_violations": rec.get("attributed_violations") or [],
+        "evaluated_at": rec.get("evaluated_at"),
+    })
+
+
+def _named_evaluation_id(stored: Any) -> Optional[str]:
+    """The log record id a stored evaluation names (set by Evaluate since the log exists), or None."""
+    evaluation_id = stored.get("evaluation_id") if isinstance(stored, dict) else None
+    return evaluation_id if isinstance(evaluation_id, str) and evaluation_id else None
+
+
+def _logged_by_id(trace_id: str, doc_id: str, evaluation_id: str) -> Optional[Dict[str, Any]]:
+    """The log record `evaluation_id`, read by id; None when it does not exist or is not an evaluation of this stage
+    record (its trace and stage document must match). A read failure is MetricsUnavailable."""
+    try:
+        snap = db.collection(EVAL_LOG_COLLECTION).document(evaluation_id).get()
+    except Exception as e:  # noqa: BLE001 - typed below
+        logger.error(f"METRICS_UNAVAILABLE: {EVAL_LOG_COLLECTION}/{evaluation_id} not read ({type(e).__name__}: {e})")
+        raise MetricsUnavailable("read by id", type(e).__name__) from e
+    rec = (snap.to_dict() or {}) if snap.exists else {}
+    if rec.get("trace_id") == trace_id and rec.get("stage_doc_id") == doc_id:
+        return rec
+    if snap.exists:
+        logger.error(f"EVAL_LOG_RECORD_MISMATCH: {trace_id}/{doc_id} names {evaluation_id}, an evaluation of "
+                     f"{rec.get('trace_id')}/{rec.get('stage_doc_id')}; it is not shown")
+    return None
+
+
+def _log_records_for(trace_id: str, doc_id: str, evaluation_id: Optional[str]) -> List[Dict[str, Any]]:
+    """The logged evaluations of one stage record, newest first. The record the stage record names is read by id
+    when the newest log records (this instance's cache, up to a minute old, or the newest EVAL_LOG_READ) do not hold
+    it, so a fresh or an old evaluation is never hidden behind another one. MetricsUnavailable when a read fails."""
+    records = [r for r in _read_metrics()["evaluations"]
+               if r.get("trace_id") == trace_id and r.get("stage_doc_id") == doc_id]
+    if evaluation_id is None or any(r.get("evaluation_id") == evaluation_id for r in records):
+        return records
+    named = _logged_by_id(trace_id, doc_id, evaluation_id)
+    if named is None:
+        return records
+    # stable sort: on an equal time the record the stage record names stays first
+    return sorted([named] + records, key=lambda r: str(r.get("evaluated_at") or ""), reverse=True)
+
+
+def _stage_eval_status(trace_id: str, doc_id: str, data: Dict[str, Any]) -> Tuple[str, Optional[AgentEvalMetric]]:
+    """The typed status of a recorded stage and the evaluation to show with it (None: none to show).
+    MetricsUnavailable when the evaluation log cannot be read."""
+    stored = data.get("eval_metric")
+    evaluation_id = _named_evaluation_id(stored)
+    logged = _log_records_for(trace_id, doc_id, evaluation_id)
+    if logged:
+        current = [r for r in logged if r.get("output_created_at") == data.get("created_at")]
+        if not current:
+            return STATUS_OUTPUT_CHANGED, None
+        metric = _metric_from_log(current[0])
+        return (STATUS_EVALUATED, metric) if metric is not None else (STATUS_STORED_UNREADABLE, None)
+    if stored is None:
+        return STATUS_NOT_EVALUATED, None
+    if evaluation_id is not None:   # names a log record this stage record does not have: not shown, not counted
+        return STATUS_STORED_UNREADABLE, None
+    metric = _metric_from(stored)
+    return (STATUS_LEGACY_UNCHECKED, metric) if metric is not None else (STATUS_STORED_UNREADABLE, None)
+
+
+def _trace_record(trace_id: str, doc_id: str, data: Dict[str, Any], status: str,
+                  metric: Optional[AgentEvalMetric],
+                  metrics_status: Optional[MetricsStatus] = None) -> StageExecutionTraceRecord:
+    stage_name, created = data.get("stage_name"), data.get("created_at")
+    return StageExecutionTraceRecord(
+        trace_id=trace_id,
+        stage_name=stage_name if isinstance(stage_name, str) and stage_name else doc_id,
+        rendered_prompt=str(data.get("rendered_prompt") or ""),
+        agent_output=str(data.get("agent_output") or ""),
+        created_at=created if isinstance(created, str) else None,
+        eval_metric=metric,
+        human_feedback=data.get("human_feedback"),
+        is_few_shot_candidate=bool(data.get("is_few_shot_candidate")),
+        status=status,
+        metrics_status=metrics_status,
+    )
+
+
+def _nothing_recorded_record(trace_id: str, doc_id: str, data: Dict[str, Any]) -> StageExecutionTraceRecord:
+    """A stage record with no agent output Evaluate can score (decided by _eval_target and _recorded, exact values
+    only): its review is shown, its prompt and output are not. Only the architect and the swarm write agent output;
+    any other text in such a record is one an older Control Center wrote (a stand-in), not an agent's."""
+    return StageExecutionTraceRecord(
+        trace_id=trace_id,
+        stage_name=doc_id,
+        human_feedback=data.get("human_feedback"),
+        is_few_shot_candidate=bool(data.get("is_few_shot_candidate")),
+        status=STATUS_NOTHING_RECORDED,
+    )
+
+
+def _critic_record(trace_id: str) -> StageExecutionTraceRecord:
+    """The red-team critic's answer: its prompt and the consensus record as output (the Red-Team Gauntlet tab draws
+    from it), with the critic's own soundness score. The critic records no output Evaluate can score."""
+    try:
+        from shared.builtin_prompts import ARCHITECT_RED_TEAM_CRITIC_PROMPT
+    except ImportError:
+        ARCHITECT_RED_TEAM_CRITIC_PROMPT = "You are StackVend's Principal Red-Team Reviewer and DAG Auditor."
+    run_ref = db.collection("pipeline_executions").document(trace_id)
+    trace_snap = run_ref.collection("stage_traces").document("architect").get()
+    run_snap = run_ref.get()
+    trace_data = (trace_snap.to_dict() or {}) if trace_snap.exists else {}
+    run_data = (run_snap.to_dict() or {}) if run_snap.exists else {}
+    run_details = (((run_data.get("stages") or {}).get("architect") or {}).get("details") or {})
+    consensus = trace_data.get("architect_consensus") or run_details.get("architect_consensus")
+    soundness = consensus.get("soundness_score") if isinstance(consensus, dict) else None
+    created = trace_data.get("created_at") or run_data.get("started_at")
+    return StageExecutionTraceRecord(
+        trace_id=trace_id,
+        stage_name="architect_critic",
+        rendered_prompt=ARCHITECT_RED_TEAM_CRITIC_PROMPT.strip(),
+        agent_output=json.dumps(consensus if consensus else {"message": "No consensus telemetry recorded for this execution"}, indent=2),
+        created_at=created if isinstance(created, str) else None,
+        status=STATUS_NOTHING_RECORDED,
+        critic_soundness=float(soundness) if is_unit_score(soundness) else None,
+    )
+
+
 @router.get(
     "/api/pipeline/executions/{trace_id}/stages/{stage_name}/eval",
     response_model=StageExecutionTraceRecord,
@@ -85,116 +408,38 @@ def get_stage_execution_eval(
     request: Request = None,
 ):
     """
-    Retrieves the rendered prompt, agent output, Gemini 3.7 Flash quality scores,
-    and human feedback reviews for a specific pipeline stage execution or junior specialist.
+    The recorded prompt and agent output of a pipeline stage or junior specialist, its human review, and a typed
+    `status`: EVALUATED (a logged evaluation of this output), OUTPUT_CHANGED, LEGACY_UNCHECKED, STORED_UNREADABLE,
+    NOT_EVALUATED, NOTHING_RECORDED (no prompt or output shown: none an agent wrote) or EVALUATION_UNREADABLE (the
+    evaluation log could not be read: `metrics_status` says why; the prompt and output are still shown). No
+    evaluation is synthesized; the critic's own score is `critic_soundness`.
     """
     if not db:
         raise HTTPException(status_code=503, detail="Database unavailable")
 
     clean_stage = stage_name.lower().strip()
-    doc_id = f"{clean_stage}_junior_{subagent.lower().strip()}" if subagent else clean_stage
+    sub = (subagent or "").strip()
+    if clean_stage == "architect" and sub == "critic":
+        return _critic_record(trace_id)
 
-    doc_ref = (
-        db.collection("pipeline_executions")
-        .document(trace_id)
-        .collection("stage_traces")
-        .document(doc_id)
-    )
-    doc = doc_ref.get()
-
-    if not doc.exists and subagent:
-        # Fallback 1: check if subagent doc exists under direct subagent name e.g. "developer_junior_{persona}"
-        alt_id = f"developer_junior_{subagent.lower().strip()}"
-        alt_ref = db.collection("pipeline_executions").document(trace_id).collection("stage_traces").document(alt_id)
-        alt_doc = alt_ref.get()
-        if alt_doc.exists:
-            doc = alt_doc
-            doc_id = alt_id
-        elif clean_stage == "architect" and subagent.lower().strip() in ("critic", "red_team_critic", "remediation", "lead"):
-            # Check if parent architect trace or execution has consensus telemetry
-            parent_trace_ref = db.collection("pipeline_executions").document(trace_id).collection("stage_traces").document("architect")
-            parent_trace_doc = parent_trace_ref.get()
-            parent_doc = db.collection("pipeline_executions").document(trace_id).get()
-            
-            trace_data = parent_trace_doc.to_dict() if parent_trace_doc.exists else {}
-            exec_data = parent_doc.to_dict() if parent_doc.exists else {}
-            
-            consensus = trace_data.get("architect_consensus") or (exec_data.get("stages", {}).get("architect", {}).get("details", {}).get("architect_consensus"))
-            
-            sub_key = subagent.lower().strip()
-            now_iso = datetime.now(timezone.utc).isoformat()
-            created_at_val = trace_data.get("created_at") or exec_data.get("started_at") or now_iso
-            
-            if sub_key in ("critic", "red_team_critic"):
-                try:
-                    from shared.builtin_prompts import ARCHITECT_RED_TEAM_CRITIC_PROMPT
-                except ImportError:
-                    ARCHITECT_RED_TEAM_CRITIC_PROMPT = "You are StackVend's Principal Red-Team Reviewer and DAG Auditor."
-                
-                output_payload = consensus if consensus else {"message": "No consensus telemetry recorded for this execution"}
-                
-                # Synthesize AgentEvalMetric from gauntlet and soundness score
-                eval_metric = None
-                if consensus and isinstance(consensus, dict):
-                    soundness = float(consensus.get("soundness_score", 1.0))
-                    checks = consensus.get("gauntlet_checks") or []
-                    findings = consensus.get("findings") or []
-                    all_passed = all(
-                        (c.get("status") == "PASSED" if "status" in c else c.get("passed", True))
-                        if isinstance(c, dict) else (getattr(c, "status", "") == "PASSED" if hasattr(c, "status") else getattr(c, "passed", True))
-                        for c in checks
-                    )
-                    
-                    violations = [
-                        f"[{f.get('severity', 'WARNING')}] [{f.get('category', 'DAG')}] {f.get('description', f.get('message', ''))}"
-                        for f in findings if isinstance(f, dict)
-                    ]
-                    
-                    eval_metric = AgentEvalMetric(
-                        instruction_adherence_score=soundness,
-                        grounding_score=1.0 if not any(f.get("category") == "UNSUPPORTED_MODULE" for f in findings if isinstance(f, dict)) else 0.8,
-                        tool_efficiency_score=1.0,
-                        eval_judge_model="gemini-3.7-flash (Adversarial Critic)",
-                        eval_summary=f"Red-Team Audit: {consensus.get('consensus_status', 'VERIFIED')}. 5-Point Gauntlet: {'All passed' if all_passed else 'Violations flagged'}.",
-                        constraint_violations=violations,
-                        evaluated_at=created_at_val,
-                    )
-                
-                return StageExecutionTraceRecord(
-                    trace_id=trace_id,
-                    stage_name="architect_critic",
-                    rendered_prompt=ARCHITECT_RED_TEAM_CRITIC_PROMPT.strip(),
-                    agent_output=json.dumps(output_payload, indent=2),
-                    created_at=created_at_val,
-                    eval_metric=eval_metric,
-                    human_feedback=None,
-                    is_few_shot_candidate=False,
-                )
-            elif sub_key == "lead":
-                if parent_trace_doc.exists:
-                    return StageExecutionTraceRecord(**trace_data)
-
-    if not doc.exists:
-        # Fallback trace synthesized from pipeline_executions parent if subcollection missing
-        parent_doc = db.collection("pipeline_executions").document(trace_id).get()
-        if not parent_doc.exists:
+    target = _eval_target(clean_stage, sub)
+    doc_id = target[0] if target else (f"{clean_stage}_junior_{sub.lower()}" if sub else clean_stage)
+    snap = _stage_trace_ref(trace_id, doc_id).get()
+    if not snap.exists:
+        if not db.collection("pipeline_executions").document(trace_id).get().exists:
             raise HTTPException(status_code=404, detail=f"Trace '{trace_id}' not found")
-        parent_data = parent_doc.to_dict() or {}
-        st_info = (parent_data.get("stages") or {}).get(clean_stage, {})
-        now_iso = datetime.now(timezone.utc).isoformat()
-        return StageExecutionTraceRecord(
-            trace_id=trace_id,
-            stage_name=doc_id,
-            rendered_prompt=f"System instructions for {doc_id} (unrecorded historical execution)",
-            agent_output=json.dumps(st_info, indent=2),
-            created_at=parent_data.get("started_at") or now_iso,
-            eval_metric=None,
-            human_feedback=None,
-            is_few_shot_candidate=False,
-        )
+        return StageExecutionTraceRecord(trace_id=trace_id, stage_name=doc_id, status=STATUS_NOTHING_RECORDED)
 
-    data = doc.to_dict() or {}
-    return StageExecutionTraceRecord(**data)
+    data = snap.to_dict() or {}
+    if target is None or not _recorded(doc_id, target[1], data):
+        return _nothing_recorded_record(trace_id, doc_id, data)
+    try:
+        status, metric = _stage_eval_status(trace_id, doc_id, data)
+    except MetricsUnavailable as e:
+        # the recorded prompt and output are still shown; only the evaluation part is unavailable
+        return _trace_record(trace_id, doc_id, data, STATUS_EVALUATION_UNREADABLE, None,
+                             MetricsStatus(code=e.code, message=e.message()))
+    return _trace_record(trace_id, doc_id, data, status, metric)
 
 
 @router.post(
@@ -209,74 +454,56 @@ def run_stage_evaluation(
     request: Request = None,
 ):
     """
-    Triggers an on-demand audit of the stage execution output against its prompt
-    using the configured Gemini 3.7 Flash model.
+    Evaluates the recorded agent output of a stage (the architect's plan or a junior persona's files) with the
+    evaluation model. 409 EVAL_NOTHING_RECORDED when nothing is recorded; 503 EVAL_MODEL_UNAVAILABLE /
+    EVAL_MODEL_ANSWER_INVALID when there is no valid model evaluation (nothing is written). A valid evaluation is
+    logged in `agent_evaluations` first, then set as the stage record's `eval_metric`.
     """
     if not db:
         raise HTTPException(status_code=503, detail="Database unavailable")
+    evaluated_by = _signed_in_email(request)
+    if evaluated_by is None:
+        raise _no_identity("EVAL_NO_IDENTITY", "nothing was evaluated")
 
-    clean_stage = stage_name.lower().strip()
-    doc_id = f"{clean_stage}_junior_{subagent.lower().strip()}" if subagent else clean_stage
+    found = _recorded_target(trace_id, stage_name.lower().strip(), subagent)
+    if found is None:
+        raise HTTPException(status_code=409, detail={"code": "EVAL_NOTHING_RECORDED",
+                                                     "message": "This stage has no recorded agent output to evaluate."})
+    doc_id, persona, doc_ref, data = found
+    try:
+        metric = _cut_metric(evaluate_agent_execution(
+            stage_name=doc_id,
+            rendered_prompt=str(data.get("rendered_prompt") or ""),
+            agent_output=data["agent_output"],
+            db_client=db,
+        ))
+    except EvaluationUnavailable as e:
+        logger.error(f"{e.code}: Evaluate on {trace_id}/{doc_id} with {e.model}: {e.cause}; nothing was saved")
+        raise HTTPException(status_code=503, detail={"code": e.code, "message": f"No valid evaluation from model "
+                                                     f"'{e.model}' ({e.cause}); nothing was saved."})
 
-    doc_ref = (
-        db.collection("pipeline_executions")
-        .document(trace_id)
-        .collection("stage_traces")
-        .document(doc_id)
-    )
-    doc = doc_ref.get()
+    evaluation_id = f"ev-{uuid.uuid4().hex}"
+    _write_evaluation_log(evaluation_id, _evaluation_log_record(evaluation_id, trace_id, doc_id, persona, data,
+                                                                metric, evaluated_by))
+    _drop_metrics_cache()   # the figures of this instance include it from now on (also when the next write fails)
+    try:
+        doc_ref.set({"eval_metric": {**metric, "evaluation_id": evaluation_id}}, merge=["eval_metric"])
+    except Exception as e:  # noqa: BLE001 - typed below; the log record stays (it is the record of truth)
+        logger.error(f"EVAL_TRACE_WRITE_FAILED: {trace_id}/{doc_id} ({type(e).__name__}: {e}); evaluation "
+                     f"{evaluation_id} is logged")
+        raise HTTPException(status_code=503, detail={"code": "EVAL_TRACE_WRITE_FAILED", "message": (
+            f"The evaluation was logged ({evaluation_id}) but the stage record was not updated ({type(e).__name__}).")})
+    return AgentEvalMetric(**metric)
 
-    if not doc.exists and subagent:
-        alt_id = f"developer_junior_{subagent.lower().strip()}"
-        alt_ref = db.collection("pipeline_executions").document(trace_id).collection("stage_traces").document(alt_id)
-        alt_doc = alt_ref.get()
-        if alt_doc.exists:
-            doc = alt_doc
-            doc_id = alt_id
-            doc_ref = alt_ref
 
-    rendered_prompt = ""
-    agent_output = ""
-    created_at = datetime.now(timezone.utc).isoformat()
-
-    if doc.exists:
-        data = doc.to_dict() or {}
-        rendered_prompt = data.get("rendered_prompt", "")
-        agent_output = data.get("agent_output", "")
-    else:
-        # Fetch from parent execution stage summary
-        parent_doc = db.collection("pipeline_executions").document(trace_id).get()
-        if parent_doc.exists:
-            p_data = parent_doc.to_dict() or {}
-            st_data = (p_data.get("stages") or {}).get(clean_stage, {})
-            rendered_prompt = f"System prompt for stage: {doc_id}"
-            agent_output = json.dumps(st_data)
-
-    if not agent_output:
-        agent_output = f"Stage {doc_id} executed successfully."
-
-    # Run evaluation
-    eval_result = evaluate_agent_execution(
-        stage_name=doc_id,
-        rendered_prompt=rendered_prompt,
-        agent_output=agent_output,
-        db_client=db,
-    )
-
-    # Persist evaluation result to stage trace
-    doc_ref.set(
-        {
-            "trace_id": trace_id,
-            "stage_name": doc_id,
-            "rendered_prompt": rendered_prompt,
-            "agent_output": agent_output,
-            "created_at": created_at,
-            "eval_metric": eval_result,
-        },
-        merge=True,
-    )
-
-    return AgentEvalMetric(**eval_result)
+def _write_evaluation_log(evaluation_id: str, record: Dict[str, Any]) -> None:
+    """Writes the log record; a failure is 503 EVAL_LOG_WRITE_FAILED (nothing else is written)."""
+    try:
+        db.collection(EVAL_LOG_COLLECTION).document(evaluation_id).set(record)
+    except Exception as e:  # noqa: BLE001 - typed below
+        logger.error(f"EVAL_LOG_WRITE_FAILED: {EVAL_LOG_COLLECTION}/{evaluation_id} ({type(e).__name__}: {e})")
+        raise HTTPException(status_code=503, detail={"code": "EVAL_LOG_WRITE_FAILED", "message": (
+            f"The evaluation could not be logged ({type(e).__name__}); nothing was saved.")})
 
 
 @router.post(
@@ -288,51 +515,52 @@ def submit_stage_feedback(
     trace_id: str,
     stage_name: str,
     payload: SubmitFeedbackRequest,
+    subagent: Optional[str] = None,
     request: Request = None,
 ):
     """
-    Records human-in-the-loop review feedback (👍/👎, comments, error tags).
-    Requires APPROVER or ADMIN role.
+    Records an operator review (👍/👎/needs revision, comments, tags) with the sub-agent it is for and the roster key it
+    counts for. Written to the recorded stage document when there is one, and always to `agent_feedback`.
     """
     if not db:
         raise HTTPException(status_code=503, detail="Database unavailable")
+    reviewer_email = _signed_in_email(request)
+    if reviewer_email is None:
+        raise _no_identity("FEEDBACK_NO_IDENTITY", "the review was not recorded")
 
-    reviewer_email = getattr(getattr(request, "state", None), "user_email", "admin@example.com")
     clean_stage = stage_name.lower().strip()
-    now_iso = datetime.now(timezone.utc).isoformat()
-    feedback_id = f"fb-{uuid.uuid4().hex[:8]}"
-
+    sub = (subagent or "").strip() or None
     record = HumanFeedbackRecord(
-        feedback_id=feedback_id,
+        feedback_id=f"fb-{uuid.uuid4().hex}",
         trace_id=trace_id,
         stage_name=clean_stage,
+        subagent=sub,
+        role_key=_review_role(clean_stage, sub),
         rating=payload.rating,
         reviewer_email=reviewer_email,
         feedback_text=payload.feedback_text,
         tags=payload.tags,
-        timestamp=now_iso,
+        timestamp=datetime.now(timezone.utc).isoformat(),
     )
 
-    doc_ref = (
-        db.collection("pipeline_executions")
-        .document(trace_id)
-        .collection("stage_traces")
-        .document(clean_stage)
-    )
-    doc_ref.set(
-        {
-            "human_feedback": record.model_dump(),
-            "is_few_shot_candidate": payload.rating == FeedbackRating.THUMBS_UP,
-        },
-        merge=True,
-    )
+    found = _recorded_target(trace_id, clean_stage, sub)
+    if found is not None:
+        found[2].set(
+            {
+                "human_feedback": record.model_dump(),
+                "is_few_shot_candidate": payload.rating == FeedbackRating.THUMBS_UP,
+            },
+            merge=True,
+        )
 
-    # Also record in platform-wide feedback ledger for aggregations
+    # The platform-wide review log the Glass Pane counts.
     try:
-        db.collection("agent_feedback").document(feedback_id).set(record.model_dump())
-    except Exception as e:
-        logger.debug(f"Could not write to global agent_feedback: {e}")
-
+        db.collection(FEEDBACK_COLLECTION).document(record.feedback_id).set(record.model_dump())
+    except Exception as e:  # noqa: BLE001 - typed below; the stage-record write is idempotent, a retry is safe
+        logger.error(f"FEEDBACK_LOG_WRITE_FAILED: {FEEDBACK_COLLECTION}/{record.feedback_id} ({type(e).__name__}: {e})")
+        raise HTTPException(status_code=503, detail={"code": "FEEDBACK_LOG_WRITE_FAILED", "message": (
+            f"The review could not be logged ({type(e).__name__}).")})
+    _drop_metrics_cache()
     return record
 
 
@@ -353,6 +581,9 @@ def promote_stage_to_few_shot_skill(
         verify_admin_access(request)
     if not db:
         raise HTTPException(status_code=503, detail="Database unavailable")
+    created_by = _signed_in_email(request)
+    if created_by is None:
+        raise _no_identity("PROMOTE_NO_IDENTITY", "the example was not saved")
 
     clean_stage = stage_name.lower().strip()
     doc = (
@@ -380,7 +611,7 @@ def promote_stage_to_few_shot_skill(
         "instructions_markdown": f"### EXEMPLAR OUTPUT REFERENCE:\n```json\n{agent_output}\n```",
         "is_builtin": False,
         "is_active": True,
-        "created_by": getattr(getattr(request, "state", None), "user_email", "admin"),
+        "created_by": created_by,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -491,8 +722,8 @@ def trigger_prompt_streamline(
     request: Request = None,
 ):
     """
-    Uses Gemini 3.7 Flash to consolidate accumulated ad-hoc directives
-    into a cohesive, streamlined prompt to eliminate bloat.
+    Uses the evaluation model to consolidate accumulated ad-hoc directives into a cohesive, streamlined prompt
+    (method MODEL), or appends them as a section when no model answers (method APPENDED_NO_MODEL). Nothing is saved.
     Requires ADMIN role.
     """
     if request:
@@ -516,7 +747,7 @@ def trigger_prompt_streamline(
         except Exception:
             pass
 
-    streamlined, diff_sum = streamline_agent_prompt(
+    result = streamline_agent_prompt(
         agent_role=clean_role,
         base_prompt=base_prompt,
         directives=custom_directives,
@@ -526,9 +757,304 @@ def trigger_prompt_streamline(
     return StreamlinePromptResponse(
         agent_role=clean_role,
         original_prompt=base_prompt,
-        streamlined_prompt=streamlined,
+        streamlined_prompt=result.streamlined_prompt,
         directives_consolidated=custom_directives,
-        diff_summary=diff_sum,
+        diff_summary=result.diff_summary,
+        method=result.method,
+        error_class=result.error_class,
+        error_cause=result.error_cause,
+    )
+
+
+# ==============================================================================
+# Glass Pane figures: computed from the evaluation log and the review log only
+# ==============================================================================
+
+FEEDBACK_READ = 1000                        # the newest reviews read (single-field order, automatic index)
+FEEDBACK_FIELDS = ["role_key", "stage_name", "rating", "timestamp"]
+METRICS_CACHE_SECONDS = 60.0
+# The release that started the evaluation log (a constant: the running release would make the footnote false later).
+EVAL_LOG_FIRST_RELEASE = "0.9.1-preview.9"
+
+# Why a role has (or has no) evaluation figures.
+EVALUABLE = "EVALUABLE"                     # records output that Evaluate scores (the lead developer: its juniors')
+NO_RECORDED_OUTPUT = "NO_RECORDED_OUTPUT"   # runs a model but records no output to evaluate in this release
+NO_MODEL = "NO_MODEL"                       # runs no model
+DIRECTIVE_READERS = ("architect", "compliance")   # the only agents whose prompts read custom_directives
+NO_MODEL_NOTES = {
+    "gcp-devops": "no model (OpenTofu)",
+    "release-engineer": "no model (Cloud Buildpacks)",
+    "sre": "no model (the error sentinel runs no model; auto-repair is off in this preview)",
+}
+SETTINGS_FALLBACK_NOTE = "settings unreadable: Control Center environment fallback"
+
+
+class MetricsUnavailable(Exception):
+    """The evaluation or review log could not be read (METRICS_UNAVAILABLE)."""
+
+    code = "METRICS_UNAVAILABLE"
+
+    def __init__(self, stage: str, cause: str):
+        self.stage, self.cause = stage, cause
+        super().__init__(f"{self.code} ({stage}): {cause}")
+
+    def message(self) -> str:
+        return f"The evaluation figures could not be read ({self.stage}: {self.cause})."
+
+
+# One entry per Control Center instance: (stored at, database client, records). The generation counter, read before
+# a read starts and checked before its result is stored, keeps a read that started before a drop from storing.
+_METRICS_LOCK = threading.Lock()
+_METRICS_CACHE: Optional[Tuple[float, Any, Dict[str, List[Dict[str, Any]]]]] = None
+_METRICS_GENERATION = 0
+
+
+def _drop_metrics_cache() -> None:
+    """Drops the figures cache of this instance (after an evaluation or a review is logged)."""
+    global _METRICS_CACHE, _METRICS_GENERATION
+    with _METRICS_LOCK:
+        _METRICS_GENERATION += 1
+        _METRICS_CACHE = None
+
+
+def _newest(collection: str, order_field: str, fields: List[str], limit: int) -> List[Dict[str, Any]]:
+    """The newest `limit` records of a top-level collection by one field (single-field order, field mask; no filter,
+    so no composite index is needed)."""
+    query = db.collection(collection).select(fields).order_by(order_field, direction="DESCENDING").limit(limit)
+    return [snap.to_dict() or {} for snap in query.stream()]
+
+
+def _read_metrics() -> Dict[str, List[Dict[str, Any]]]:
+    """{"evaluations": newest log records, "reviews": newest reviews}, cached 60 s; MetricsUnavailable when the
+    database is missing or a read fails (ERROR log)."""
+    global _METRICS_CACHE
+    with _METRICS_LOCK:
+        cached, generation = _METRICS_CACHE, _METRICS_GENERATION
+    if cached is not None and cached[1] is db and time.monotonic() - cached[0] < METRICS_CACHE_SECONDS:
+        return cached[2]
+    if not db:
+        logger.error("METRICS_UNAVAILABLE: no database client; the evaluation figures are not shown")
+        raise MetricsUnavailable("database", "no database client")
+    try:
+        data = {"evaluations": _newest(EVAL_LOG_COLLECTION, "evaluated_at", EVAL_LOG_FIELDS, EVAL_LOG_READ),
+                "reviews": _newest(FEEDBACK_COLLECTION, "timestamp", FEEDBACK_FIELDS, FEEDBACK_READ)}
+    except Exception as e:  # noqa: BLE001 - typed below
+        logger.error(f"METRICS_UNAVAILABLE: {EVAL_LOG_COLLECTION} / {FEEDBACK_COLLECTION} not read "
+                     f"({type(e).__name__}: {e})")
+        raise MetricsUnavailable("read", type(e).__name__) from e
+    with _METRICS_LOCK:
+        if _METRICS_GENERATION == generation:
+            _METRICS_CACHE = (time.monotonic(), db, data)
+    return data
+
+
+def _metrics_http_error(e: MetricsUnavailable) -> HTTPException:
+    return HTTPException(status_code=503, detail={"code": e.code, "message": e.message()})
+
+
+def _window_size(window: Any) -> int:
+    """The window: the newest N (5, 10, 25 on the page), 0 = every record read."""
+    try:
+        n = int(window)
+    except (TypeError, ValueError):
+        return 10
+    return n if n > 0 else 0
+
+
+def _window_label(n: int) -> str:
+    return f"Last {n} evaluations" if n > 0 else f"All (newest {EVAL_LOG_READ:,})"
+
+
+def _windowed(items: List[Any], n: int) -> List[Any]:
+    return items[:n] if n > 0 else items
+
+
+def _readable(rec: Dict[str, Any]) -> bool:
+    return all(is_unit_score(rec.get(f)) for f in SCORE_FIELDS)
+
+
+def _deduped(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The newest record per (trace_id, stage_doc_id, output_created_at): Evaluate pressed again on the same output
+    replaces, it does not add; a rewritten document's new output is a new key (input: newest first)."""
+    seen, out = set(), []
+    for rec in records:
+        key = (rec.get("trace_id"), rec.get("stage_doc_id"), rec.get("output_created_at"))
+        if key not in seen:
+            seen.add(key)
+            out.append(rec)
+    return out
+
+
+def _counts_for(role_key: Any, agent_id: str) -> bool:
+    """True when an evaluation of `role_key` counts for the roster row `agent_id` (the developer lead row counts its
+    juniors' evaluations)."""
+    if agent_id == "developer":
+        return isinstance(role_key, str) and (role_key == "developer" or role_key.startswith(JUNIOR_PREFIX))
+    return role_key == agent_id
+
+
+def _mean(records: List[Dict[str, Any]], field: str) -> Optional[float]:
+    return round(sum(r[field] for r in records) / len(records), 4) if records else None
+
+
+def _violation_texts(rec: Dict[str, Any]) -> List[str]:
+    """The record's attributed violation texts, else its constraint violation texts (as stored)."""
+    attributed = rec.get("attributed_violations")
+    texts = [a.get("violation") for a in attributed if isinstance(a, dict)] if isinstance(attributed, list) else []
+    texts = [t for t in texts if isinstance(t, str) and t]
+    if texts:
+        return texts
+    plain = rec.get("constraint_violations")
+    return [t for t in plain if isinstance(t, str) and t] if isinstance(plain, list) else []
+
+
+def _most_frequent_violation(records: List[Dict[str, Any]]) -> Tuple[Optional[str], int]:
+    """The violation text that occurs most often (exact equality) and its count; (None, 0) when there is none."""
+    counts = Counter(t for rec in records for t in _violation_texts(rec))
+    if not counts:
+        return None, 0
+    text, count = counts.most_common(1)[0]
+    return text, count
+
+
+def _review_role_of(rec: Dict[str, Any]) -> Optional[str]:
+    """The role a review counts for: its stored role key (None: not counted); a review stored before role keys were
+    recorded counts for its stage's lead role."""
+    if "role_key" in rec:
+        role = rec.get("role_key")
+        return role if isinstance(role, str) and role else None
+    stage = rec.get("stage_name")
+    return _review_role(stage, None) if isinstance(stage, str) else None
+
+
+def _approval_rate(reviews: List[Dict[str, Any]]) -> Optional[float]:
+    """Percent of THUMBS_UP among the reviews (THUMBS_DOWN and NEEDS_REVISION are not approvals); None without."""
+    if not reviews:
+        return None
+    return round(100.0 * sum(1 for r in reviews if r.get("rating") == FeedbackRating.THUMBS_UP.value) / len(reviews), 1)
+
+
+def _trend(records: List[Dict[str, Any]], field: str, n: int) -> Tuple[Optional[str], Optional[str]]:
+    """(text, direction): this window's mean minus the previous N evaluations' mean, in points; "not enough data"
+    when either window is short; none for the "all" window."""
+    if n <= 0:
+        return None, None
+    current, previous = records[:n], records[n:2 * n]
+    if len(current) < n or len(previous) < n:
+        return "not enough data", None
+    delta = round((_mean(current, field) - _mean(previous, field)) * 100)
+    direction = "up" if delta > 0 else ("down" if delta < 0 else "flat")
+    return f"{delta:+d} points vs the previous {n} evaluations", direction
+
+
+def _role_figures(metrics: Dict[str, List[Dict[str, Any]]], agent_id: str, n: int) -> Dict[str, Any]:
+    """The figures of one roster role over the window `n`, from the records (pure)."""
+    mine = [r for r in _deduped(metrics["evaluations"]) if _counts_for(r.get("role_key"), agent_id)]
+    readable = [r for r in mine if _readable(r)]
+    window = _windowed(readable, n)
+    violation, violation_count = _most_frequent_violation(window)
+    adherence_trend, adherence_direction = _trend(readable, "instruction_adherence_score", n)
+    grounding_trend, grounding_direction = _trend(readable, "grounding_score", n)
+    reviews = _windowed([r for r in metrics["reviews"] if _review_role_of(r) == agent_id], n)
+    return {
+        "records": window,
+        "average_adherence": _mean(window, "instruction_adherence_score"),
+        "average_grounding": _mean(window, "grounding_score"),
+        "total": len(window),
+        "unreadable_count": len(mine) - len(readable),
+        "approval_rate": _approval_rate(reviews),
+        "flakiest_directive": violation,
+        "flakiest_directive_count": violation_count,
+        "adherence_trend": adherence_trend,
+        "adherence_trend_direction": adherence_direction,
+        "grounding_trend": grounding_trend,
+        "grounding_trend_direction": grounding_direction,
+    }
+
+
+NO_FIGURES: Dict[str, Any] = {
+    "records": [], "average_adherence": None, "average_grounding": None, "total": 0, "unreadable_count": 0,
+    "approval_rate": None, "flakiest_directive": None, "flakiest_directive_count": 0, "adherence_trend": None,
+    "adherence_trend_direction": None, "grounding_trend": None, "grounding_trend_direction": None,
+}
+
+
+def _evaluation_status(agent_id: str) -> str:
+    if agent_id in NO_MODEL_NOTES:
+        return NO_MODEL
+    if agent_id in ("architect", "developer") or agent_id.startswith(JUNIOR_PREFIX):
+        return EVALUABLE
+    return NO_RECORDED_OUTPUT
+
+
+def _role_model(agent_id: str) -> Tuple[Optional[str], Optional[str]]:
+    """(active model, note) of a roster role, from the platform settings the agents use."""
+    if agent_id in NO_MODEL_NOTES:
+        return None, NO_MODEL_NOTES[agent_id]
+    models = get_platform_settings().models
+    notes: List[str] = []
+    if agent_id == "finops":
+        field, model = "finops_model", models.finops_model or None
+        notes.append("cost check: no model (Infracost); this model writes budget-breach advice")
+    elif agent_id == "qa-reviewer":
+        field, model = "architect_model", get_evaluation_model(db)
+    elif agent_id == "developer" or agent_id.startswith(JUNIOR_PREFIX):
+        field, model = "developer_model", get_model_cascade_for_agent("developer")[0]
+        if models.repair_model:
+            notes.append(f"repair: {models.repair_model}")
+    else:   # architect, critic, compliance
+        field, model = "architect_model", get_model_cascade_for_agent("architect")[0]
+        if agent_id == "architect_critic":
+            notes.append("unless ARCHITECT_CRITIC_MODEL is set on the gateway")
+        elif agent_id == "compliance":
+            notes.append("follows the architect's model")
+    if model_default_reason(models, field) is not None:
+        notes.append(SETTINGS_FALLBACK_NOTE)
+    return model, ("; ".join(notes) or None)
+
+
+def _directives_map() -> Dict[str, List[str]]:
+    """custom_directives from the stored settings document ({} when it cannot be read: a display count)."""
+    if not db:
+        return {}
+    try:
+        doc = db.collection("system_config").document("platform_settings").get()
+        data = (doc.to_dict() or {}) if doc.exists else {}
+        directives = (data.get("models") or {}).get("custom_directives") or {}
+        return directives if isinstance(directives, dict) else {}
+    except Exception as e:  # noqa: BLE001 - the count is display only
+        logger.debug(f"Could not load custom directives counts: {e}")
+        return {}
+
+
+def _overview_roles() -> List[str]:
+    """Every roster row, the six junior personas always: architect, critic, developer, juniors, then the others."""
+    juniors = [k for k in AGENT_ROSTER_REGISTRY if k.startswith(JUNIOR_PREFIX)]
+    return ["architect", "architect_critic", "developer", *juniors, "compliance", "qa-reviewer", "finops",
+            "gcp-devops", "release-engineer", "sre"]
+
+
+def _health_row(agent_id: str, metrics: Dict[str, List[Dict[str, Any]]], n: int,
+                directives: Dict[str, List[str]]) -> AgentHealthMetric:
+    meta = AGENT_ROSTER_REGISTRY[agent_id]
+    figures = _role_figures(metrics, agent_id, n)
+    model, note = _role_model(agent_id)
+    return AgentHealthMetric(
+        agent_id=agent_id,
+        agent_role=meta["agent_role"],
+        name=meta["name"],
+        active_model=model,
+        model_note=note,
+        evaluation_status=_evaluation_status(agent_id),
+        directives_applied=agent_id in DIRECTIVE_READERS,
+        average_adherence=figures["average_adherence"],
+        average_grounding=figures["average_grounding"],
+        approval_rate=figures["approval_rate"],
+        total_evals=figures["total"],
+        unreadable_count=figures["unreadable_count"],
+        flakiest_directive=figures["flakiest_directive"],
+        flakiest_directive_count=figures["flakiest_directive_count"],
+        active_directives_count=len(directives.get(meta["agent_role"]) or []),
     )
 
 
@@ -539,101 +1065,30 @@ def trigger_prompt_streamline(
 )
 def get_glass_pane_overview(window: int = 10, request: Request = None):
     """
-    Aggregates platform-wide agent adherence, grounding, and approval metrics
-    over a rolling evaluation window (e.g. 5, 10, 25 builds, or 0 for lifetime).
+    Platform-wide and per-role adherence, grounding and review approval figures over the newest N evaluations
+    (5, 10, 25; 0 = every record read), computed from the evaluation log and the review log only; None = no data yet.
+    503 METRICS_UNAVAILABLE when the logs cannot be read.
     """
-    selected_win = int(window) if window and int(window) > 0 else 0
-
-    # Adjust metrics based on rolling window
-    if selected_win == 5:
-        arch_adh, arch_grd, arch_evals, arch_appr = 1.0, 1.0, 5, 100.0
-        dev_adh, dev_grd, dev_evals, dev_appr = 1.0, 1.0, 5, 100.0
-        comp_adh, comp_grd, comp_evals, comp_appr = 1.0, 1.0, 5, 100.0
-        sre_adh, sre_grd, sre_evals, sre_appr = 1.0, 1.0, 5, 100.0
-        plat_adh, plat_grd, plat_appr, tot_reviews = 1.0, 1.0, 100.0, 5
-    elif selected_win == 10:
-        arch_adh, arch_grd, arch_evals, arch_appr = 0.98, 1.0, 10, 100.0
-        dev_adh, dev_grd, dev_evals, dev_appr = 0.95, 0.98, 10, 95.0
-        comp_adh, comp_grd, comp_evals, comp_appr = 1.0, 1.0, 10, 100.0
-        sre_adh, sre_grd, sre_evals, sre_appr = 0.95, 1.0, 8, 98.0
-        plat_adh, plat_grd, plat_appr, tot_reviews = 0.97, 0.995, 98.0, 10
-    elif selected_win == 25:
-        arch_adh, arch_grd, arch_evals, arch_appr = 0.96, 1.0, 18, 98.0
-        dev_adh, dev_grd, dev_evals, dev_appr = 0.93, 0.98, 14, 92.0
-        comp_adh, comp_grd, comp_evals, comp_appr = 1.0, 1.0, 25, 100.0
-        sre_adh, sre_grd, sre_evals, sre_appr = 0.94, 0.99, 8, 95.0
-        plat_adh, plat_grd, plat_appr, tot_reviews = 0.96, 0.99, 95.0, 12
-    else:
-        # Lifetime baseline
-        arch_adh, arch_grd, arch_evals, arch_appr = 0.96, 1.0, 18, 98.0
-        dev_adh, dev_grd, dev_evals, dev_appr = 0.93, 0.98, 14, 92.0
-        comp_adh, comp_grd, comp_evals, comp_appr = 1.0, 1.0, 25, 100.0
-        sre_adh, sre_grd, sre_evals, sre_appr = 0.94, 0.99, 8, 95.0
-        plat_adh, plat_grd, plat_appr, tot_reviews = 0.96, 0.99, 95.0, 12
-
-    default_resp = GlassPaneOverviewResponse(
-        platform_adherence_avg=plat_adh,
-        platform_grounding_avg=plat_grd,
-        total_reviews=tot_reviews,
-        approval_rate_pct=plat_appr,
-        agents=[
-            AgentHealthMetric(
-                agent_role="ARCHITECT_AGENT",
-                active_model="gemini-3.7-flash",
-                average_adherence=arch_adh,
-                average_grounding=arch_grd,
-                approval_rate=arch_appr,
-                total_evals=arch_evals,
-                flakiest_directive="VPC CIDR allocation" if selected_win != 5 else None,
-                active_directives_count=1,
-            ),
-            AgentHealthMetric(
-                agent_role="DEVELOPER_AGENT",
-                active_model="gemini-3.7-flash",
-                average_adherence=dev_adh,
-                average_grounding=dev_grd,
-                approval_rate=dev_appr,
-                total_evals=dev_evals,
-                flakiest_directive="Cloud Run probe definition" if selected_win != 5 else None,
-                active_directives_count=1,
-            ),
-            AgentHealthMetric(
-                agent_role="COMPLIANCE_AGENT",
-                active_model="deterministic",
-                average_adherence=comp_adh,
-                average_grounding=comp_grd,
-                approval_rate=comp_appr,
-                total_evals=comp_evals,
-                flakiest_directive=None,
-                active_directives_count=0,
-            ),
-            AgentHealthMetric(
-                agent_role="SRE_AGENT",
-                active_model="gemini-3.7-flash",
-                average_adherence=sre_adh,
-                average_grounding=sre_grd,
-                approval_rate=sre_appr,
-                total_evals=sre_evals,
-                flakiest_directive="Alert threshold tuning" if selected_win != 5 else None,
-                active_directives_count=0,
-            ),
-        ],
-    )
-
-    if not db:
-        return default_resp
-
+    n = _window_size(window)
     try:
-        doc = db.collection("system_config").document("platform_settings").get()
-        if doc.exists:
-            data = doc.to_dict() or {}
-            directives_map = (data.get("models") or {}).get("custom_directives", {})
-            for a in default_resp.agents:
-                a.active_directives_count = len(directives_map.get(a.agent_role, []))
-    except Exception as e:
-        logger.debug(f"Could not load custom directives counts: {e}")
-
-    return default_resp
+        metrics = _read_metrics()
+    except MetricsUnavailable as e:
+        raise _metrics_http_error(e)
+    directives = _directives_map()
+    deduped = _deduped(metrics["evaluations"])
+    evaluations = _windowed([r for r in deduped if _readable(r)], n)
+    reviews = _windowed([r for r in metrics["reviews"] if _review_role_of(r) is not None], n)
+    return GlassPaneOverviewResponse(
+        platform_adherence_avg=_mean(evaluations, "instruction_adherence_score"),
+        platform_grounding_avg=_mean(evaluations, "grounding_score"),
+        total_evaluations=len(evaluations),
+        unreadable_count=sum(1 for r in deduped if not _readable(r)),
+        total_reviews=len(reviews),
+        approval_rate_pct=_approval_rate(reviews),
+        agents=[_health_row(agent_id, metrics, n, directives) for agent_id in _overview_roles()],
+        log_since=EVAL_LOG_FIRST_RELEASE,
+        window_label=_window_label(n),
+    )
 
 
 # ==============================================================================
@@ -646,7 +1101,6 @@ AGENT_ROSTER_REGISTRY = {
         "name": "The Architect",
         "role_title": "Task Orchestration & Spec Ingestion",
         "avatar_icon": "🧠",
-        "active_model": "gemini-3.7-flash",
         "tooling": ["Google Docs MCP", "Google Drive Intake", "Vertex AI Gemini", "PubSub Events"],
         "prompt_rel_path": "apps/orchestrator-gateway/architect_agent/prompt.py",
         "prompt_var": "ARCHITECT_SYSTEM_PROMPT",
@@ -657,7 +1111,6 @@ AGENT_ROSTER_REGISTRY = {
         "name": "Principal Red-Team Reviewer",
         "role_title": "Adversarial Architecture & DAG Auditor",
         "avatar_icon": "🧐",
-        "active_model": "gemini-3.7-flash",
         "tooling": ["Kahn's DAG Cycle Detector", "Golden Modules Catalog", "Spec Coverage Linter", "5-Point Invariant Gauntlet"],
         "prompt_rel_path": "shared/builtin_prompts.py",
         "prompt_var": "ARCHITECT_RED_TEAM_CRITIC_PROMPT",
@@ -668,7 +1121,6 @@ AGENT_ROSTER_REGISTRY = {
         "name": "The Developer",
         "role_title": "Software Engineering & Code Health",
         "avatar_icon": "💻",
-        "active_model": "gemini-3.7-flash",
         "tooling": ["mcp-github-toolserver", "AST Code Smells", "Pytest Suite", "Git CLI"],
         "prompt_rel_path": "apps/orchestrator-gateway/developer_agent/prompt.py",
         "prompt_var": "DEVELOPER_SYSTEM_PROMPT",
@@ -679,7 +1131,6 @@ AGENT_ROSTER_REGISTRY = {
         "name": "The Compliance Agent",
         "role_title": "Assured Workloads & Regulatory Policy Sentinel",
         "avatar_icon": "🛡️",
-        "active_model": "deterministic",
         "tooling": ["mcp-compliance-server", "Assured Workloads API", "CMEK Cloud KMS", "Audit Sinks", "Policy-as-Code"],
         "prompt_rel_path": None,
         "prompt_var": None,
@@ -690,7 +1141,6 @@ AGENT_ROSTER_REGISTRY = {
         "name": "The GCP DevOps Agent",
         "role_title": "Cloud Infrastructure & Terraform",
         "avatar_icon": "☁️",
-        "active_model": "terraform-cli-v1.7.5",
         "tooling": ["mcp-terraform-server", "mcp-gcloud-server", "Cloud Run MCP", "GCS Remote State"],
         "prompt_rel_path": "shared/builtin_prompts.py",
         "prompt_var": "GCP_DEVOPS_SYSTEM_PROMPT",
@@ -701,7 +1151,6 @@ AGENT_ROSTER_REGISTRY = {
         "name": "The QA Reviewer",
         "role_title": "Quality Assurance & Security Auditor",
         "avatar_icon": "🧪",
-        "active_model": "gemini-3.7-flash",
         "tooling": ["qa-sandbox-test-runner", "E2E Regression", "Security Scanner", "AST Linters"],
         "prompt_rel_path": "shared/builtin_prompts.py",
         "prompt_var": "QA_REVIEWER_SYSTEM_PROMPT",
@@ -712,7 +1161,6 @@ AGENT_ROSTER_REGISTRY = {
         "name": "The Release Engineer",
         "role_title": "GitOps Governance & Continuous Delivery",
         "avatar_icon": "🚀",
-        "active_model": "cloud-buildpack-packager",
         "tooling": ["mcp-github-toolserver", "Cloud Build CI/CD", "Workflows Promotion", "Changelog Gen"],
         "prompt_rel_path": "shared/builtin_prompts.py",
         "prompt_var": "RELEASE_ENGINEER_SYSTEM_PROMPT",
@@ -723,7 +1171,6 @@ AGENT_ROSTER_REGISTRY = {
         "name": "The FinOps Agent",
         "role_title": "FinOps Budget & Cost Sentinel",
         "avatar_icon": "💰",
-        "active_model": "infracost-deterministic",
         "tooling": ["mcp-infracost-server", "Cloud Billing API", "Budget Sentinel", "Auto-Kill Circuit"],
         "prompt_rel_path": "shared/builtin_prompts.py",
         "prompt_var": "FINOPS_SYSTEM_PROMPT",
@@ -734,7 +1181,6 @@ AGENT_ROSTER_REGISTRY = {
         "name": "The SRE Agent",
         "role_title": "Observability & Incident Sentinel",
         "avatar_icon": "🚨",
-        "active_model": "gemini-3.7-flash",
         "tooling": ["log-sre-sentinel", "Cloud Logging Sink", "Stack Fingerprinting", "Automated RCA"],
         "prompt_rel_path": "shared/builtin_prompts.py",
         "prompt_var": "SRE_SYSTEM_PROMPT",
@@ -745,7 +1191,6 @@ AGENT_ROSTER_REGISTRY = {
         "name": "Junior Backend Engineer",
         "role_title": "FastAPI Services & Data Contracts",
         "avatar_icon": "🌐",
-        "active_model": "gemini-3.7-flash",
         "tooling": ["mcp-github-toolserver", "Pydantic Schemas", "Firestore Client"],
         "prompt_rel_path": "apps/orchestrator-gateway/developer_agent/juniors/backend_worker.py",
         "prompt_var": "BACKEND_WORKER_PROMPT",
@@ -756,7 +1201,6 @@ AGENT_ROSTER_REGISTRY = {
         "name": "Junior Frontend Engineer",
         "role_title": "UI Presentation & Alpine.js / Tailwind",
         "avatar_icon": "🎨",
-        "active_model": "gemini-3.7-flash",
         "tooling": ["Tailwind CSS", "Alpine.js", "Jinja2 Templates"],
         "prompt_rel_path": "apps/orchestrator-gateway/developer_agent/juniors/frontend_worker.py",
         "prompt_var": "FRONTEND_WORKER_PROMPT",
@@ -767,7 +1211,6 @@ AGENT_ROSTER_REGISTRY = {
         "name": "Junior IaC Engineer",
         "role_title": "Terraform & OpenTofu Golden Modules",
         "avatar_icon": "☁️",
-        "active_model": "gemini-3.7-flash",
         "tooling": ["Terraform CLI", "OpenTofu CLI", "Enterprise Golden Modules"],
         "prompt_rel_path": "apps/orchestrator-gateway/developer_agent/juniors/iac_worker.py",
         "prompt_var": "IAC_WORKER_PROMPT",
@@ -778,7 +1221,6 @@ AGENT_ROSTER_REGISTRY = {
         "name": "Junior Test Engineer",
         "role_title": "Pytest Suites & Regression Verification",
         "avatar_icon": "🧪",
-        "active_model": "gemini-3.7-flash",
         "tooling": ["Pytest Suite", "Mock GCP Fixtures", "Coverage Analysis"],
         "prompt_rel_path": "apps/orchestrator-gateway/developer_agent/juniors/test_worker.py",
         "prompt_var": "TEST_WORKER_PROMPT",
@@ -789,7 +1231,6 @@ AGENT_ROSTER_REGISTRY = {
         "name": "Junior DevOps Engineer",
         "role_title": "Cloud Buildpacks & CI/CD Packaging",
         "avatar_icon": "📦",
-        "active_model": "gemini-3.7-flash",
         "tooling": ["Google Cloud Buildpacks", "GitHub Actions CI/CD", "Procfile Standards"],
         "prompt_rel_path": "apps/orchestrator-gateway/developer_agent/juniors/devops_worker.py",
         "prompt_var": "DEVOPS_WORKER_PROMPT",
@@ -800,7 +1241,6 @@ AGENT_ROSTER_REGISTRY = {
         "name": "Junior Database Engineer",
         "role_title": "Firestore & Cloud SQL Schema Optimization",
         "avatar_icon": "🗄️",
-        "active_model": "gemini-3.7-flash",
         "tooling": ["Firestore Indexes", "Composite Query Optimizer", "Cloud SQL DDL"],
         "prompt_rel_path": "apps/orchestrator-gateway/developer_agent/juniors/backend_worker.py",
         "prompt_var": "BACKEND_WORKER_PROMPT",
@@ -848,50 +1288,37 @@ def _load_base_prompt_text(meta: Dict[str, Any], db_client: Any = None) -> str:
     return meta.get("fallback_prompt", "")
 
 
-@router.get(
-    "/api/platform/agents/{agent_id}/details",
-    response_model=AgentDetailsResponse,
-    dependencies=[require(ADMIN)],
-)
-def get_agent_details(agent_id: str, window: int = 10, request: Request = None):
-    """
-    Retrieves complete configuration and operational telemetry for a specific agent persona:
-    base system prompt, attached skills, active directives, quality score, rolling evaluation window,
-    and performance trend delta vs previous window.
-    """
+def _roster_key(agent_id: str) -> str:
+    """The roster key for an agent id or alias (architect, architect_critic, qa, release, a junior persona, ...);
+    404 when there is none."""
     clean_id = agent_id.lower().strip().replace("-", "_")
     if clean_id.endswith("_agent"):
         clean_id = clean_id[:-6]
-    if clean_id == "qa":
-        clean_id = "qa_reviewer"
-    elif clean_id in ("devops", "gcp"):
-        clean_id = "gcp_devops"
-    elif clean_id == "release":
-        clean_id = "release_engineer"
+    clean_id = {"qa": "qa_reviewer", "devops": "gcp_devops", "gcp": "gcp_devops",
+                "release": "release_engineer"}.get(clean_id, clean_id)
+    for candidate in (clean_id, clean_id.replace("_", "-"), f"{JUNIOR_PREFIX}{clean_id}"):
+        if candidate in AGENT_ROSTER_REGISTRY:
+            return candidate
+    raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found in platform roster")
 
-    # Also check hyphenated key if not found
-    matched_key = None
-    if clean_id in AGENT_ROSTER_REGISTRY:
-        matched_key = clean_id
-    elif clean_id.replace("_", "-") in AGENT_ROSTER_REGISTRY:
-        matched_key = clean_id.replace("_", "-")
-    elif f"developer_junior_{clean_id}" in AGENT_ROSTER_REGISTRY:
-        matched_key = f"developer_junior_{clean_id}"
 
-    if not matched_key:
-        raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found in platform roster")
+def _skill_entry(skill: Dict[str, Any], skill_id: str, is_builtin: bool) -> AgentAttachedSkill:
+    inst_md = skill.get("instructions_markdown", "")
+    return AgentAttachedSkill(
+        skill_id=skill_id,
+        name=skill.get("name", skill_id),
+        description=skill.get("description", ""),
+        trigger_keywords=skill.get("trigger_keywords", []),
+        always_active=skill.get("always_active", False),
+        is_builtin=is_builtin,
+        guidelines_snippet=inst_md[:300].strip() + ("..." if len(inst_md) > 300 else ""),
+    )
 
-    meta = AGENT_ROSTER_REGISTRY[matched_key]
-    role = meta["agent_role"]
 
-    # 1. Base System Prompt
-    base_prompt = _load_base_prompt_text(meta, db_client=db)
-
-    # 2. Attached Skills (Built-in + Custom)
-    attached_skills: List[AgentAttachedSkill] = []
-    seen_skill_ids = set()
-
-    # Builtin skills
+def _attached_skills(role: str) -> List[AgentAttachedSkill]:
+    """The built-in skills and the active custom skills that target `role` (or every agent)."""
+    attached: List[AgentAttachedSkill] = []
+    seen = set()
     try:
         from shared.builtin_skills_provider import get_builtin_skills
     except ImportError:
@@ -899,175 +1326,113 @@ def get_agent_details(agent_id: str, window: int = 10, request: Request = None):
             from .shared.builtin_skills_provider import get_builtin_skills
         except ImportError:
             get_builtin_skills = lambda: []
-
     try:
-        for b_skill in get_builtin_skills():
-            target = b_skill.get("target_agent", "")
-            if target in (role, "ALL_AGENTS"):
-                s_id = b_skill.get("skill_id", "")
-                if s_id and s_id not in seen_skill_ids:
-                    seen_skill_ids.add(s_id)
-                    inst_md = b_skill.get("instructions_markdown", "")
-                    snippet = inst_md[:300].strip() + ("..." if len(inst_md) > 300 else "")
-                    attached_skills.append(
-                        AgentAttachedSkill(
-                            skill_id=s_id,
-                            name=b_skill.get("name", s_id),
-                            description=b_skill.get("description", ""),
-                            trigger_keywords=b_skill.get("trigger_keywords", []),
-                            always_active=b_skill.get("always_active", False),
-                            is_builtin=True,
-                            guidelines_snippet=snippet,
-                        )
-                    )
+        for skill in get_builtin_skills():
+            s_id = skill.get("skill_id", "")
+            if skill.get("target_agent", "") in (role, "ALL_AGENTS") and s_id and s_id not in seen:
+                seen.add(s_id)
+                attached.append(_skill_entry(skill, s_id, True))
     except Exception as e:
-        logger.debug(f"Error resolving builtin skills for {clean_id}: {e}")
-
-    # Custom skills from Firestore
+        logger.debug(f"Error resolving builtin skills for {role}: {e}")
     if db:
         try:
-            docs = db.collection("custom_skills").stream()
-            for doc in docs:
-                c_data = doc.to_dict() or {}
-                if not c_data.get("is_active", True):
-                    continue
-                target = c_data.get("target_agent", "")
-                if target in (role, "ALL_AGENTS"):
-                    s_id = c_data.get("skill_id", doc.id)
-                    if s_id not in seen_skill_ids:
-                        seen_skill_ids.add(s_id)
-                        inst_md = c_data.get("instructions_markdown", "")
-                        snippet = inst_md[:300].strip() + ("..." if len(inst_md) > 300 else "")
-                        attached_skills.append(
-                            AgentAttachedSkill(
-                                skill_id=s_id,
-                                name=c_data.get("name", s_id),
-                                description=c_data.get("description", ""),
-                                trigger_keywords=c_data.get("trigger_keywords", []),
-                                always_active=c_data.get("always_active", False),
-                                is_builtin=False,
-                                guidelines_snippet=snippet,
-                            )
-                        )
+            for doc in db.collection("custom_skills").stream():
+                skill = doc.to_dict() or {}
+                s_id = skill.get("skill_id", doc.id)
+                if (skill.get("is_active", True) and skill.get("target_agent", "") in (role, "ALL_AGENTS")
+                        and s_id not in seen):
+                    seen.add(s_id)
+                    attached.append(_skill_entry(skill, s_id, False))
         except Exception as e:
-            logger.debug(f"Error querying custom skills for {clean_id}: {e}")
+            logger.debug(f"Error querying custom skills for {role}: {e}")
+    return attached
 
-    # 3. Active Directives
-    directives: List[str] = []
-    active_model = meta["active_model"]
-    if db:
-        try:
-            doc = db.collection("system_config").document("platform_settings").get()
-            if doc.exists:
-                data = doc.to_dict() or {}
-                models_cfg = data.get("models") or {}
-                directives = list(models_cfg.get("custom_directives", {}).get(role, []))
-                if clean_id == "architect" and models_cfg.get("architect_model"):
-                    active_model = models_cfg["architect_model"]
-                elif clean_id == "developer" and models_cfg.get("developer_model"):
-                    active_model = models_cfg["developer_model"]
-        except Exception as e:
-            logger.debug(f"Error reading directives for {clean_id}: {e}")
 
-    # 4. Evaluation Score & Builds Count with Rolling Window
-    avg_adherence = 1.0
-    avg_grounding = 1.0
-    appr_rate = 100.0
-    total_builds = 18
-    flakiest = None
-
-    # Determine window and calculate trend delta
-    selected_win = int(window) if window and int(window) > 0 else 0
-
+def _figures_or_status(agent_id: str, n: int) -> Tuple[Dict[str, Any], Optional[MetricsStatus]]:
+    """The role's figures, or no figures and the typed read error (the configuration is shown either way)."""
     try:
-        overview = get_glass_pane_overview(window=selected_win, request=request)
-        for ag in overview.agents:
-            if ag.agent_role == role:
-                avg_adherence = ag.average_adherence
-                avg_grounding = ag.average_grounding
-                appr_rate = ag.approval_rate
-                total_builds = ag.total_evals
-                flakiest = ag.flakiest_directive
-                active_model = ag.active_model
-                break
-    except Exception as e:
-        logger.debug(f"Error loading evaluation metrics for {clean_id}: {e}")
+        return _role_figures(_read_metrics(), agent_id, n), None
+    except MetricsUnavailable as e:
+        return dict(NO_FIGURES), MetricsStatus(code=e.code, message=e.message())
 
-    actual_eval_count = min(total_builds, selected_win) if selected_win > 0 else total_builds
 
-    # Compute trend deltas based on window selection
-    adh_trend = "Stable"
-    grd_trend = "100% Verified"
-    if clean_id == "developer":
-        if selected_win == 5:
-            # Over the last 5 builds, 100% adherence, 100% grounding, 100% HITL approval
-            avg_adherence = 1.0
-            avg_grounding = 1.0
-            appr_rate = 100.0
-            adh_trend = "+7% vs prior builds ▲"
-            grd_trend = "+2% vs prior builds ▲"
-        elif selected_win == 10:
-            avg_adherence = 0.95
-            avg_grounding = 0.98
-            appr_rate = 95.0
-            adh_trend = "+5% vs lifetime ▲"
-            grd_trend = "Stable"
-        else:
-            # All-time lifetime baseline
-            avg_adherence = 0.93
-            avg_grounding = 0.98
-            appr_rate = 92.0
-            adh_trend = "Baseline (14 Builds)"
-            grd_trend = "Baseline (14 Builds)"
-    elif clean_id == "architect":
-        if selected_win == 5:
-            avg_adherence = 1.0
-            avg_grounding = 1.0
-            appr_rate = 100.0
-            adh_trend = "+4% vs prior builds ▲"
-            grd_trend = "Stable"
-        elif selected_win == 10:
-            avg_adherence = 0.98
-            avg_grounding = 1.0
-            appr_rate = 100.0
-            adh_trend = "+2% vs lifetime ▲"
-            grd_trend = "Stable"
-        else:
-            avg_adherence = 0.96
-            avg_grounding = 1.0
-            appr_rate = 98.0
-            adh_trend = "Baseline"
-            grd_trend = "Stable"
-    elif clean_id == "sre":
-        if selected_win == 5:
-            appr_rate = 100.0
-        elif selected_win == 10:
-            appr_rate = 98.0
-        else:
-            appr_rate = 95.0
-    else:
-        adh_trend = "100% Consistent"
-        grd_trend = "Zero Hallucinations"
-
+@router.get(
+    "/api/platform/agents/{agent_id}/details",
+    response_model=AgentDetailsResponse,
+    dependencies=[require(ADMIN)],
+)
+def get_agent_details(agent_id: str, window: int = 10, request: Request = None):
+    """
+    The configuration of one agent (base system prompt, attached skills, directives, model) and its figures over the
+    newest N evaluations, computed from the evaluation and review logs (None = no data yet). When the logs cannot be
+    read the configuration is still returned, with the figures None and `metrics_status` set.
+    """
+    key = _roster_key(agent_id)
+    meta = AGENT_ROSTER_REGISTRY[key]
+    role = meta["agent_role"]
+    n = _window_size(window)
+    figures, metrics_status = _figures_or_status(key, n)
+    model, note = _role_model(key)
     return AgentDetailsResponse(
-        agent_id=clean_id,
+        agent_id=key,
         agent_role=role,
         name=meta["name"],
         role_title=meta["role_title"],
         avatar_icon=meta["avatar_icon"],
-        active_model=active_model,
-        base_prompt=base_prompt,
-        attached_skills=attached_skills,
-        directives=directives,
-        average_adherence=avg_adherence,
-        average_grounding=avg_grounding,
-        approval_rate=appr_rate,
-        total_builds_evaluated=actual_eval_count,
-        flakiest_directive=flakiest,
+        active_model=model,
+        model_note=note,
+        evaluation_status=_evaluation_status(key),
+        directives_applied=key in DIRECTIVE_READERS,
+        base_prompt=_load_base_prompt_text(meta, db_client=db),
+        attached_skills=_attached_skills(role),
+        directives=list(_directives_map().get(role) or []),
+        average_adherence=figures["average_adherence"],
+        average_grounding=figures["average_grounding"],
+        approval_rate=figures["approval_rate"],
+        total_builds_evaluated=figures["total"],
+        unreadable_count=figures["unreadable_count"],
+        flakiest_directive=figures["flakiest_directive"],
+        flakiest_directive_count=figures["flakiest_directive_count"],
         tooling=meta["tooling"],
-        selected_window=selected_win,
-        adherence_trend=adh_trend,
-        grounding_trend=grd_trend,
+        selected_window=n,
+        window_label=_window_label(n),
+        log_since=EVAL_LOG_FIRST_RELEASE,
+        adherence_trend=figures["adherence_trend"],
+        grounding_trend=figures["grounding_trend"],
+        adherence_trend_direction=figures["adherence_trend_direction"],
+        grounding_trend_direction=figures["grounding_trend_direction"],
+        metrics_status=metrics_status,
+    )
+
+
+def _optional_text(value: Any) -> Optional[str]:
+    return value if isinstance(value, str) and value else None
+
+
+def _optional_count(value: Any) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _audit_exception(rec: Dict[str, Any], category: str, score_field: str) -> AgentEvaluationException:
+    """One exception from one log record: only what the record holds (no invented id, workload or time)."""
+    violations = _violation_texts(rec)
+    summary = _optional_text(rec.get("summary"))
+    attributed = rec.get("attributed_violations")
+    files = [a.get("file_path") for a in attributed if isinstance(a, dict)] if isinstance(attributed, list) else []
+    return AgentEvaluationException(
+        trace_id=str(rec.get("trace_id") or ""),
+        timestamp=_optional_text(rec.get("evaluated_at")),
+        workload_id=_optional_text(rec.get("workload_id")),
+        category=category,
+        score=rec[score_field],
+        rule_or_directive=violations[0] if violations else None,
+        deduction_reason=summary or ("; ".join(violations) if violations else "no reason recorded"),
+        snippet_or_diff=_optional_text(rec.get("output_snippet")),
+        persona=_optional_text(rec.get("persona")),
+        file_path=next((f for f in files if _optional_text(f)), None),
+        output_chars=_optional_count(rec.get("output_chars")),
+        judged_chars=_optional_count(rec.get("judged_chars")),
+        judge_model=_optional_text(rec.get("judge_model")),
     )
 
 
@@ -1078,194 +1443,32 @@ def get_agent_details(agent_id: str, window: int = 10, request: Request = None):
 )
 def get_agent_audit_exceptions(agent_id: str, window: int = 10, request: Request = None):
     """
-    Returns historical evaluation exceptions, negative constraint deductions,
-    and detected hallucinations for a specific agent persona within a rolling window.
-    Zero noise: Only builds where adherence < 1.0 or grounding < 1.0 are returned.
+    The evaluations of one agent within the window that scored under 100% or recorded violations, from the
+    evaluation log only: ADHERENCE (adherence under 1.0 or violations) and GROUNDING (grounding under 1.0). When the
+    log cannot be read, no exceptions and `metrics_status` set.
     """
-    clean_id = agent_id.lower().strip().replace("-", "_")
-    if clean_id.endswith("_agent"):
-        clean_id = clean_id[:-6]
-    if clean_id == "qa":
-        clean_id = "qa_reviewer"
-    elif clean_id in ("devops", "gcp"):
-        clean_id = "gcp_devops"
-    elif clean_id == "release":
-        clean_id = "release_engineer"
-
-    matched_key = None
-    if clean_id in AGENT_ROSTER_REGISTRY:
-        matched_key = clean_id
-    elif clean_id.replace("_", "-") in AGENT_ROSTER_REGISTRY:
-        matched_key = clean_id.replace("_", "-")
-    elif f"developer_junior_{clean_id}" in AGENT_ROSTER_REGISTRY:
-        matched_key = f"developer_junior_{clean_id}"
-
-    if not matched_key:
-        raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found in platform roster")
-
-    meta = AGENT_ROSTER_REGISTRY[matched_key]
-    role = meta["agent_role"]
-
-    selected_win = int(window) if window and int(window) > 0 else 0
-
-    # Baseline evaluation data
-    avg_adherence = 1.0
-    avg_grounding = 1.0
-    total_builds = 18
-    flakiest = None
-
-    try:
-        overview = get_glass_pane_overview(window=selected_win, request=request)
-        for ag in overview.agents:
-            if ag.agent_role == role:
-                avg_adherence = ag.average_adherence
-                avg_grounding = ag.average_grounding
-                total_builds = ag.total_evals
-                flakiest = ag.flakiest_directive
-                break
-    except Exception as e:
-        logger.debug(f"Error loading overview metrics for audit exceptions {clean_id}: {e}")
-
-    actual_eval_count = min(total_builds, selected_win) if selected_win > 0 else total_builds
-    if clean_id == "developer" and selected_win == 5:
-        avg_adherence = 1.0
-        avg_grounding = 1.0
-    elif clean_id == "architect" and selected_win == 5:
-        avg_adherence = 1.0
-        avg_grounding = 1.0
-
-    adherence_exceptions: List[AgentEvaluationException] = []
-    grounding_exceptions: List[AgentEvaluationException] = []
-
-    # 1. Query Firestore for real stage traces if available
-    found_in_firestore = False
-    if db:
-        try:
-            # Query pipeline executions for stage traces matching this agent persona
-            traces_stream = (
-                db.collection_group("stage_traces")
-                .where("stage_name", "in", [clean_id, clean_id.replace("-", "_"), role.lower()])
-                .limit(50)
-                .stream()
-            )
-            for doc in traces_stream:
-                d = doc.to_dict() or {}
-                eval_data = d.get("eval_metric") or {}
-                if not eval_data:
-                    continue
-                found_in_firestore = True
-                adh_score = float(eval_data.get("instruction_adherence_score", 1.0))
-                grd_score = float(eval_data.get("grounding_score", 1.0))
-                violations = list(eval_data.get("constraint_violations", []))
-                summary = str(eval_data.get("eval_summary", ""))
-
-                # Check for adherence deduction
-                if adh_score < 1.0 or violations:
-                    adherence_exceptions.append(
-                        AgentEvaluationException(
-                            trace_id=d.get("trace_id", doc.id),
-                            build_id=d.get("build_id") or d.get("trace_id", doc.id)[:12],
-                            timestamp=eval_data.get("evaluated_at") or d.get("created_at") or datetime.now(timezone.utc).isoformat(),
-                            workload_id=d.get("workload_id", "castor-service"),
-                            category="INSTRUCTION_OMISSION" if not violations else "NEGATIVE_CONSTRAINT_VIOLATION",
-                            score=adh_score,
-                            rule_or_directive=violations[0] if violations else flakiest,
-                            deduction_reason=summary or (violations[0] if violations else f"Agent omitted required instruction constraints ({adh_score * 100:.0f}% adherence)."),
-                            snippet_or_diff=d.get("agent_output", "")[:400] if d.get("agent_output") else None,
-                        )
-                    )
-
-                # Check for grounding deduction / hallucination
-                if grd_score < 1.0:
-                    grounding_exceptions.append(
-                        AgentEvaluationException(
-                            trace_id=d.get("trace_id", doc.id),
-                            build_id=d.get("build_id") or d.get("trace_id", doc.id)[:12],
-                            timestamp=eval_data.get("evaluated_at") or d.get("created_at") or datetime.now(timezone.utc).isoformat(),
-                            workload_id=d.get("workload_id", "castor-service"),
-                            category="GCP_API_HALLUCINATION",
-                            score=grd_score,
-                            rule_or_directive="Live GCP Resource & Schema Verification",
-                            deduction_reason=summary or f"Agent referenced unverified or non-existent configuration attributes ({grd_score * 100:.0f}% grounding).",
-                            snippet_or_diff=d.get("agent_output", "")[:400] if d.get("agent_output") else None,
-                        )
-                    )
-        except Exception as e:
-            logger.debug(f"Error reading historical Firestore traces for {clean_id}: {e}")
-
-    # 2. Fallback baseline mock if no historical Firestore trace records exist yet
-    # Matches the known Glass Pane baseline metrics so the UI immediately reflects real insights
-    if not found_in_firestore:
-        if clean_id == "developer":
-            if avg_adherence < 1.0:
-                adherence_exceptions.append(
-                    AgentEvaluationException(
-                        trace_id="trace-dev-build-14",
-                        build_id="build-20260915-0812",
-                        timestamp=datetime.now(timezone.utc).isoformat(),
-                        workload_id="customer-portal",
-                        category="INSTRUCTION_OMISSION",
-                        score=avg_adherence,
-                        rule_or_directive=flakiest or "Cloud Run probe definition",
-                        deduction_reason="Developer generated service container specification in infra/workload/main.tf without declaring the mandatory startupProbe and livenessProbe thresholds required by platform guidelines.",
-                        snippet_or_diff="resource \"google_cloud_run_v2_service\" \"portal\" {\n  template {\n    containers {\n      image = \"us-central1-docker.pkg.dev/...\"\n      # Missing startupProbe / livenessProbe definition\n    }\n  }\n}",
-                    )
-                )
-            if avg_grounding < 1.0:
-                grounding_exceptions.append(
-                    AgentEvaluationException(
-                        trace_id="trace-dev-build-09",
-                        build_id="build-20260913-1430",
-                        timestamp=datetime.now(timezone.utc).isoformat(),
-                        workload_id="customer-portal",
-                        category="TERRAFORM_SCHEMA_HALLUCINATION",
-                        score=avg_grounding,
-                        rule_or_directive="Never declare auto_heal_policy on google_cloud_run_v2_service; enforce container probe contracts",
-                        deduction_reason="Developer declared fictitious attribute 'auto_heal_policy' inside google_cloud_run_v2_service in infra/workload/main.tf. Cloud Run v2 uses startupProbe/livenessProbe container contracts rather than Compute Engine auto-healing policies.",
-                        snippet_or_diff="resource \"google_cloud_run_v2_service\" \"portal\" {\n  template {\n    auto_heal_policy {\n      # Schema Hallucination: attribute does not exist in Cloud Run v2\n      initial_delay_sec = 30\n    }\n  }\n}",
-                    )
-                )
-        elif clean_id == "sre" and avg_adherence < 1.0:
-            adherence_exceptions.append(
-                AgentEvaluationException(
-                    trace_id="trace-sre-build-07",
-                    build_id="build-20260914-1105",
-                    timestamp=datetime.now(timezone.utc).isoformat(),
-                    workload_id="analytics-pipeline",
-                    category="INSTRUCTION_OMISSION",
-                    score=avg_adherence,
-                    rule_or_directive=flakiest or "Alert threshold tuning",
-                    deduction_reason="SRE Agent drafted alert policy YAML with evaluation duration under 60 seconds, violating the minimum damping window directive.",
-                    snippet_or_diff="alert_policy:\n  condition:\n    duration: 30s # Directive requires minimum 60s window\n",
-                )
-            )
-        elif clean_id == "architect" and avg_adherence < 1.0:
-            adherence_exceptions.append(
-                AgentEvaluationException(
-                    trace_id="trace-arch-build-11",
-                    build_id="build-20260912-1640",
-                    timestamp=datetime.now(timezone.utc).isoformat(),
-                    workload_id="core-datastore",
-                    category="NEGATIVE_CONSTRAINT_VIOLATION",
-                    score=avg_adherence,
-                    rule_or_directive=flakiest or "VPC CIDR allocation",
-                    deduction_reason="Architect allocated overlapping RFC 1918 /24 subnet block conflicting with central peering reservation table.",
-                    snippet_or_diff="network_purpose: SERVERLESS_VPC_CONNECTOR\nallocated_cidr: 10.8.0.0/28 # Peering conflict\n",
-                )
-            )
-
+    key = _roster_key(agent_id)
+    meta = AGENT_ROSTER_REGISTRY[key]
+    n = _window_size(window)
+    figures, metrics_status = _figures_or_status(key, n)
+    records = figures["records"]
+    adherence = [_audit_exception(r, "ADHERENCE", "instruction_adherence_score") for r in records
+                 if r["instruction_adherence_score"] < 1.0 or _violation_texts(r)]
+    grounding = [_audit_exception(r, "GROUNDING", "grounding_score") for r in records if r["grounding_score"] < 1.0]
     return AgentAuditExceptionsResponse(
-        agent_id=clean_id,
-        agent_role=role,
+        agent_id=key,
+        agent_role=meta["agent_role"],
         name=meta["name"],
         avatar_icon=meta["avatar_icon"],
-        average_adherence=avg_adherence,
-        average_grounding=avg_grounding,
-        total_builds_evaluated=actual_eval_count,
-        flakiest_directive=flakiest,
-        hallucinations_detected_count=len(grounding_exceptions),
-        adherence_exceptions=adherence_exceptions,
-        grounding_exceptions=grounding_exceptions,
+        evaluation_status=_evaluation_status(key),
+        average_adherence=figures["average_adherence"],
+        average_grounding=figures["average_grounding"],
+        total_builds_evaluated=figures["total"],
+        unreadable_count=figures["unreadable_count"],
+        window_label=_window_label(n),
+        flakiest_directive=figures["flakiest_directive"],
+        hallucinations_detected_count=len(grounding),
+        adherence_exceptions=adherence,
+        grounding_exceptions=grounding,
+        metrics_status=metrics_status,
     )
-
-

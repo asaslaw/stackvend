@@ -23,9 +23,11 @@ import copy
 import importlib.util
 import json
 import os
+import re
 import sys
 import urllib.parse
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 
 import pytest
 from fastapi import FastAPI, Request
@@ -1462,20 +1464,139 @@ def test_pending_build_url_empty_when_upgrader_not_installed(env, monkeypatch):
     assert pu.request_view(rid, {"status": "REQUESTED"}, None, "ACTIVE", True)["cloud_build_pending_url"] == ""
 
 
+_VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
+CARD_SHOW = "upgrades.upgrade?.installed || upgrades.upgradeError"
+WAITING_SHOW = "upgrades.upgrade.current.status === 'WAITING_FOR_BUILD'"
+PENDING_SHOW = "upgrades.upgrade.current.cloud_build_pending_url"
+PENDING_LABEL = "Open this request's build ↗"
+PENDING_WRAPPER_START = f'<div x-show="{PENDING_SHOW}" data-testid="upgrade-pending-build"'
+FALLBACK_TEXT = ("If the console shows this build as Awaiting approval, approve it only if you made this request "
+                 "yourself and its _REQUEST_ID equals the request id below.")
+
+
+class _Elements(HTMLParser):
+    """Every element of the template in event order: its index, tag, attributes, the indexes of its open ancestors
+    (outermost first) and the text directly inside it. A <template> is an ordinary parent here, as in the browser's
+    source order."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.elements, self.stack = [], []
+
+    def _add(self, tag, attrs):
+        self.elements.append({"i": len(self.elements), "tag": tag, "attrs": dict(attrs),
+                              "ancestors": list(self.stack), "text": ""})
+        return len(self.elements) - 1
+
+    def handle_starttag(self, tag, attrs):
+        i = self._add(tag, attrs)
+        if tag not in _VOID:
+            self.stack.append(i)
+
+    def handle_startendtag(self, tag, attrs):
+        self._add(tag, attrs)
+
+    def handle_endtag(self, tag):
+        for k in range(len(self.stack) - 1, -1, -1):
+            if self.elements[self.stack[k]]["tag"] == tag:
+                del self.stack[k:]
+                return
+
+    def handle_data(self, data):
+        if self.stack:
+            self.elements[self.stack[-1]]["text"] += data
+
+
+def _parse_dashboard(html):
+    p = _Elements()
+    p.feed(html)
+    p.close()
+    return p.elements
+
+
+def _by_testid(els, testid):
+    found = [e for e in els if e["attrs"].get("data-testid") == testid]
+    assert len(found) == 1, (testid, len(found))
+    return found[0]
+
+
+def _hiding_chain(els, start_index, link):
+    """The x-show / x-if values from element `start_index` down to `link` (both inclusive), in order."""
+    path = [els[i] for i in link["ancestors"][link["ancestors"].index(start_index):]] + [link]
+    assert not [e for e in path if e["tag"] == "details"]
+    return [(k, e["attrs"][k]) for e in path for k in ("x-show", "x-if") if k in e["attrs"]]
+
+
+def _check_pending_build_link(els):
+    links = [e for e in els if "cloud_build_pending_url" in (e["attrs"].get(":href") or "")]
+    link = _by_testid(els, "upgrade-pending-build-link")
+    assert [e["i"] for e in links] == [link["i"]]
+    a = link["attrs"]
+    assert link["tag"] == "a" and a[":href"] == f"safeUrl({PENDING_SHOW})"
+    assert a["target"] == "_blank" and a["rel"] == "noopener noreferrer"
+    assert link["text"] == PENDING_LABEL and "x-show" not in a and "x-if" not in a
+    wrapper = _by_testid(els, "upgrade-pending-build")
+    assert link["ancestors"][-1] == wrapper["i"] and wrapper["attrs"]["x-show"] == PENDING_SHOW
+    block = els[wrapper["ancestors"][-1]]
+    assert block["attrs"].get("x-show") == WAITING_SHOW
+    card = [i for i in link["ancestors"] if els[i]["attrs"].get("x-show") == CARD_SHOW]
+    assert len(card) == 1
+    assert _hiding_chain(els, card[0], link) == [("x-show", CARD_SHOW), ("x-if", "upgrades.upgrade?.current"),
+                                                  ("x-show", WAITING_SHOW), ("x-show", PENDING_SHOW)]
+    rid = _by_testid(els, "upgrade-pending-build-id")
+    assert rid["attrs"]["x-text"] == "upgrades.upgrade.current.request_id" and wrapper["i"] in rid["ancestors"]
+    return block, wrapper
+
+
+def _check_waiting_block(els, block, wrapper, p1_plain, p2_plain):
+    """Order and visibility: waiting text, the two approval rules, the approval-off line, then the button."""
+    children = [e for e in els if e["ancestors"] and e["ancestors"][-1] == block["i"]]
+    assert [e["i"] for e in children][-1] == wrapper["i"] and len(children) == 5, [e["tag"] for e in children]
+    waiting, rule1, rule2, fallback = children[:4]
+    assert all(e["tag"] == "p" for e in (waiting, rule1, rule2, fallback))
+    assert waiting["attrs"] == {"class": "text-amber-300 font-semibold",
+                                "x-text": "upgrades.upgrade.current.waiting_text"}
+    for rule, text in ((rule1, p1_plain), (rule2, p2_plain)):
+        assert rule["attrs"] == {"x-show": "upgrades.upgrade.approval_required", "class": "text-amber-200"}
+        assert rule["text"] == text
+    assert fallback["attrs"] == {"x-show": "!upgrades.upgrade.approval_required", "class": "text-amber-200"}
+    assert fallback["text"] == FALLBACK_TEXT
+    for e in (block, waiting, rule1, rule2, fallback):
+        assert not {"hidden", "x-cloak", "style"} & set(e["attrs"]), e["attrs"]
+    assert block["attrs"]["class"] == "space-y-1 upgrade-waiting"
+
+
+def _check_corner_and_counts(els, html):
+    history = [e for e in els if e["attrs"].get(":href") == "safeUrl(upgrades.upgrade?.cloud_build_history_url)"]
+    assert len(history) == 1
+    corner = history[0]["ancestors"][-1]
+    for e in els:
+        if corner in e["ancestors"]:
+            assert not [v for v in e["attrs"].values() if v and "cloud_build_pending_url" in v], e["attrs"]
+            assert e["text"].strip() != PENDING_LABEL
+    assert html.count(PENDING_LABEL) == 1 and html.count("cloud_build_pending_url") == 2
+    assert html.count(PENDING_WRAPPER_START) == 1
+    start = html.index(PENDING_WRAPPER_START)
+    end = html.index("</div>", start)
+    assert start < html.index(PENDING_LABEL) < end
+    assert all(start <= m.start() < end for m in re.finditer("cloud_build_pending_url", html))
+    # light theme: the waiting message (its p only; the button and the id keep their own colours) is dark amber
+    styles = "".join(e["text"] for e in els if e["tag"] == "style")
+    rules = re.findall(r"html\.theme-light \.upgrade-waiting p \{([^}]*)\}", styles)
+    assert [r.strip() for r in rules] == ["color: #92400e !important;"]
+    assert html.count("upgrade-waiting") == 2
+
+
 def test_dashboard_pending_build_link_and_approval_text():
+    """The request's build button lives in the waiting message, after the approval rules, with the request id beside
+    it; the card's corner keeps only Cloud Build ▸ History. (It used to be a small corner link above History; that
+    order check is gone on purpose.) Positions come from the parser's event order, not from string offsets, except
+    the raw-text counts and span."""
     with open(os.path.join(CC_DIR, "templates", "dashboard.html"), encoding="utf-8") as f:
         html = f.read()
-    assert "Open this request's build ↗" in html
-    assert 'safeUrl(upgrades.upgrade?.current?.cloud_build_pending_url)' in html
-    assert html.index("Open this request's build ↗") < html.index("Cloud Build ▸ History ↗")
-    for line in html.splitlines():
-        if "Open this request's build ↗" in line:
-            assert 'target="_blank"' in line and 'rel="noopener noreferrer"' in line
-            assert "WAITING_FOR_BUILD" in line and "cloud_build_pending_url" in line
-            assert "approval_required" not in line
-            break
-    else:
-        raise AssertionError("pending build link line not found")
+    els = _parse_dashboard(html)
+    block, wrapper = _check_pending_build_link(els)
+    _check_corner_and_counts(els, html)
 
     p1_plain = ("Approve only a request you made yourself, or one whose requester (named on this card) confirms it "
                 "to you outside StackVend, made in the last 60 minutes by pressing Update StackVend, Retry or "
@@ -1487,6 +1608,7 @@ def test_dashboard_pending_build_link_and_approval_text():
     for plain in (p1_plain, p2_plain):
         matches = [line for line in html.splitlines() if plain in line]
         assert len(matches) == 1 and 'x-show="upgrades.upgrade.approval_required"' in matches[0], plain
+    _check_waiting_block(els, block, wrapper, p1_plain, p2_plain)
 
     p1_md = ("Approve only a request you made yourself, or one whose requester (named on this card) confirms it "
              "to you outside StackVend, made in the last 60 minutes by pressing **Update StackVend**, **Retry** or "
@@ -1499,3 +1621,750 @@ def test_dashboard_pending_build_link_and_approval_text():
         doc_text = open(os.path.join(BASE_DIR, rel_path), encoding="utf-8").read()
         assert "Open this request's build ↗" in doc_text, rel_path
         assert p1_md in doc_text and p2_md in doc_text, rel_path
+
+
+# ================================================================================================ component results
+def _rows(view):
+    return {c["name"]: c for c in view["components"]}
+
+
+def test_succeeded_upgrade_shows_skipped_component(env):
+    rid = started(env)
+    others = [n for n in ALL if n != "castor-git-server"]
+    env["db"].put(f"platform_upgrades_progress/{rid}", progress(
+        rid, "SUCCEEDED", "DONE",
+        preflight={"ready": others, "skipped": ["castor-git-server"]},
+        deployed={n: {"kind": rm.COMPONENT_KINDS[n], "image": "x"} for n in others},
+        check={n: {"ok": True} for n in others},
+        terraform_ready="READY"))
+    cur = client().get("/api/settings/platform-upgrade").json()["current"]
+    rows = _rows(cur)
+    assert rows["castor-git-server"]["result"] == "SKIPPED"
+    assert rows["castor-git-server"]["reason"] == "not on this install"
+    assert all(rows[n]["result"] == "OK" for n in others)
+
+
+def test_running_upgrade_shows_skipped_and_pending(env):
+    rid = "a" * 32
+    others = [n for n in ALL if n != "castor-git-server"]
+    prog = progress(rid, "RUNNING", "BUILDING", preflight={"ready": others, "skipped": ["castor-git-server"]})
+    view = pu.request_view(rid, {"kind": "UPGRADE", "status": "STARTED"}, prog, "ACTIVE", True)
+    rows = _rows(view)
+    assert rows["castor-git-server"]["result"] == "SKIPPED"
+    assert rows["castor-git-server"]["reason"] == "not on this install"
+    for n in others:
+        assert rows[n]["result"] == "PENDING" and rows[n]["reason"] == ""
+
+
+def test_upgrade_endings_not_updated_reasons(env):
+    rid = "b" * 32
+    req = {"kind": "UPGRADE", "status": "DONE"}
+    others = [n for n in ALL if n != "castor-git-server"]
+
+    failed_build = pu.request_view(rid, req, progress(
+        rid, "FAILED_BUILDING", "BUILDING", preflight={"ready": others, "skipped": ["castor-git-server"]}),
+        None, False)
+    rows = _rows(failed_build)
+    assert rows["castor-git-server"]["result"] == "SKIPPED"
+    assert rows["castor-git-server"]["reason"] == "not on this install"
+    assert all(rows[n]["result"] == "NOT_UPDATED"
+               and rows[n]["reason"] == "not updated by this request (it stopped at BUILDING)" for n in others)
+
+    refused = pu.request_view(rid, req, progress(rid, "REFUSED_SOURCE_CHANGED", "VERIFYING"), None, False)
+    assert all(c["result"] == "NOT_UPDATED" and c["reason"] == "not updated by this request (it stopped at VERIFYING)"
+               for c in refused["components"])
+
+    for st in ("PARTIAL", "FAILED_CHECKING"):
+        partial = pu.request_view(rid, req, progress(
+            rid, st, "CHECKING",
+            deployed={"mcp-gcloud-server": {"kind": "service", "image": "x"}},
+            check={"mcp-gcloud-server": {"ok": True}}), None, False)
+        prows = _rows(partial)
+        assert prows["mcp-gcloud-server"]["result"] == "OK"
+        for n in ALL:
+            if n != "mcp-gcloud-server":
+                assert prows[n]["result"] == "NOT_UPDATED"
+                assert prows[n]["reason"] == "not updated by this request (see the build log)"
+                assert "stopped at" not in prows[n]["reason"]
+
+
+def test_old_succeeded_record_without_preflight_shows_not_updated(env):
+    rid = "c" * 32
+    others = [n for n in ALL if n != "castor-git-server"]
+    prog = progress(rid, "SUCCEEDED", "DONE",
+                    deployed={n: {"kind": rm.COMPONENT_KINDS[n], "image": "x"} for n in others},
+                    check={n: {"ok": True} for n in others})
+    rows = _rows(pu.request_view(rid, {"kind": "UPGRADE", "status": "DONE"}, prog, None, False))
+    assert rows["castor-git-server"]["result"] == "NOT_UPDATED"
+    assert rows["castor-git-server"]["reason"] == "not updated by this request"
+    assert all(rows[n]["result"] == "OK" for n in others)
+
+
+def test_terminal_request_never_shows_pending(env):
+    rid = "d" * 32
+    req = {"kind": "UPGRADE", "status": "DONE"}
+    for status in ("SUCCEEDED", "ROLLED_BACK", "PARTIAL", "REFUSED_SIGNATURE_INVALID", "REFUSED_NEEDS_APPLY_SH",
+                   "FAILED_PREFLIGHT", "FAILED_BUILDING", "FAILED_DEPLOYING", "FAILED_CHECKING",
+                   "FAILED_ROLLING_BACK"):
+        assert pu.is_terminal(status)
+        view = pu.request_view(rid, req, progress(rid, status, "DONE"), None, False)
+        assert all(c["result"] == "NOT_UPDATED" for c in view["components"]), status
+
+    no_build = pu.request_view(rid, {"kind": "UPGRADE", "status": "REQUESTED"}, {}, None, False)
+    assert no_build["status"] == "NO_BUILD" and no_build["terminal"] is True
+    assert all(c["result"] == "NOT_UPDATED" and c["reason"] == "not updated by this request (see the build log)"
+               for c in no_build["components"])
+
+    stale = pu.request_view(rid, {"kind": "UPGRADE", "status": "REQUESTED"}, {}, "STALE", True)
+    assert stale["status"] == "STALE" and stale["terminal"] is False
+    assert all(c["result"] == "PENDING" for c in stale["components"])
+
+    cancelled_late = pu.request_view(
+        rid, {"kind": "UPGRADE", "status": "CANCELLED"},
+        {"schema_version": 1, "request_id": rid, "status": "REFUSED_REQUEST_NOT_PENDING", "stage": "VERIFYING"},
+        None, False)
+    assert all(c["result"] == "NOT_UPDATED" and c["reason"] == "not updated by this request (it stopped at VERIFYING)"
+               for c in cancelled_late["components"])
+
+
+def test_rollback_not_updated_reasons_and_request_kind(env):
+    rid = "e" * 32
+    rb_req = {"kind": "ROLLBACK", "status": "DONE"}
+    for status in ("ROLLED_BACK", "PARTIAL", "FAILED_ROLLING_BACK"):
+        view = pu.request_view(rid, rb_req, {**progress(rid, status, "DONE"), "kind": "ROLLBACK"}, None, False)
+        assert all(c["result"] == "NOT_UPDATED" and c["reason"] == "not rolled back by this request"
+                   for c in view["components"]), status
+
+    secret_reason = "tag xyz cannot be resolved on private repo"
+    prog = {
+        **progress(rid, "PARTIAL", "CHECKING"),
+        "kind": "ROLLBACK",
+        "rolled_back": {"mcp-gcloud-server": {"revision": "r7"}},
+        "check": {"mcp-gcloud-server": {"ok": True}},
+        "rollback_plan": {
+            "targets": {"mcp-gcloud-server": {"kind": "service"}, "product-control-center-ui": {"kind": "service"}},
+            "unavailable": {"infra-rollback-job": secret_reason},
+        },
+    }
+    view = pu.request_view(rid, rb_req, prog, None, False)
+    assert secret_reason not in json.dumps(view)
+    rows = _rows(view)
+    assert rows["mcp-gcloud-server"]["result"] == "ROLLED_BACK"
+    assert rows["infra-rollback-job"]["result"] == "NOT_UPDATED"
+    assert rows["infra-rollback-job"]["reason"] == "no valid rollback target"
+    assert rows["castor-git-server"]["result"] == "NOT_UPDATED"
+    assert rows["castor-git-server"]["reason"] == "not part of the update it rolls back"
+    assert rows["product-control-center-ui"]["result"] == "NOT_UPDATED"
+    assert rows["product-control-center-ui"]["reason"] == "not rolled back by this request"
+
+    # Request kind from the guard database governs wording, never the progress record's own kind field
+    forged_kind = pu.request_view(rid, {"kind": "UPGRADE", "status": "DONE"}, prog, None, False)
+    assert _rows(forged_kind)["castor-git-server"]["reason"] == "not updated by this request (see the build log)"
+
+
+def test_negative_preflight_precedence_and_malformed_inputs(env, caplog):
+    rid = "f" * 32
+    # Running without preflight -> all PENDING
+    running = pu.request_view(rid, {"kind": "UPGRADE", "status": "STARTED"}, progress(rid, "RUNNING", "BUILDING"),
+                              "ACTIVE", True)
+    assert all(c["result"] == "PENDING" and c["reason"] == "" for c in running["components"])
+
+    # Precedence: recorded states always win even if the same component appears in preflight.skipped
+    prog = progress(
+        rid, "PARTIAL", "CHECKING",
+        preflight={"ready": [], "skipped": ["mcp-gcloud-server", "mcp-compliance-server", "mcp-infracost-server",
+                                            "mcp-workspace-connector", "mcp-kubernetes-server"]},
+        rolled_back={"mcp-gcloud-server": {"revision": "r7"}},
+        deployed={"mcp-compliance-server": {"kind": "service", "image": "x"},
+                  "mcp-infracost-server": {"kind": "service", "image": "x"},
+                  "mcp-workspace-connector": {"kind": "service", "image": "x"}},
+        check={"mcp-gcloud-server": {"ok": True},
+               "mcp-compliance-server": {"ok": True},
+               "mcp-infracost-server": {"ok": False, "reason": "unhealthy"}},
+        built={"mcp-kubernetes-server": "img@sha256:" + "1" * 64})
+    rows = _rows(pu.request_view(rid, {"kind": "UPGRADE", "status": "DONE"}, prog, None, False))
+    assert rows["mcp-gcloud-server"]["result"] == "ROLLED_BACK"
+    assert rows["mcp-compliance-server"]["result"] == "OK"
+    assert rows["mcp-infracost-server"]["result"] == "CHECK_FAILED"
+    assert rows["mcp-workspace-connector"]["result"] == "DEPLOYED"
+    assert rows["mcp-kubernetes-server"]["result"] == "BUILT"
+
+    # Stage outside STOP_STAGES -> reason without a stage
+    for bad_stage in ("CHECKING", "DONE", "UNKNOWN_STAGE", "X" * 500, 123):
+        refused = pu.request_view(rid, {"kind": "UPGRADE", "status": "DONE"},
+                                  progress(rid, "REFUSED_SIGNATURE_INVALID", bad_stage), None, False)
+        assert all(c["result"] == "NOT_UPDATED" and c["reason"] == "not updated by this request (see the build log)"
+                   for c in refused["components"]), bad_stage
+
+    # Malformed preflight -> ignored silently in UI, one warning logged per case without echoing the value
+    long_val = "evil-" + "x" * 9995
+    bad_preflights = [
+        (["castor-git-server"], "castor-git-server"),
+        ({"skipped": {"castor-git-server": True}}, "castor-git-server"),
+        ({"skipped": "castor-git-server"}, "castor-git-server"),
+        ({"skipped": ["castor-git-server "]}, "castor-git-server "),
+        ({"skipped": ["CASTOR-GIT-SERVER"]}, "CASTOR-GIT-SERVER"),
+        ({"skipped": [{"name": "castor-git-server"}]}, "castor-git-server"),
+        ({"skipped": [long_val]}, long_val),
+        ({"skipped": ["not-a-real-component"]}, "not-a-real-component"),
+    ]
+    for bad_pf, secret in bad_preflights:
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="control-center-platform-upgrade"):
+            view = pu.request_view(rid, {"kind": "UPGRADE", "status": "DONE"},
+                                   progress(rid, "SUCCEEDED", "DONE", preflight=bad_pf), None, False)
+        hits = [r.getMessage() for r in caplog.records if "preflight" in r.getMessage()]
+        assert len(hits) == 1, bad_pf
+        assert secret not in caplog.text
+        assert all(c["result"] == "NOT_UPDATED" for c in view["components"])
+
+
+def test_many_bad_items_log_one_warning_per_field(env, caplog):
+    # The record is untrusted and the view is rebuilt for every history entry on every poll: several bad items in
+    # one field give exactly one warning for that field (container type and count), never a value.
+    rid = "9" * 32
+    bad_items = ["bogus-a", "bogus-b", "CASTOR-GIT-SERVER", "castor-git-server ", 7, None, {"name": "bogus-c"}]
+    prog = progress(rid, "SUCCEEDED", "DONE", preflight={"ready": [], "skipped": ["castor-git-server", *bad_items]})
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="control-center-platform-upgrade"):
+        view = pu.request_view(rid, {"kind": "UPGRADE", "status": "DONE"}, prog, None, False)
+    hits = [r.getMessage() for r in caplog.records if "preflight" in r.getMessage()]
+    assert hits == ["platform upgrade progress preflight.skipped items ignored: type=list count=7"]
+    assert "bogus" not in caplog.text and "CASTOR-GIT-SERVER" not in caplog.text
+    assert _rows(view)["castor-git-server"]["result"] == "SKIPPED"
+
+    rb_req = {"kind": "ROLLBACK", "status": "DONE"}
+    rb_prog = {**progress(rid, "PARTIAL", "CHECKING"), "kind": "ROLLBACK",
+               "rollback_plan": {"targets": {},
+                                 "unavailable": {"bogus-1": "r", "bogus-2": "r", "infra-rollback-job ": "r",
+                                                 "infra-rollback-job": "secret reason"}}}
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="control-center-platform-upgrade"):
+        rb_view = pu.request_view(rid, rb_req, rb_prog, None, False)
+    hits = [r.getMessage() for r in caplog.records if "rollback_plan" in r.getMessage()]
+    assert hits == ["platform upgrade progress rollback_plan.unavailable keys ignored: type=dict count=3"]
+    assert "bogus" not in caplog.text and "secret reason" not in caplog.text
+    assert _rows(rb_view)["infra-rollback-job"]["reason"] == "no valid rollback target"
+
+    # Negative: all items valid -> no warning at all for either field
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="control-center-platform-upgrade"):
+        pu.request_view(rid, {"kind": "UPGRADE", "status": "DONE"},
+                        progress(rid, "SUCCEEDED", "DONE", preflight={"ready": [], "skipped": ["castor-git-server"]}),
+                        None, False)
+        pu.request_view(rid, rb_req, {**rb_prog, "rollback_plan": {"targets": {},
+                                                                   "unavailable": {"infra-rollback-job": "r"}}},
+                        None, False)
+    assert not [r for r in caplog.records if "ignored" in r.getMessage()]
+
+
+def test_build_that_never_reported_end_stays_pending(env):
+    rid = "1" * 32
+    view = pu.request_view(rid, {"kind": "UPGRADE", "status": "DONE"},
+                           progress(rid, "RUNNING", "DEPLOYING"), None, False)
+    assert view["terminal"] is False
+    assert all(c["result"] == "PENDING" for c in view["components"])
+
+
+def test_no_decision_reads_preflight_or_rollback_plan_unavailable(env):
+    rid = "2" * 32
+    req = {"kind": "UPGRADE", "status": "DONE"}
+    base_prog = progress(rid, "PARTIAL", "CHECKING",
+                         deployed={"mcp-gcloud-server": {"kind": "service", "image": "x"}},
+                         previous={"mcp-gcloud-server": {"kind": "service", "revision": "r7"}})
+    forged_prog = {**base_prog, "preflight": {"ready": [], "skipped": list(ALL)},
+                   "rollback_plan": {"targets": {}, "unavailable": {n: "forged" for n in ALL}}}
+    base_view = pu.request_view(rid, req, base_prog, None, False)
+    forged_view = pu.request_view(rid, req, forged_prog, None, False)
+    for key in ("rollback_offered", "retry_offered"):
+        assert base_view[key] == forged_view[key]
+    assert pu.maintenance_outcome(req, base_prog) == pu.maintenance_outcome(req, forged_prog)
+    assert pu.changed_nothing(base_prog) == pu.changed_nothing(forged_prog)
+
+
+def test_rollback_all_ok_shows_rolled_back_and_empty_reasons(env):
+    rid = "3" * 32
+    prog = {
+        **progress(rid, "ROLLED_BACK", "DONE"),
+        "kind": "ROLLBACK",
+        "rolled_back": {n: {"kind": rm.COMPONENT_KINDS[n], "image": "x"} for n in ALL},
+        "check": {n: {"ok": True, "reason": ""} for n in ALL},
+    }
+    view = pu.request_view(rid, {"kind": "ROLLBACK", "status": "DONE"}, prog, None, False)
+    assert all(c["result"] == "ROLLED_BACK" and c["reason"] == "" for c in view["components"])
+
+
+def test_rollback_failed_health_check_shows_check_failed_with_prefix(env):
+    rid = "4" * 32
+    others = [n for n in ALL if n not in ("orchestrator-gateway-service", "castor-git-server")]
+    prog = {
+        **progress(rid, "PARTIAL", "CHECKING"),
+        "kind": "ROLLBACK",
+        "rolled_back": {n: {"kind": rm.COMPONENT_KINDS[n], "image": "x"}
+                        for n in ["orchestrator-gateway-service", *others]},
+        "check": {
+            **{n: {"ok": True, "reason": ""} for n in others},
+            "orchestrator-gateway-service": {
+                "ok": False,
+                "reason": "the newest revision is not Ready with the deployed image",
+            },
+        },
+    }
+    rows = _rows(pu.request_view(rid, {"kind": "ROLLBACK", "status": "DONE"}, prog, None, False))
+    assert rows["orchestrator-gateway-service"]["result"] == "CHECK_FAILED"
+    assert rows["orchestrator-gateway-service"]["reason"] == (
+        "rolled back, but the newest revision is not Ready with the deployed image")
+    assert all(rows[n]["result"] == "ROLLED_BACK" and rows[n]["reason"] == "" for n in others)
+    assert rows["castor-git-server"]["result"] == "NOT_UPDATED"
+    assert rows["castor-git-server"]["reason"] == "not rolled back by this request"
+
+
+def test_rollback_missing_check_shows_rolled_back_not_checked(env):
+    rid = "5" * 32
+    prog = {
+        **progress(rid, "PARTIAL", "CHECKING"),
+        "kind": "ROLLBACK",
+        "rolled_back": {"mcp-gcloud-server": {"kind": "service", "image": "x"}},
+    }
+    rows = _rows(pu.request_view(rid, {"kind": "ROLLBACK", "status": "DONE"}, prog, None, False))
+    assert rows["mcp-gcloud-server"]["result"] == "ROLLED_BACK_NOT_CHECKED"
+    assert rows["mcp-gcloud-server"]["reason"] == "rolled back; its health was not checked (see the build log)"
+
+
+def test_rollback_forged_running_without_check_is_not_checked_never_green(env):
+    rid = "6" * 32
+    prog = {
+        **progress(rid, "RUNNING", "ROLLING_BACK"),
+        "kind": "ROLLBACK",
+        "rolled_back": {"mcp-gcloud-server": {"kind": "service", "image": "x"}},
+    }
+    rows = _rows(pu.request_view(rid, {"kind": "ROLLBACK", "status": "STARTED"}, prog, "ACTIVE", True))
+    assert rows["mcp-gcloud-server"]["result"] == "ROLLED_BACK_NOT_CHECKED"
+    assert rows["mcp-gcloud-server"]["result"] != "ROLLED_BACK"
+
+
+def test_rollback_malformed_check_entries(env):
+    rid = "7" * 32
+    req = {"kind": "ROLLBACK", "status": "DONE"}
+    for bad_entry in ({"ok": "true"}, {"ok": 1}, {}, {"ok": False, "reason": ""}, {"ok": False, "reason": 123}):
+        prog = {
+            **progress(rid, "PARTIAL", "CHECKING"),
+            "kind": "ROLLBACK",
+            "rolled_back": {"mcp-gcloud-server": {"kind": "service", "image": "x"}},
+            "check": {"mcp-gcloud-server": bad_entry},
+        }
+        row = _rows(pu.request_view(rid, req, prog, None, False))["mcp-gcloud-server"]
+        assert row["result"] == "CHECK_FAILED", bad_entry
+        assert row["reason"] == "rolled back, but its health check failed", bad_entry
+
+    for bad_check in ("ok", ["x"], {"mcp-gcloud-server": True}, {"mcp-gcloud-server": "ok"},
+                      {"mcp-gcloud-server": None}):
+        prog = {
+            **progress(rid, "PARTIAL", "CHECKING"),
+            "kind": "ROLLBACK",
+            "rolled_back": {"mcp-gcloud-server": {"kind": "service", "image": "x"}},
+            "check": bad_check,
+        }
+        row = _rows(pu.request_view(rid, req, prog, None, False))["mcp-gcloud-server"]
+        assert row["result"] == "ROLLED_BACK_NOT_CHECKED", bad_check
+        assert row["reason"] == "rolled back; its health was not checked (see the build log)", bad_check
+
+
+def test_rollback_check_reason_cut_before_prefix(env):
+    rid = "8" * 32
+    prog = {
+        **progress(rid, "PARTIAL", "CHECKING"),
+        "kind": "ROLLBACK",
+        "rolled_back": {"mcp-gcloud-server": {"kind": "service", "image": "x"}},
+        "check": {"mcp-gcloud-server": {"ok": False, "reason": "z" * 1000}},
+    }
+    row = _rows(pu.request_view(rid, {"kind": "ROLLBACK", "status": "DONE"}, prog, None, False))["mcp-gcloud-server"]
+    assert row["result"] == "CHECK_FAILED"
+    assert row["reason"] == "rolled back, but " + ("z" * 300)
+    assert len(row["reason"]) == 317
+
+
+def test_rollback_check_result_does_not_change_decisions(env):
+    up = finished_partial(env)
+    pu.clock = lambda: NOW + 100
+    rb = follow(f"/api/settings/platform-upgrade/{up}/rollback", key="rb-dec-000000001").json()["request_id"]
+    req = env["guard"].doc(f"platform_upgrades/{rb}")
+    ok_prog = {
+        **progress(rb, "PARTIAL", "CHECKING"),
+        "kind": "ROLLBACK",
+        "rolled_back": {"mcp-gcloud-server": {"kind": "service", "image": "x"}},
+        "check": {"mcp-gcloud-server": {"ok": True}},
+    }
+    bad_prog = {
+        **ok_prog,
+        "check": {"mcp-gcloud-server": {"ok": False, "reason": "not ready"}},
+    }
+    ok_view = pu.request_view(rb, req, ok_prog, None, False)
+    bad_view = pu.request_view(rb, req, bad_prog, None, False)
+    for key in ("rollback_offered", "retry_offered"):
+        assert ok_view[key] == bad_view[key]
+    assert pu.maintenance_outcome(req, ok_prog) == pu.maintenance_outcome(req, bad_prog)
+    assert pu.changed_nothing(ok_prog) == pu.changed_nothing(bad_prog)
+
+    orig_req = env["guard"].doc(f"platform_upgrades/{up}")
+    env["db"].put(f"platform_upgrades_progress/{rb}", ok_prog)
+    sup_ok = pu._superseded_by(env["guard"], env["db"], up, orig_req)
+    env["db"].put(f"platform_upgrades_progress/{rb}", bad_prog)
+    sup_bad = pu._superseded_by(env["guard"], env["db"], up, orig_req)
+    assert sup_ok == sup_bad == rb
+
+
+def test_rollback_applier_pairing_failure_shows_check_failed(env):
+    rid = "9" * 32
+    prog = {
+        **progress(rid, "PARTIAL", "CHECKING"),
+        "kind": "ROLLBACK",
+        "rolled_back": {"tf-applier": {"kind": "job", "image": "x"}},
+        "check": {"tf-applier": {"ok": False, "reason": "tf-applier does not run the mcp-terraform-server image"}},
+    }
+    row = _rows(pu.request_view(rid, {"kind": "ROLLBACK", "status": "DONE"}, prog, None, False))["tf-applier"]
+    assert row["result"] == "CHECK_FAILED"
+    assert row["reason"] == "rolled back, but tf-applier does not run the mcp-terraform-server image"
+
+
+# ================================================================================================ terraform readiness row
+def _tf_server_row(view):
+    return _rows(view)["mcp-terraform-server"]
+
+
+def test_terraform_readiness_ready_keeps_server_green(env):
+    _finished(env, ready="READY")
+    cur = client().get("/api/settings/platform-upgrade").json()["current"]
+    row = _tf_server_row(cur)
+    assert cur["terraform_ready_state"] == "READY"
+    assert row["result"] == "OK" and row["reason"] == ""
+
+
+def test_terraform_readiness_check_failed_turns_server_red(env):
+    rid = "a1" * 16
+    prog = progress(
+        rid, "FAILED_CHECKING", "CHECKING",
+        deployed={n: {"kind": rm.COMPONENT_KINDS[n], "image": "x"} for n in ALL},
+        check={n: {"ok": True} for n in ALL},
+        terraform_ready="CHECK_FAILED: /validate/ready never answered ready (HTTP 503, ready=False)")
+    view = pu.request_view(rid, {"kind": "UPGRADE", "status": "DONE"}, prog, None, False)
+    row = _tf_server_row(view)
+    assert row["result"] == "CHECK_FAILED"
+    assert row["reason"] == "readiness check failed: /validate/ready never answered ready (HTTP 503, ready=False)"
+
+
+def test_terraform_readiness_empty_failed_to_run_turns_server_red(env):
+    rid = "a2" * 16
+    prog = progress(
+        rid, "FAILED_CHECKING", "CHECKING",
+        deployed={n: {"kind": rm.COMPONENT_KINDS[n], "image": "x"} for n in ALL},
+        check={n: {"ok": True} for n in ALL},
+        terraform_ready="")
+    view = pu.request_view(rid, {"kind": "UPGRADE", "status": "DONE"}, prog, None, False)
+    assert view["terraform_ready_state"] == "FAILED_TO_RUN"
+    row = _tf_server_row(view)
+    assert row["result"] == "CHECK_FAILED"
+    assert row["reason"] == "the readiness check could not run (see the build log)"
+
+
+def test_terraform_readiness_not_checked_folded_from_cc_probe(env):
+    rid = started(env)
+    env["db"].put(f"platform_upgrades_progress/{rid}", progress(
+        rid, "SUCCEEDED", "DONE",
+        deployed={n: {"kind": rm.COMPONENT_KINDS[n], "image": "x"} for n in ALL},
+        check={n: {"ok": True} for n in ALL},
+        previous={"mcp-terraform-server": {"kind": "service", "revision": "mcp-terraform-server-00004"}},
+        terraform_ready="NOT_CHECKED: HTTP 403: no invoker"))
+
+    env["tf_ready"] = (200, {"ready": True})
+    cur = client().get("/api/settings/platform-upgrade").json()["current"]
+    row = _tf_server_row(cur)
+    assert row["result"] == "OK" and row["reason"] == ""
+    assert row["previous_revision"] == "mcp-terraform-server-00004"
+
+    pu._cc_ready_cache.clear()
+    env["tf_ready"] = (200, {"ready": False, "reason": "provider mirror incomplete"})
+    cur = client().get("/api/settings/platform-upgrade").json()["current"]
+    row = _tf_server_row(cur)
+    assert row["result"] == "CHECK_FAILED"
+    assert row["reason"] == (
+        f"readiness check failed (checked by the Control Center at {iso(NOW)}): "
+        "ready=False: provider mirror incomplete"
+    )
+
+    pu._cc_ready_cache.clear()
+    env["tf_ready"] = (403, None)
+    cur = client().get("/api/settings/platform-upgrade").json()["current"]
+    row = _tf_server_row(cur)
+    assert row["result"] == "READINESS_NOT_CHECKED"
+    assert row["reason"] == "its readiness was not checked"
+
+
+def test_terraform_readiness_older_history_not_probed_and_no_in_place_mutation(env, monkeypatch):
+    old_rid = _finished(env)
+    client().get("/api/settings/platform-upgrade")  # releases lease of old_rid
+    assert env["tf_ready_calls"] == 1
+    env["tf_ready_calls"] = 0
+    pu._cc_ready_cache.clear()
+
+    monkeypatch.setattr(pu, "clock", lambda: NOW + 100)
+    new_rid = start(idempotency_key="new-ready-0000001").json()["request_id"]
+    env["db"].put(f"platform_upgrades_progress/{new_rid}", progress(
+        new_rid, "SUCCEEDED", "DONE",
+        deployed={n: {"kind": rm.COMPONENT_KINDS[n], "image": "x"} for n in ALL},
+        check={n: {"ok": True} for n in ALL},
+        terraform_ready="NOT_CHECKED: INGRESS_INTERNAL: internal"))
+    env["tf_ready"] = (200, {"ready": True})
+    body = client().get("/api/settings/platform-upgrade").json()
+    assert env["tf_ready_calls"] == 1
+    assert body["current"]["request_id"] == new_rid
+    by_id = {h["request_id"]: h for h in body["history"]}
+    assert by_id[new_rid]["components"] == body["current"]["components"]
+    assert _tf_server_row(by_id[new_rid])["result"] == "OK"
+    old_row = _tf_server_row(by_id[old_rid])
+    assert old_row["result"] == "READINESS_NOT_CHECKED"
+    assert old_row["reason"] == "its readiness was not checked (the Control Center checks the newest request only)"
+
+    # _apply_cc_readiness never mutates original row dicts
+    orig_view = pu.request_view(new_rid, env["guard"].doc(f"platform_upgrades/{new_rid}"),
+                                env["db"].doc(f"platform_upgrades_progress/{new_rid}"), None, False)
+    orig_server_row = _tf_server_row(orig_view)
+    assert orig_server_row["result"] == "READINESS_NOT_CHECKED"
+    snapshot = copy.deepcopy(orig_server_row)
+    folded_cur, folded_hist = pu._apply_cc_readiness(
+        orig_view, [orig_view])
+    assert orig_server_row == snapshot
+    assert _tf_server_row(folded_cur)["result"] == "OK"
+    assert folded_hist[0]["components"] == folded_cur["components"]
+
+
+def test_terraform_readiness_rollback_uses_rolled_back_prefix_and_preserves_rolled_back(env, monkeypatch):
+    up = finished_partial(env)
+    monkeypatch.setattr(pu, "clock", lambda: NOW + 100)
+    rb = follow(f"/api/settings/platform-upgrade/{up}/rollback", key="rb-ready-00000001").json()["request_id"]
+    req = env["guard"].doc(f"platform_upgrades/{rb}")
+    base = {
+        **progress(rb, "PARTIAL", "CHECKING"),
+        "kind": "ROLLBACK",
+        "rolled_back": {"mcp-terraform-server": {"kind": "service", "image": "x"}},
+        "check": {"mcp-terraform-server": {"ok": True}},
+    }
+
+    row = _tf_server_row(pu.request_view(rb, req, {**base, "terraform_ready": "CHECK_FAILED: x"}, None, False))
+    assert row["result"] == "CHECK_FAILED"
+    assert row["reason"] == "rolled back, but readiness check failed: x"
+
+    # With NOT_CHECKED and CC probe READY -> ROLLED_BACK (green)
+    env["db"].put(f"platform_upgrades_progress/{rb}", {**base, "terraform_ready": "NOT_CHECKED: INGRESS_INTERNAL: x"})
+    env["tf_ready"] = (200, {"ready": True})
+    cur = client().get("/api/settings/platform-upgrade").json()["current"]
+    assert _tf_server_row(cur)["result"] == "ROLLED_BACK" and _tf_server_row(cur)["reason"] == ""
+
+    # With NOT_CHECKED and CC probe NOT_READY -> CHECK_FAILED with "rolled back, but ..."
+    pu._cc_ready_cache.clear()
+    env["tf_ready"] = (503, None)
+    cur = client().get("/api/settings/platform-upgrade").json()["current"]
+    row = _tf_server_row(cur)
+    assert row["result"] == "CHECK_FAILED"
+    assert row["reason"] == (
+        f"rolled back, but readiness check failed (checked by the Control Center at {iso(NOW + 100)}): HTTP 503"
+    )
+
+
+def test_terraform_readiness_malformed_bare_and_truncation(env):
+    rid = "a3" * 16
+    req = {"kind": "UPGRADE", "status": "DONE"}
+    base = progress(
+        rid, "SUCCEEDED", "DONE",
+        deployed={"mcp-terraform-server": {"kind": "service", "image": "x"}},
+        check={"mcp-terraform-server": {"ok": True}})
+
+    for bad in ("READY: x", "ready", "NOT_CHECKED:no-space", "NOT_CHECKED: ", "CHECK_FAILED: ", None, {"s": "READY"}, 1):
+        view = pu.request_view(rid, req, {**base, "terraform_ready": bad}, None, False)
+        assert view["terraform_ready_state"] == "UNKNOWN", bad
+        row = _tf_server_row(view)
+        assert row["result"] == "READINESS_NOT_CHECKED", bad
+        assert row["reason"] == "its readiness result could not be read", bad
+
+    bare = pu.request_view(rid, req, {**base, "terraform_ready": "CHECK_FAILED"}, None, False)
+    assert _tf_server_row(bare)["result"] == "CHECK_FAILED"
+    assert _tf_server_row(bare)["reason"] == "readiness check failed"
+
+    long_ready = "CHECK_FAILED: " + ("x" * 10000)
+    long_view = pu.request_view(rid, req, {**base, "terraform_ready": long_ready}, None, False)
+    assert len(long_view["terraform_ready"]) == 2000
+    assert _tf_server_row(long_view)["result"] == "CHECK_FAILED"
+    assert _tf_server_row(long_view)["reason"] == "readiness check failed: " + ("x" * 300)
+
+
+def test_negative_readiness_unchanged_cases_and_no_decision_changes(env, monkeypatch):
+    rid = started(env)
+    req = env["guard"].doc(f"platform_upgrades/{rid}")
+    # Running request -> unchanged even with CHECK_FAILED / "" / NOT_CHECKED / bad
+    for val in ("CHECK_FAILED: x", "", "NOT_CHECKED: x", "garbage"):
+        running = pu.request_view(
+            rid, req,
+            progress(rid, "RUNNING", "CHECKING",
+                     deployed={"mcp-terraform-server": {"kind": "service", "image": "x"}},
+                     check={"mcp-terraform-server": {"ok": True}},
+                     terraform_ready=val),
+            "ACTIVE", True)
+        assert _tf_server_row(running)["result"] == "OK", val
+
+    # Absent terraform_ready -> unchanged
+    absent = pu.request_view(
+        rid, {"kind": "UPGRADE", "status": "DONE"},
+        progress(rid, "SUCCEEDED", "DONE",
+                 deployed={n: {"kind": rm.COMPONENT_KINDS[n], "image": "x"} for n in ALL},
+                 check={n: {"ok": True} for n in ALL}),
+        None, False)
+    assert absent["terraform_ready_state"] == "ABSENT"
+    assert all(c["result"] == "OK" for c in absent["components"])
+
+    # Server already CHECK_FAILED from check -> keeps check's own reason
+    already_failed = pu.request_view(
+        rid, {"kind": "UPGRADE", "status": "DONE"},
+        progress(rid, "FAILED_CHECKING", "CHECKING",
+                 deployed={"mcp-terraform-server": {"kind": "service", "image": "x"},
+                           "tf-applier": {"kind": "job", "image": "x"}},
+                 check={"mcp-terraform-server": {"ok": False, "reason": "image mismatch"},
+                        "tf-applier": {"ok": True}},
+                 terraform_ready="CHECK_FAILED: down"),
+        None, False)
+    rows = _rows(already_failed)
+    assert rows["mcp-terraform-server"]["result"] == "CHECK_FAILED"
+    assert rows["mcp-terraform-server"]["reason"] == "image mismatch"
+    assert rows["tf-applier"]["result"] == "OK" and rows["tf-applier"]["reason"] == ""
+
+    # No decision depends on terraform_ready
+    base_prog = progress(rid, "PARTIAL", "CHECKING",
+                         deployed={"mcp-terraform-server": {"kind": "service", "image": "x"}},
+                         check={"mcp-terraform-server": {"ok": True}},
+                         previous={"mcp-terraform-server": {"kind": "service", "revision": "r7"}})
+    base_view = pu.request_view(rid, req, base_prog, None, False)
+    readiness_variants = ({}, {"terraform_ready": "READY"}, {"terraform_ready": "CHECK_FAILED: x"},
+                          {"terraform_ready": ""}, {"terraform_ready": "NOT_CHECKED: x"}, {"terraform_ready": None})
+    for extra in readiness_variants:
+        p_var = {**base_prog, **extra}
+        v_var = pu.request_view(rid, req, p_var, None, False)
+        assert v_var["rollback_offered"] == base_view["rollback_offered"]
+        assert v_var["retry_offered"] == base_view["retry_offered"]
+        assert pu.maintenance_outcome(req, p_var) == pu.maintenance_outcome(req, base_prog)
+        assert pu.changed_nothing(p_var) == pu.changed_nothing(base_prog)
+
+    # _superseded_by is asked about this request while a second, newer request's record carries each readiness
+    # value (as the rollback-check test does): a record that changed the install supersedes it whatever its
+    # readiness, and one that changed nothing never does. Both answers can fail.
+    env["db"].put(f"platform_upgrades_progress/{rid}", base_prog)
+    client().get("/api/settings/platform-upgrade")  # releases the lease of rid, as finished_partial does
+    monkeypatch.setattr(pu, "clock", lambda: NOW + 100)
+    newer = start(idempotency_key="new-ready-0000002").json()["request_id"]
+    assert newer != rid
+    newer_changed = progress(newer, "PARTIAL", "CHECKING",
+                             deployed={"mcp-terraform-server": {"kind": "service", "image": "x"}},
+                             check={"mcp-terraform-server": {"ok": True}})
+    newer_refused = progress(newer, "REFUSED_FETCH_FAILED", "VERIFYING")
+    for extra in readiness_variants:
+        env["db"].put(f"platform_upgrades_progress/{newer}", {**newer_changed, **extra})
+        assert pu._superseded_by(env["guard"], env["db"], rid, req) == newer, extra
+        env["db"].put(f"platform_upgrades_progress/{newer}", {**newer_refused, **extra})
+        assert pu._superseded_by(env["guard"], env["db"], rid, req) == "", extra
+
+
+def test_upgrader_readiness_format_pinned_to_stage_output():
+    # Exact literals asserted in tests/test_selfup_b2_stages.py
+    check_failed_line = "CHECK_FAILED: /validate/ready never answered ready (HTTP 200, ready=False)"
+    not_checked_line = (
+        "NOT_CHECKED: INGRESS_INTERNAL: the terraform server's ingress is INGRESS_TRAFFIC_INTERNAL_ONLY, "
+        "which the upgrader cannot reach; the Control Center checks /validate/ready with its own identity when "
+        "Settings ▸ Upgrades shows this finished upgrade"
+    )
+    assert pu._upgrader_readiness({"terraform_ready": check_failed_line}) == (
+        "CHECK_FAILED", "/validate/ready never answered ready (HTTP 200, ready=False)")
+    assert pu._upgrader_readiness({"terraform_ready": not_checked_line}) == (
+        "NOT_CHECKED", not_checked_line[len("NOT_CHECKED: "):][:300])
+    assert pu._upgrader_readiness({"terraform_ready": ""}) == ("FAILED_TO_RUN", "")
+
+
+def test_terraform_readiness_no_check_entry_rows(env):
+    rid = started(env)
+    req_up = {"kind": "UPGRADE", "status": "DONE"}
+    base_up = progress(rid, "PARTIAL", "CHECKING",
+                       deployed={"mcp-terraform-server": {"kind": "service", "image": "x"}})
+
+    r_fail = _tf_server_row(pu.request_view(rid, req_up, {**base_up, "terraform_ready": "CHECK_FAILED: x"}, None, False))
+    assert r_fail["result"] == "CHECK_FAILED" and r_fail["reason"] == "readiness check failed: x"
+
+    r_empty = _tf_server_row(pu.request_view(rid, req_up, {**base_up, "terraform_ready": ""}, None, False))
+    assert r_empty["result"] == "CHECK_FAILED"
+    assert r_empty["reason"] == "the readiness check could not run (see the build log)"
+
+    for extra in ({"terraform_ready": "NOT_CHECKED: x"}, {"terraform_ready": "bogus"}, {}):
+        r_keep = _tf_server_row(pu.request_view(rid, req_up, {**base_up, **extra}, None, False))
+        assert r_keep["result"] == "DEPLOYED", extra
+
+    # Even with CC probe in get_platform_upgrade, DEPLOYED (no check entry) stays DEPLOYED
+    env["db"].put(f"platform_upgrades_progress/{rid}", {**base_up, "terraform_ready": "NOT_CHECKED: x"})
+    env["tf_ready"] = (200, {"ready": True})
+    cur = client().get("/api/settings/platform-upgrade").json()["current"]
+    assert _tf_server_row(cur)["result"] == "DEPLOYED"
+
+    req_rb = {"kind": "ROLLBACK", "status": "DONE"}
+    base_rb = {**progress(rid, "PARTIAL", "CHECKING"), "kind": "ROLLBACK",
+               "rolled_back": {"mcp-terraform-server": {"kind": "service", "image": "x"}}}
+    r_rb = _tf_server_row(pu.request_view(rid, req_rb, {**base_rb, "terraform_ready": "CHECK_FAILED: x"}, None, False))
+    assert r_rb["result"] == "CHECK_FAILED"
+    assert r_rb["reason"] == "rolled back, but readiness check failed: x"
+    for extra in ({"terraform_ready": "NOT_CHECKED: x"}, {"terraform_ready": "bogus"}, {}):
+        r_rb_keep = _tf_server_row(pu.request_view(rid, req_rb, {**base_rb, **extra}, None, False))
+        assert r_rb_keep["result"] == "ROLLED_BACK_NOT_CHECKED", extra
+
+
+def test_cc_terraform_ready_for_uses_parsed_state(env):
+    rid = started(env)
+    env["db"].put(f"platform_upgrades_progress/{rid}", progress(
+        rid, "SUCCEEDED", "DONE",
+        deployed={n: {"kind": rm.COMPONENT_KINDS[n], "image": "x"} for n in ALL},
+        check={n: {"ok": True} for n in ALL},
+        terraform_ready="NOT_CHECKED:no-space"))
+    cur = client().get("/api/settings/platform-upgrade").json()["current"]
+    assert cur["terraform_ready_state"] == "UNKNOWN"
+    assert cur["terraform_ready_cc"] is None and env["tf_ready_calls"] == 0
+
+    pu._cc_ready_cache.clear()
+    env["db"].put(f"platform_upgrades_progress/{rid}", progress(
+        rid, "SUCCEEDED", "DONE",
+        deployed={n: {"kind": rm.COMPONENT_KINDS[n], "image": "x"} for n in ALL},
+        check={n: {"ok": True} for n in ALL},
+        terraform_ready="NOT_CHECKED: x"))
+    cur2 = client().get("/api/settings/platform-upgrade").json()["current"]
+    assert cur2["terraform_ready_state"] == "NOT_CHECKED"
+    assert cur2["terraform_ready_cc"]["state"] == "READY" and env["tf_ready_calls"] == 1
+
+
+def test_dashboard_terraform_ready_line_uses_parsed_state():
+    with open(os.path.join(CC_DIR, "templates", "dashboard.html"), encoding="utf-8") as f:
+        html = f.read()
+    line = next(ln for ln in html.splitlines() if "Terraform server /validate/ready:" in ln)
+    assert "terraform_ready_state === 'FAILED_TO_RUN'" in line
+    assert "the check could not run (see the build log)" in line
+
+
+def test_request_view_alone_and_idempotent_post_never_green_on_not_checked(env):
+    rid = started(env)
+    env["db"].put(f"platform_upgrades_progress/{rid}", progress(
+        rid, "SUCCEEDED", "DONE",
+        deployed={n: {"kind": rm.COMPONENT_KINDS[n], "image": "x"} for n in ALL},
+        check={n: {"ok": True} for n in ALL},
+        terraform_ready="NOT_CHECKED: INGRESS_INTERNAL: internal"))
+    pure_view = pu.request_view(rid, env["guard"].doc(f"platform_upgrades/{rid}"),
+                                env["db"].doc(f"platform_upgrades_progress/{rid}"), None, False)
+    pure_row = _tf_server_row(pure_view)
+    assert pure_row["result"] == "READINESS_NOT_CHECKED"
+    assert pure_row["reason"] == "its readiness was not checked (the Control Center checks the newest request only)"
+
+    replay = start()
+    assert replay.status_code == 202 and replay.json()["idempotent"] is True
+    replay_row = _tf_server_row(replay.json())
+    assert replay_row["result"] == "READINESS_NOT_CHECKED"
+    assert replay_row["reason"] == "its readiness was not checked (the Control Center checks the newest request only)"

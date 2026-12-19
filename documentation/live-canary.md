@@ -4,7 +4,7 @@
 
 The local checks (the test suite, [Test a Spec Locally](test-a-spec-locally.md)) stop at a validated tree. Some faults only show up on a live install: a cold validate service, the QA sandbox job, the container build, the apply and the rollout. The canary covers those.
 
-**When to run it:** after every deploy to a dev install, and before a release candidate is cut. A release candidate waits until example 01 passes the canary on every dev install. Run it only on a workload whose code and Terraform you trust, such as the examples: the canary sends requests to the workload's own service, and the workload's Terraform decides that service's URL and who may call it.
+**When to run it:** after every deploy to a dev install, and before a release candidate is cut. A release candidate waits until example 01 passes the canary on every dev install; release gates add `--expect-push` (see [Push delivery checks](#push-delivery-checks---push-checks-opt-in)), where exit 7 (pushes refused by IAP, the known limitation of the default **Private: Google sign-in (IAP)** mode) counts as a pass until that limitation lifts. Run it only on a workload whose code and Terraform you trust, such as the examples: the canary sends requests to the workload's own service, and the workload's Terraform decides that service's URL and who may call it.
 
 ## Prerequisites
 
@@ -12,7 +12,7 @@ The local checks (the test suite, [Test a Spec Locally](test-a-spec-locally.md))
 * A `gcloud auth login` session for an account that is an **administrator in the Control Center** (to submit) and can read, in the host project, Firestore (`roles/datastore.viewer`), Cloud Workflows executions (`roles/workflows.viewer`) and Cloud Run jobs (`roles/run.viewer`). To see container builds, the account also needs `roles/cloudbuild.builds.viewer` in the child project.
 * **Read access for the health check** (see [How the health check works](#how-the-health-check-works)). In the host project, the Cloud Run viewer role above also lets the canary read the vending service `project-repo-vending-service`, of which it reads only the `MANAGED_WORKLOADS_FOLDER_ID` setting. In the child project, it reads the project's ancestry (Resource Manager, `resourcemanager.projects.get`, for example `roles/browser`) and lists the Cloud Run services and reads a service's IAM policy (`roles/run.viewer`); `roles/viewer` covers both. Vending grants `roles/viewer` on a new child project to the Control Center administrators that exist when the workload is vended, and only as a best effort (a failed grant is a warning); administrators added later and other operators may need it granted. Without it the canary stops with a permission error (exit 5) and sends nothing to the service. The opt-in `--child-checks` also reads Cloud Logging (`roles/logging.viewer`) there. A project owner of a dev install has all of these.
 * The script reads only. It never creates, changes, approves, retries or deletes anything, and it never prints a token. Tokens reach `curl` on standard input, never on a command line.
-* **What it sends, and to whom.** To Google's APIs (Firestore, Cloud Workflows, Cloud Run, Cloud Build, Resource Manager and, with `--child-checks`, Cloud Logging): your `gcloud` access token, as any `gcloud` command does. To the workload's service: an anonymous `GET <service_url>/health` (up to three tries), and only at the confirmed URL. A token goes to the service in one case only: a service-account login, a `PRIVATE_IAM` workload, and a token minted for exactly that URL (see below). A user login's identity token is never sent anywhere, and your access token never goes to a workload. Every `curl` call ignores curl configuration files (`-q`), uses `https` only, follows no redirects and reads at most 1 MiB of an answer. Text the canary prints from records and responses has control characters removed and stays on one line, and a workload's answer is printed ASCII-only and quoted, so a response cannot forge a `RESULT` line. A script or CI job that reads the outcome must use the exit code, or the line that starts with `RESULT: ` (anchored at the start of a line), never a match anywhere in the output.
+* **What it sends, and to whom.** To Google's APIs (Firestore, Cloud Workflows, Cloud Run, Cloud Build, Resource Manager; with `--child-checks`, Cloud Logging; with `--push-checks`, Pub/Sub and Cloud Monitoring): your `gcloud` access token, as any `gcloud` command does. To the workload's service: an anonymous `GET <service_url>/health` (up to three tries), and only at the confirmed URL. A token goes to the service in one case only: a service-account login, a `PRIVATE_IAM` workload, and a token minted for exactly that URL (see below). A user login's identity token is never sent anywhere, and your access token never goes to a workload. Every `curl` call ignores curl configuration files (`-q`), uses `https` only, follows no redirects and reads at most 1 MiB of an answer. Text the canary prints from records and responses has control characters removed and stays on one line, and a workload's answer is printed ASCII-only and quoted, so a response cannot forge a `RESULT` line. A script or CI job that reads the outcome must use the exit code, or the line that starts with `RESULT: ` (anchored at the start of a line), never a match anywhere in the output.
 
 ## Run a canary (submit and follow)
 
@@ -20,6 +20,7 @@ The local checks (the test suite, [Test a Spec Locally](test-a-spec-locally.md))
 scripts/live_canary.sh --project <host-project-id>
 # options: --region us-central1  --product-id <new id>  --timeout-min 75  --submit-wait-min 30  --poll-sec 30
 #          --example documentation/examples/01-cloudrun-pubsub-event-router.md  --iap-browser-check  --child-checks
+#          --push-checks  --expect-push  --push-window-min N
 ```
 
 The script chooses a new workload id (`canary01-<MMDDhhmm>` unless you pass `--product-id`). It prints the Control Center URL, the values for the form, and the spec text from the example's *Workload Form Submission Prompt*. You then submit the workload yourself, as any user does:
@@ -39,7 +40,7 @@ The script waits (up to `--submit-wait-min`) for the workload record to appear. 
 ## Follow an existing workload (watch-only)
 
 ```bash
-scripts/live_canary.sh --project <host-project-id> --watch-only <product_id> [--trace-id <run id>] [--iap-browser-check] [--child-checks]
+scripts/live_canary.sh --project <host-project-id> --watch-only <product_id> [--trace-id <run id>] [--iap-browser-check] [--child-checks] [--push-checks] [--expect-push] [--push-window-min N]
 ```
 
 This follows the newest run of the workload, or the run you name with `--trace-id`. If that run has already finished, the report comes at once. The same rule applies: watch only a workload whose code and Terraform you trust, because the health check sends requests to its service.
@@ -57,6 +58,7 @@ One line per change, with a UTC timestamp:
 | `cloud_build` | Cloud Build builds in the child project created after the run started |
 | `tf_applier` | Cloud Run job `tf-applier` (the execution for this run) |
 | `service_url`, `confirmed`, `access`, `health` | The run's recorded service URL, the URL as Cloud Run returns it (with the service, child project and region), the workload's access mode, then the health check for that mode (three tries; see below) |
+| `push` | With `--push-checks`: the child project's Pub/Sub subscriptions and Cloud Monitoring's `pubsub.googleapis.com/subscription/push_request_count` (see [Push delivery checks](#push-delivery-checks---push-checks-opt-in)) |
 
 Job executions are matched on the run's trace id only. No other job setting (signed URLs, callback URLs) is read into the output.
 
@@ -167,17 +169,51 @@ With no access mode on the record, `--child-checks` also reads the service's `ia
 
 The canary never changes access and never follows a redirect. Only the sign-in host of a redirect is printed.
 
+### Push delivery checks (`--push-checks`, opt-in)
+
+The health check sees only the service's front door. A workload that receives Pub/Sub push messages (example 01's
+worker) can answer `/health` and accept events while every push is refused, so the code behind the push never runs.
+With `--push-checks` (off by default; your account needs `roles/pubsub.viewer` and `roles/monitoring.viewer` in the
+child project, or `roles/viewer` there) the canary asks Google whether Pub/Sub delivered, after the health check:
+
+1. It lists the child project's subscriptions (every page) and keeps the push subscriptions whose endpoint host is
+   exactly the host of a Cloud Run service in the confirmed listing (any service of the workload in its region, both
+   `run.app` URL forms). Other push subscriptions are only counted (`PUSH_ENDPOINT_OUTSIDE_WORKLOAD: <n>`).
+2. It reads Cloud Monitoring's `pubsub.googleapis.com/subscription/push_request_count` for those subscriptions, from
+   one minute before the run completed (or the last 60 minutes; `--push-window-min N` sets the last N minutes, 1 to
+   10080), summed per answer class and code. When a subscription shows no traffic yet, it reads once more 5 minutes
+   later (within `--timeout-min`).
+3. It prints one `push` line per subscription (worst first, at most 20) and puts the verdict on the `RESULT:` line.
+   With several subscriptions, the worst verdict wins, in this order: `PUSH_FAILING`, `PUSH_NO_TRAFFIC`,
+   `PUSH_REFUSED_IAP_LIMIT`, `PUSH_DELIVERED` (so one subscription without traffic outweighs another that IAP refuses).
+
+| Verdict | What it means |
+| :--- | :--- |
+| `PUSH_DELIVERED` | The workload acknowledged at least one push (answer class `ack`). Failed pushes beside it do not change this verdict; the `push` line lists the answer classes and codes with their counts. |
+| `PUSH_REFUSED_IAP_LIMIT` | Every push was refused with `auth_required_401` by a service behind IAP: the known limitation of a **Private: Google sign-in (IAP)** workload ([known limitations](known-limitations.md)). |
+| `PUSH_FAILING` | No push was acknowledged, and an answer was something other than IAP's `auth_required_401` (for example another 4xx or 5xx, a timeout, an unreachable endpoint, or a 401 from a service without IAP) (exit 4). |
+| `PUSH_NO_TRAFFIC` | No push was counted in the window, also after one re-read (skipped when `--timeout-min` leaves no time). Send a valid event first and wait about 4 minutes (the metric can lag by 2 minutes). |
+| `PUSH_NOT_CHECKED` | No push subscription delivers to the workload's services. |
+
+`--expect-push` (implies `--push-checks`) is for release gates: `PUSH_NO_TRAFFIC` and `PUSH_NOT_CHECKED` also fail
+(exit 4), and `PUSH_REFUSED_IAP_LIMIT` ends with exit 7. A read that cannot decide (permission denied, the API not
+enabled in the child project, an answer of another shape) is an error (exit 5), never a verdict. Nothing is ever sent
+to a push endpoint, and nothing the workload wrote is used as evidence.
+
 ## Exit codes
 
 | Code | Meaning |
 | :--- | :--- |
-| 0 | Deployed, and the health check passed (`PUBLIC_APP`, `PRIVATE_IAM`; `PRIVATE_IAP` only with `--child-checks`) |
+| 0 | Deployed, and the health check passed (`PUBLIC_APP`, `PRIVATE_IAM`; `PRIVATE_IAP` only with `--child-checks`); with `--push-checks`, also no push verdict that fails (without `--expect-push` only `PUSH_FAILING` fails) |
 | 1 | The pipeline failed (typed error printed) |
 | 2 | Usage error, or `--product-id` already exists |
 | 3 | Timed out (`--timeout-min`), or nothing was submitted within `--submit-wait-min` |
-| 4 | The run succeeded, but: the health check failed; a `PRIVATE_IAP` service is not behind IAP; no service URL was reported; the recorded URL is not a plain `https://<host>` on `run.app` (`SERVICE_URL_REFUSED`); the complete Cloud Run listing holds no matching service, the child project is not in the managed-workloads folder, or the record names no child project (`SERVICE_URL_NOT_CONFIRMED`); a `PRIVATE_IAM` service is public by its answer, its invoker setting or its IAM policy, or a Google sign-in redirect comes from a service without `iapEnabled` (`ACCESS_RECORD_MISMATCH`) |
-| 5 | A prerequisite is missing: a tool, a `gcloud` login, read access to the records, to the host's vending service, or to the child project (its ancestry, its Cloud Run services, a service's IAM policy; with `--child-checks`, also Cloud Logging): `ERROR (permission denied)`; the managed-workloads folder cannot be read from the vending service (`MANAGED_FOLDER_UNKNOWN`); the child project's ancestry or its Cloud Run listing cannot be read (`ANCESTRY_UNAVAILABLE`, `CLOUD_RUN_API_UNAVAILABLE`: no answer, 429 and 5xx are tried three times, any other error is reported at once with its HTTP code); a Google API answer larger than 16 MiB (`API_ANSWER_TOO_LARGE`); or a record value is not plain text in its exact format (`RECORD_VALUE_REFUSED`) |
+| 4 | The run succeeded, but: the health check failed; a `PRIVATE_IAP` service is not behind IAP; no service URL was reported; the recorded URL is not a plain `https://<host>` on `run.app` (`SERVICE_URL_REFUSED`); the complete Cloud Run listing holds no matching service, the child project is not in the managed-workloads folder, or the record names no child project (`SERVICE_URL_NOT_CONFIRMED`); a `PRIVATE_IAM` service is public by its answer, its invoker setting or its IAM policy, or a Google sign-in redirect comes from a service without `iapEnabled` (`ACCESS_RECORD_MISMATCH`); with `--push-checks`, `PUSH_FAILING` (with `--expect-push` also `PUSH_NO_TRAFFIC` and `PUSH_NOT_CHECKED`) |
+| 5 | A prerequisite is missing: a tool, a `gcloud` login, read access to the records, to the host's vending service, or to the child project (its ancestry, its Cloud Run services, a service's IAM policy; with `--child-checks`, also Cloud Logging): `ERROR (permission denied)`; the managed-workloads folder cannot be read from the vending service (`MANAGED_FOLDER_UNKNOWN`); the child project's ancestry or its Cloud Run listing cannot be read (`ANCESTRY_UNAVAILABLE`, `CLOUD_RUN_API_UNAVAILABLE`: no answer, 429 and 5xx are tried three times, any other error is reported at once with its HTTP code); a Google API answer larger than 16 MiB (`API_ANSWER_TOO_LARGE`); or a record value is not plain text in its exact format (`RECORD_VALUE_REFUSED`); with `--push-checks`, a push read that is refused or cannot decide (`ERROR (push: ...)`) |
 | 6 | Deployed, health not probed from the command line: `HEALTH_NOT_PROBED_PRIVATE_IAP` (IAP is in front; check `/health` in a browser), `HEALTH_NOT_PROBED_PRIVATE_IAM` (no audience-bound token: a user login, or a token bound to another audience) or `HEALTH_NOT_PROBED_NO_ACCESS_RECORD` (the record has no access mode and the service refused the anonymous request) |
+| 7 | With `--expect-push`: deployed, and a documented limitation was measured (`PUSH_REFUSED_IAP_LIMIT`) |
+
+When more than one check sets an exit code, the worse one wins, in this order: 4, 5, 7, 6, 0. A push result never lowers a worse exit: for example, a `PRIVATE_IAP` workload whose `/health` is not probed (6) and whose pushes IAP refuses ends with 7 under `--expect-push`, and with 6 without it.
 
 ## After the canary
 

@@ -199,6 +199,10 @@ def _handler(monkeypatch, respond, *, url="http://compliance.invalid", cloud_run
         monkeypatch.setenv("K_SERVICE", "orchestrator-gateway-service")
     fake = _FakeHttpx(respond)
     monkeypatch.setattr(ch, "httpx", fake)
+    if (cloud_run or kw.get("require_remote_engine") is True) and "workload_access_reader" not in kw:
+        # FD-281 §10 item 10: the pipeline gate always wires the stored-access-mode reader (main.py); these fixtures
+        # model a workload with no access record (no advisory, basis None).
+        kw["workload_access_reader"] = lambda pid: None
     h = ch.ComplianceAgentHandler(compliance_server_url=url, auth_request=metadata, **kw)
     h.genai_client = None  # remediation stays deterministic and offline
     h.model = None
@@ -703,6 +707,8 @@ def test_do_no_harm_valid_answer_enriched_byte_identically_to_pre_bundle(monkeyp
     # ACCESS-INTERNAL-SERVICE-ADVISORY: additive, report-only field; these direct-handler requests pass no access
     # reader, so it is always empty and everything else stays byte-identical.
     assert dumped.pop("access_advisories") == [] and dumped.pop("access_advisories_omitted") == 0
+    # FD-281 §7.5: the stored mode the advisories were computed on (the fixture's reader: no access record)
+    assert dumped.pop("access_mode_basis") is None
     got = json.dumps(dumped, sort_keys=True, separators=(",", ":"))
     want = json.dumps(case["response"], sort_keys=True, separators=(",", ":"))
     assert got == want
@@ -730,6 +736,7 @@ def test_do_no_harm_valid_answer_enriched_byte_identically_to_pre_bundle(monkeyp
     assert record["requested_profile"] is None
     assert record["profile_advisories"] == []
     assert record["access_advisories"] == [] and record["access_advisories_omitted"] == 0
+    assert record["access_mode_basis"] is None   # FD-281 §7.5: written because the mode was read (no record)
 
 
 # ============================================================================ 6. deployed layout (no monorepo)

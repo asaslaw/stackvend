@@ -1,0 +1,26 @@
+{
+  "_fixture": "FD-281 step 1 G2 fixture: a read-only GET answer for child project ex01-p9b (example 01, Private (IAP)), taken 2026-12-17 19:25Z with the stackvend13 admin login. Redacted: service-account emails, and the Cloud Run host hash (replaced by the placeholder abcdefghij); no project number appeared. Label values exactly as Google returned them. Query: projects.subscriptions.list.",
+  "subscriptions": [
+    {
+      "name": "projects/ex01-p9b/subscriptions/ex01-p9b-test-events-inbound-sub",
+      "topic": "projects/ex01-p9b/topics/ex01-p9b-test-events-inbound",
+      "pushConfig": {
+        "pushEndpoint": "https://ex01-p9b-abcdefghij-uc.a.run.app/api/v1/tasks/process",
+        "attributes": {
+          "x-goog-version": "v1"
+        },
+        "oidcToken": {
+          "serviceAccountEmail": "REDACTED-SA@REDACTED.iam.gserviceaccount.com",
+          "audience": "https://ex01-p9b-abcdefghij-uc.a.run.app"
+        }
+      },
+      "ackDeadlineSeconds": 20,
+      "messageRetentionDuration": "604800s",
+      "labels": {
+        "goog-terraform-provisioned": "true"
+      },
+      "expirationPolicy": {},
+      "state": "ACTIVE"
+    }
+  ]
+}

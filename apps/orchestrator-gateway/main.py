@@ -1172,7 +1172,8 @@ def _compliance_audit_body(req: Dict[str, Any]):
                 db, product_id, req.get("compliance_profile"), trace_id=trace_id)
             compliance_url = os.getenv("COMPLIANCE_SERVER_URL") or resolve_service_url("mcp-compliance-server")
             # FD-4F / owner 19f: a pipeline gate always requires the remote compliance server (no embedded fallback).
-            # ACCESS-INTERNAL-SERVICE-ADVISORY: the stored access mode is read only when the decision is public.
+            # ACCESS-INTERNAL-SERVICE-ADVISORY + PUSH-IAP-ADVISORY (FD-281): the stored access mode is read on every
+            # compliance run (the Public warning under a public decision; the Private (IAP) push warning always).
             handler = ComplianceAgentHandler(
                 compliance_server_url=compliance_url, require_remote_engine=True,
                 workload_access_reader=lambda pid: _read_workload_access_mode(db, pid))
@@ -1671,7 +1672,10 @@ def _resolve_developer_compliance_decision(req: DeveloperExecuteRequest, gdb: An
             "requires_cmek": record.get("requires_cmek"),
             "requires_audit_logging": record.get("requires_audit_logging"),
             # ADHERENCE-PLATFORM-SATISFIED: the stage's typed plan-time access warnings, as stored (QA validates them)
-            "access_advisories": record.get("access_advisories")}
+            "access_advisories": record.get("access_advisories"),
+            # FD-281 §7.5: the stored access mode the advisories were computed on, only when the decision records it
+            # (absent: a decision of an older gateway; the developer's mode-basis stop is then skipped)
+            **({"access_mode_basis": record["access_mode_basis"]} if "access_mode_basis" in record else {})}
 
 
 # QA-REPAIR-OWNERSHIP-PARITY (SAT-49): the exact paths the developer wrote in a committed build, per trace, on
@@ -2063,8 +2067,10 @@ def _execute_developer_logic(req: DeveloperExecuteRequest) -> Dict[str, Any]:
             tf_remediation_context=req.tf_remediation_context,
             tf_validation_report=req.tf_validation_report,   # TI-5-R3
             # Lane 14 PR-0b on R-6: the regulated controls come from the same resolved record (no second read).
-            compliance_decision={k: decision[k] for k in ("source_trace_id", "compliance_profile", "is_regulated",
-                                                          "requires_cmek", "requires_audit_logging")},
+            # FD-281 §7.5: plus the mode the access advisories were computed on, only when recorded.
+            compliance_decision={**{k: decision[k] for k in ("source_trace_id", "compliance_profile", "is_regulated",
+                                                             "requires_cmek", "requires_audit_logging")},
+                                 **{k: decision[k] for k in ("access_mode_basis",) if k in decision}},
             **({"qa_feedback": qa_feedback} if qa_feedback is not None else {}),   # QA-FEEDBACK: matched retry only
             **({_DEPLOY_DRAFT_PATHS_KWARG: deploy_draft_paths} if deploy_draft_paths is not None else {}),   # SAT-49
         )
@@ -5152,14 +5158,23 @@ def _advisory_note(reasons: List[str], advisories: Any) -> str:
     return (" (strict compliance gates: " + " ".join(texts) + ")") if texts else ""
 
 
+_ACCESS_ADVISORY_NOTES = {
+    _wf_gates.REASON_ACCESS_INTERNAL_SERVICE_PUBLIC: "reachable from the internet although only Pub/Sub push calls them",
+    _wf_gates.REASON_ACCESS_PUSH_UNDELIVERED_IAP: "Pub/Sub push messages not delivered, IAP refuses the push",
+}
+
+
 def _access_advisory_note(reasons: List[str], access_advisories: List[Dict[str, Any]], omitted: int = 0) -> str:
-    """ACCESS-INTERNAL-SERVICE-ADVISORY: the services named on the approval card's gate line, only when
-    ACCESS_INTERNAL_SERVICE_PUBLIC is a reason (the card's amber block carries the full sentences)."""
-    if _wf_gates.REASON_ACCESS_INTERNAL_SERVICE_PUBLIC not in reasons or not access_advisories:
-        return ""
-    more = f" and {omitted} more" if omitted else ""
-    return (" (reachable from the internet although only Pub/Sub push calls them: "
-            + ", ".join(a["service"] for a in access_advisories) + more + ")")
+    """ACCESS-INTERNAL-SERVICE-ADVISORY + PUSH-IAP-ADVISORY: the services named on the approval card's gate line, per
+    code, only when that code's reason is one of the run's reasons (the card's blocks carry the full sentences). The
+    advisories carry one code (`workflow_gates.access_advisories_of` refuses two)."""
+    notes = []
+    for reason, label in _ACCESS_ADVISORY_NOTES.items():
+        named = [a["service"] for a in access_advisories if _wf_gates.ACCESS_ADVISORY_REASONS.get(a["code"]) == reason]
+        if reason in reasons and named:
+            more = f" and {omitted} more" if omitted else ""
+            notes.append(f" ({label}: " + ", ".join(named) + more + ")")
+    return "".join(notes)
 
 
 def _secret_advisory_note(reasons: List[str], secret_advisories: List[Dict[str, Any]], omitted: int = 0) -> str:
@@ -5264,11 +5279,18 @@ def pre_build_gate(req: PreBuildGateRequest, gdb: Any = Depends(get_governance_d
 
     try:
         _evaluate(False)  # contract first: a missing compliance decision is 422 whatever the store holds
+    except _wf_gates.AccessAdvisoriesInvalid as ve:
+        # FD-281 (RT F7): an unknown access-advisory code (or both codes) is the advisories' contract break, never
+        # reported as a missing compliance decision
+        raise HTTPException(status_code=422, detail={"error_class": "CONTRACT_VIOLATION",
+                                                     "reason": "ACCESS_ADVISORIES_INVALID", "stage": "prebuild_gate",
+                                                     "summary": str(ve)})
     except ValueError as ve:
         raise HTTPException(status_code=422, detail={"error_class": "CONTRACT_VIOLATION", "reason": "COMPLIANCE_MISSING",
                                                      "stage": "prebuild_gate", "summary": str(ve)})
-    # ACCESS-INTERNAL-SERVICE-ADVISORY: checked and copied onto the plan approval card (a non-empty list is the gate
-    # reason ACCESS_INTERNAL_SERVICE_PUBLIC, decided in `_evaluate`).
+    # ACCESS-INTERNAL-SERVICE-ADVISORY + PUSH-IAP-ADVISORY: checked and copied onto the plan approval card (a non-empty
+    # list is the gate reason of its code, ACCESS_INTERNAL_SERVICE_PUBLIC or ACCESS_PUSH_UNDELIVERED_IAP, decided in
+    # `_evaluate`).
     try:
         access_advisories = _wf_gates.access_advisories_of(req.compliance)
         access_advisories_omitted = _wf_gates.access_advisories_omitted_of(req.compliance)
@@ -5527,6 +5549,10 @@ def resume_outcome(req: ResumeOutcomeRequest, gdb: Any = Depends(get_governance_
     if workload.get(_wf_gates.ACCESS_WIDENING_APPROVAL_FIELD) is not None:
         # L19-F4: a widened access record must go through the plan gate; a resume would skip it.
         problems.append("ACCESS_WIDENING_PENDING")
+    if _wf_gates.access_mode_basis_stale(record, workload):
+        # FD-281 §7.5 (Fable review F3): the reused decision's access warnings were computed on another mode than the
+        # current Private (IAP) record; the developer would stop (ACCESS_MODE_CHANGED_DURING_RUN), so refuse now.
+        problems.append("ACCESS_MODE_BASIS_STALE")
     if problems:
         raise GateUnavailableError("no reusable full-build gate decision for RESUME_DEVELOPER; run a full build",
                                    reason="RESUME_GATE_UNAVAILABLE", stage="resume", details={"problems": problems})

@@ -27,6 +27,13 @@ REASON_COMPLIANCE_PROFILE_ADVISORY = "COMPLIANCE_PROFILE_ADVISORY"
 # workload reachable from the internet (compliance `access_advisories`, ACCESS.INTERNAL_SERVICE_PUBLIC). Like
 # FINOPS_THRESHOLD it always waits for a human; no setting turns it off.
 REASON_ACCESS_INTERNAL_SERVICE_PUBLIC = "ACCESS_INTERNAL_SERVICE_PUBLIC"
+# PUSH-IAP-ADVISORY (FD-281 step 1, owner 2026-12-17): the plan pushes Pub/Sub messages into a Private (IAP) workload,
+# whose IAP refuses the push subscription's sign-in (compliance `access_advisories`, ACCESS.PUSH_UNDELIVERED_IAP).
+REASON_ACCESS_PUSH_UNDELIVERED_IAP = "ACCESS_PUSH_UNDELIVERED_IAP"
+# The one policy point for that reason (the SECRET_ADVISORY_PAUSES_PLAN pattern). Owner 2026-12-17: pause. True = the
+# run waits for plan approval even with `require_plan_approval` off (a run reported deployed with its async half known
+# dead and the warning on no surface an operator reads would break fail-loudly §2).
+PUSH_IAP_ADVISORY_PAUSES_PLAN = True
 # SECRET-INITIAL-VERSION (owner 11-10): the plan's service topology has a Secret Manager secret the platform creates
 # without a value (initial_value "operator", or not stated), so the app cannot read it until an operator adds one.
 REASON_SECRET_CREATED_EMPTY = "SECRET_CREATED_EMPTY"
@@ -52,6 +59,7 @@ PRE_BUILD_REASONS = (
     REASON_COMPLIANCE_PROFILE_ADVISORY,
     REASON_ACCESS_INTERNAL_SERVICE_PUBLIC,
     REASON_SECRET_CREATED_EMPTY,
+    REASON_ACCESS_PUSH_UNDELIVERED_IAP,
 )
 
 # Plan-approval outcomes the Control Center delivers on the callback (apps/control-center/routes/approvals.py).
@@ -85,10 +93,14 @@ def evaluate_pre_build_gate(
     - advisories_block True and compliance.profile_advisories a non-empty list
                                                 -> COMPLIANCE_PROFILE_ADVISORY (settings-toggles:
                                                    governance.strict_compliance_gates; the profile is unchanged)
-    - compliance.access_advisories a non-empty list
-                                                -> ACCESS_INTERNAL_SERVICE_PUBLIC (ACCESS-INTERNAL-SERVICE-ADVISORY:
+    - compliance.access_advisories a non-empty list, by the advisories' one code (`access_advisory_reasons`):
+        ACCESS.INTERNAL_SERVICE_PUBLIC          -> ACCESS_INTERNAL_SERVICE_PUBLIC (ACCESS-INTERNAL-SERVICE-ADVISORY:
                                                    the operator sees the warning on the plan card; the list itself
                                                    is checked by `access_advisories_of` in the route)
+        ACCESS.PUSH_UNDELIVERED_IAP             -> ACCESS_PUSH_UNDELIVERED_IAP (PUSH-IAP-ADVISORY, FD-281), while
+                                                   PUSH_IAP_ADVISORY_PAUSES_PLAN is True
+        an unknown code, or both codes          -> AccessAdvisoriesInvalid (a ValueError; the route answers 422
+                                                   ACCESS_ADVISORIES_INVALID; never dropped)
     - secret_advisories a non-empty list        -> SECRET_CREATED_EMPTY (SECRET-INITIAL-VERSION: the route builds
                                                    it from the architect's topology, `secret_advisories`), while
                                                    SECRET_ADVISORY_PAUSES_PLAN is True
@@ -119,7 +131,7 @@ def evaluate_pre_build_gate(
         reasons.append(REASON_COMPLIANCE_PROFILE_ADVISORY)
     access_advisories = compliance.get("access_advisories")
     if isinstance(access_advisories, list) and access_advisories:
-        reasons.append(REASON_ACCESS_INTERNAL_SERVICE_PUBLIC)
+        reasons.extend(access_advisory_reasons(access_advisories))
     if SECRET_ADVISORY_PAUSES_PLAN and isinstance(secret_advisories, list) and secret_advisories:
         reasons.append(REASON_SECRET_CREATED_EMPTY)
     return (GATE_AWAIT_APPROVAL if reasons else GATE_PASS), reasons
@@ -176,10 +188,49 @@ def capped_secret_advisories(advisories: List[Dict[str, Any]]) -> Tuple[List[Dic
     return list(advisories[:MAX_SECRET_ADVISORIES]), max(0, len(advisories) - MAX_SECRET_ADVISORIES)
 
 
-# ACCESS-INTERNAL-SERVICE-ADVISORY: the compliance stage's typed access warnings (compliance_agent/access_advisory.py
-# CODE; a test pins the equality), copied onto the plan approval card; a non-empty list is the gate reason
-# ACCESS_INTERNAL_SERVICE_PUBLIC.
-ACCESS_ADVISORY_CODES = ("ACCESS.INTERNAL_SERVICE_PUBLIC",)
+# ACCESS-INTERNAL-SERVICE-ADVISORY + PUSH-IAP-ADVISORY: the compliance stage's typed access warnings
+# (compliance_agent/access_advisory.py CODES; a test pins the equality), copied onto the plan approval card; a non-empty
+# list is the gate reason of its code (ACCESS_ADVISORY_REASONS).
+ACCESS_ADVISORY_REASONS = {
+    "ACCESS.INTERNAL_SERVICE_PUBLIC": REASON_ACCESS_INTERNAL_SERVICE_PUBLIC,
+    "ACCESS.PUSH_UNDELIVERED_IAP": REASON_ACCESS_PUSH_UNDELIVERED_IAP,
+}
+ACCESS_ADVISORY_CODES = tuple(ACCESS_ADVISORY_REASONS)
+# shared.access_policy.AccessMode values (a test pins the equality): the stored access mode a compliance decision's
+# advisories were computed on (`access_mode_basis`, FD-281 §7.5), or None (no access record).
+ACCESS_MODES = ("PUBLIC_APP", "PRIVATE_IAM", "PRIVATE_IAP")
+
+
+class AccessAdvisoriesInvalid(ValueError):
+    """The compliance decision's `access_advisories` break the contract (an unknown code, both codes in one decision,
+    a malformed item). The pre-build route answers 422 ACCESS_ADVISORIES_INVALID, never COMPLIANCE_MISSING."""
+
+
+def _access_advisory_code(advisories: List[Any]) -> Optional[str]:
+    """The one code of a list of access advisories (None for an empty list). An item without a known code, or two
+    codes in one decision (the stored modes are exclusive: Public or Private (IAP), never both), raise
+    AccessAdvisoriesInvalid, so the 50-item cap can never hide one code's items behind the other's."""
+    codes: List[str] = []
+    for i, item in enumerate(advisories):
+        code = item.get("code") if isinstance(item, dict) else None
+        if not isinstance(code, str) or code not in ACCESS_ADVISORY_REASONS:
+            raise AccessAdvisoriesInvalid(f"compliance.access_advisories[{i}] has no known code")
+        if code not in codes:
+            codes.append(code)
+    if len(codes) > 1:
+        raise AccessAdvisoriesInvalid(f"compliance.access_advisories carries two codes {codes}; a decision's "
+                                      f"advisories come from one access mode")
+    return codes[0] if codes else None
+
+
+def access_advisory_reasons(advisories: List[Any]) -> List[str]:
+    """The gate reason of a non-empty access-advisory list, by its code; [] when that code does not pause (only
+    ACCESS.PUSH_UNDELIVERED_IAP while PUSH_IAP_ADVISORY_PAUSES_PLAN is False)."""
+    code = _access_advisory_code(advisories)
+    if code is None or (code == "ACCESS.PUSH_UNDELIVERED_IAP" and not PUSH_IAP_ADVISORY_PAUSES_PLAN):
+        return []
+    return [ACCESS_ADVISORY_REASONS[code]]
+
 _ACCESS_ADVISORY_TEXT_FIELDS = ("code", "service", "message")
 _ACCESS_ADVISORY_LIST_FIELDS = ("delivered_by", "push_topics", "push_paths")
 MAX_ACCESS_ADVISORIES = 50
@@ -194,19 +245,18 @@ def access_advisories_of(compliance: Optional[Dict[str, Any]]) -> List[Dict[str,
         return []
     raw = compliance["access_advisories"]
     if not isinstance(raw, list) or len(raw) > MAX_ACCESS_ADVISORIES:
-        raise ValueError("compliance.access_advisories is not a list of at most "
-                         f"{MAX_ACCESS_ADVISORIES} advisories")
+        raise AccessAdvisoriesInvalid("compliance.access_advisories is not a list of at most "
+                                      f"{MAX_ACCESS_ADVISORIES} advisories")
+    _access_advisory_code(raw)   # every item has a known code, and one code only
     out: List[Dict[str, Any]] = []
     for i, item in enumerate(raw):
-        if not isinstance(item, dict) or item.get("code") not in ACCESS_ADVISORY_CODES:
-            raise ValueError(f"compliance.access_advisories[{i}] has no known code")
         if not all(isinstance(item.get(k), str) and item[k] for k in _ACCESS_ADVISORY_TEXT_FIELDS):
-            raise ValueError(f"compliance.access_advisories[{i}] needs a service and a message")
+            raise AccessAdvisoriesInvalid(f"compliance.access_advisories[{i}] needs a service and a message")
         copy: Dict[str, Any] = {k: item[k] for k in _ACCESS_ADVISORY_TEXT_FIELDS}
         for k in _ACCESS_ADVISORY_LIST_FIELDS:
             v = item.get(k, [])
             if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
-                raise ValueError(f"compliance.access_advisories[{i}].{k} is not a list of strings")
+                raise AccessAdvisoriesInvalid(f"compliance.access_advisories[{i}].{k} is not a list of strings")
             copy[k] = list(v)
         out.append(copy)
     return out
@@ -219,10 +269,10 @@ def access_advisories_omitted_of(compliance: Optional[Dict[str, Any]]) -> int:
         return 0
     n = compliance["access_advisories_omitted"]
     if isinstance(n, bool) or not isinstance(n, int) or n < 0:
-        raise ValueError("compliance.access_advisories_omitted is not a non-negative integer")
+        raise AccessAdvisoriesInvalid("compliance.access_advisories_omitted is not a non-negative integer")
     listed = compliance.get("access_advisories")
     if n and (not isinstance(listed, list) or len(listed) != MAX_ACCESS_ADVISORIES):
-        raise ValueError("compliance.access_advisories_omitted counts advisories beyond a list that is not full")
+        raise AccessAdvisoriesInvalid("compliance.access_advisories_omitted counts advisories beyond a list that is not full")
     return n
 
 
@@ -389,7 +439,23 @@ def developer_decision_problems(record: Any, *, product_id: str, trace_id: str) 
     domains = record.get("allowed_domains")
     if not isinstance(domains, list) or not all(isinstance(d, str) for d in domains):
         problems.append("FIELD_INVALID:allowed_domains")
+    # FD-281 §7.5: absent (an older gateway's decision) is fine; present, it is a stored mode or None (no record).
+    if "access_mode_basis" in record and record["access_mode_basis"] is not None \
+            and record["access_mode_basis"] not in ACCESS_MODES:
+        problems.append("FIELD_INVALID:access_mode_basis")
     return problems
+
+
+def access_mode_basis_stale(compliance_record: Any, workload: Any) -> bool:
+    """FD-281 §7.5 (Fable review F3): True when a reused compliance decision records the access mode its advisories were
+    computed on (`access_mode_basis`), that basis is not PRIVATE_IAP, and the workload's stored mode is now PRIVATE_IAP:
+    the developer's mode-basis stop would refuse the run. An absent basis (an older gateway's decision) or an
+    unreadable stored mode -> False (the developer decides, as before)."""
+    if not isinstance(compliance_record, dict) or "access_mode_basis" not in compliance_record:
+        return False
+    access = workload.get("access") if isinstance(workload, dict) else None
+    mode = access.get("mode") if isinstance(access, dict) else None
+    return mode == "PRIVATE_IAP" and compliance_record["access_mode_basis"] != "PRIVATE_IAP"
 
 
 def compliance_ingress_view(record: Dict[str, Any]) -> Dict[str, Any]:

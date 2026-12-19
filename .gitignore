@@ -90,3 +90,8 @@ mcp-servers/kubernetes/bin/
 /apps/finops-spend-sync/release.json
 /apps/sandbox-sweeper/release.json
 /apps/billing-alert-drain/release.json
+
+# P9-FD236: bundles exchanged with the Antigravity clone
+/sv-handoff/
+/sv-main.bundle
+/sv-next.bundle

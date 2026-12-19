@@ -490,6 +490,22 @@ def test_low_grounding_next_to_a_handled_limitation_is_informational(gw, monkeyp
     assert "grounding score 0.60" in out["summary"] and "informational" in out["summary"]
 
 
+def test_push_iap_advisory_passes_through_qa_and_names_no_limitation(gw, monkeypatch):
+    """FD-281 (Fable review F5): a stored decision carrying ACCESS.PUSH_UNDELIVERED_IAP under a Private (IAP) record is
+    accepted by `_qa_access` (no QA_ACCESS_POLICY stop), returned as stored, and names no platform limitation."""
+    adv = {"code": "ACCESS.PUSH_UNDELIVERED_IAP", "service": "core-processor",
+           "message": "core-processor will not receive its Pub/Sub messages", "push_topics": ["orders-topic"]}
+    db = _access_db(QA_IAP, public_decision=False, advisories=[dict(adv)])
+    wdata = db.docs["workloads/app"]
+    policy, advisories = gw._qa_access("app", "tr-1", wdata, db)
+    assert policy["access_mode"] == "PRIVATE_IAP"
+    assert [(a["code"], a["service"]) for a in advisories] == [("ACCESS.PUSH_UNDELIVERED_IAP", "core-processor")]
+    assert "PER_SERVICE_ACCESS" not in PS.platform_handlings({}, ingress_policy=policy, deploys_cloud_run=True,
+                                                            access_advisories=advisories)
+    out = _run_tree(gw, monkeypatch, _judge([], [], adh=1.0), CR_TREE, db)
+    assert out["passed"] is True and out["error_class"] is None
+
+
 def test_malformed_stored_access_advisories_stop_qa_loudly(gw, monkeypatch):
     db = _access_db(PUBLIC, public_decision=True, advisories=[{"code": "SOMETHING_ELSE", "service": "x"}])
     with pytest.raises(gw.GateUnavailableError) as ei:

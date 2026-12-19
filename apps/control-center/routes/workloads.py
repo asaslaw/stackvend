@@ -10,6 +10,7 @@ import html
 import io
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -987,14 +988,19 @@ def execute_express_provisioning(
 
     Executes the deterministic Express provisioning pipeline:
     1. Records execution stages in Firestore pipeline_executions
-    2. Vends GCP child project and Git repository
+    2. Vends GCP child project and Git repository; succeeds only on HTTP 200 with a JSON object. Any other outcome
+       (no vending service, a raised call or timeout, any non-200, or a 200 without a vend result) makes the vending
+       stage, the pipeline and the workload FAILED with a typed reason (the response's `detail.error_class`, else
+       EXPRESS_VENDING_FAILED; a transport error after the request was sent or an untyped HTTP 504 is
+       EXPRESS_VENDING_OUTCOME_UNKNOWN because the vend may still finish)
     3. Synthesizes multi-instance OpenTofu HCL and module files
     4. Commits initial IaC to the repository
     5. Dispatches apply to mcp-terraform-server
     6. Updates pipeline and workload status to ACTIVE on an HTTP 200 from /deploy; any other outcome (EXP-8: no
        terraform service, a raised call or timeout, any non-200) makes the terraform stage, the pipeline and the
        workload FAILED with a typed reason (the response's `detail.error_class`, else EXPRESS_DEPLOY_FAILED; a
-       timed-out call is EXPRESS_DEPLOY_OUTCOME_UNKNOWN because the apply may still finish)
+       call that ended without an answer, or an untyped 504, is EXPRESS_DEPLOY_OUTCOME_UNKNOWN because the apply may
+       still finish)
     """
     now_iso = datetime.now(timezone.utc).isoformat()
     logger.info(f"Starting Express workload provisioning for '{product_id}' (Trace: {trace_id})")
@@ -1037,6 +1043,9 @@ def execute_express_provisioning(
     vended_pid = target_project_id
     vended_repo = full_github_repo
     vending_failure: Optional[Dict[str, Any]] = None
+    v_resp, v_transport_error = None, None
+    import httpx
+
     try:
         v_resp = make_vending_request(
             method="POST",
@@ -1052,23 +1061,38 @@ def execute_express_provisioning(
                     is_sandbox=is_sandbox, auto_decommission=sandbox_auto_decommission,
                     designation_source=sandbox_designation_source, ttl_days=sandbox_ttl_days),
             },
-            timeout=120.0,
+            timeout=httpx.Timeout(EXPRESS_VEND_TIMEOUT_SECONDS, connect=EXPRESS_VEND_CONNECT_TIMEOUT_SECONDS),
         )
-        if v_resp and getattr(v_resp, "status_code", 0) == 200:
+    except Exception as v_err:
+        v_transport_error = v_err
+
+    if v_resp is not None and getattr(v_resp, "status_code", None) == 200:
+        try:
             v_data = v_resp.json()
+        except Exception:
+            v_data = None
+        if isinstance(v_data, dict):
             if v_data.get("project_id"):
                 vended_pid = v_data["project_id"]
             if _stored_repo_name(v_data.get("github_repo")):
                 vended_repo = _stored_repo_name(v_data.get("github_repo"))
             logger.info(f"Vended express project '{vended_pid}' and repository '{vended_repo}'")
         else:
-            vending_failure = _express_vending_failure(v_resp)
-    except Exception as v_err:
-        logger.warning(f"Express vending service call notice: {v_err}")
+            vending_failure = {
+                "error_class": EXPRESS_VENDING_FAILED,
+                "http_status": 200,
+                "error": "Vending answered HTTP 200 without a vend result.",
+            }
+    else:
+        vending_failure = _express_vending_failure(
+            v_resp,
+            transport_error=v_transport_error,
+            target_project_id=target_project_id,
+        )
 
     if vending_failure is not None:
-        # FD-4AI (owner 10-26, D9): vending answered with a typed failure (e.g. BILLING_NOT_LINKED): the vending
-        # stage, the pipeline and the workload are FAILED with that class and nothing is synthesized or deployed.
+        # Every non-success /vend-all outcome stops the run: the vending stage, the pipeline and the workload
+        # are FAILED with a typed reason and nothing is synthesized or deployed.
         _record_express_vending_failure(product_id, trace_id, vending_failure)
         return
 
@@ -1189,6 +1213,10 @@ def execute_express_provisioning(
             logger.warning(f"Error updating express status: {db_err}")
 
     # 4. VCS Seed
+    fence_failure = _check_express_run_fence(product_id, trace_id)
+    if fence_failure is not None:
+        _record_express_fence_failure(product_id, trace_id, "vcs_seed", *fence_failure)
+        return
     committed = False
     if VCSProviderFactory is not None and hcl_files:
         try:
@@ -1217,6 +1245,10 @@ def execute_express_provisioning(
             logger.warning(f"Error updating express status: {db_err}")
 
     # EXP-7 RT B2: an operator approval of removals is recorded on the workload (who, when, which addresses)
+    fence_failure = _check_express_run_fence(product_id, trace_id)
+    if fence_failure is not None:
+        _record_express_fence_failure(product_id, trace_id, "terraform", *fence_failure)
+        return
     if approved_removals and db:
         try:
             db.collection("workloads").document(product_id).set({
@@ -1228,7 +1260,8 @@ def execute_express_provisioning(
 
     # 5. OpenTofu / Terraform Apply. EXP-8: only an HTTP 200 from /deploy is a success; every other outcome (no
     # terraform service, a raised call/timeout, any non-200) is a FAILED terraform stage with a typed reason.
-    # The client waits EXPRESS_DEPLOY_TIMEOUT_SECONDS (the terraform service's own request limit).
+    # The client waits EXPRESS_DEPLOY_TIMEOUT_SECONDS (the terraform service's request limit plus 60 s); connecting
+    # times out after EXPRESS_DEPLOY_CONNECT_TIMEOUT_SECONDS.
     service_url = ""
     try:
         tf_resp = make_terraform_request(
@@ -1245,18 +1278,20 @@ def execute_express_provisioning(
                 "refuse_destroy": True,
                 "approved_removals": list(approved_removals or []),
             },
-            timeout=EXPRESS_DEPLOY_TIMEOUT_SECONDS,
+            timeout=httpx.Timeout(EXPRESS_DEPLOY_TIMEOUT_SECONDS, connect=EXPRESS_DEPLOY_CONNECT_TIMEOUT_SECONDS),
         )
     except Exception as tf_err:
         logger.error(f"Terraform /deploy call failed for express workload {product_id}: {type(tf_err).__name__}")
-        _record_express_deploy_failure(product_id, trace_id, _express_deploy_failure(None, transport_error=tf_err))
+        _record_express_deploy_failure(product_id, trace_id, _express_deploy_failure(
+            None, transport_error=tf_err, target_project_id=vended_pid))
         return
     if tf_resp is None or getattr(tf_resp, "status_code", None) != 200:
         refusal = _destroy_approval_refusal(tf_resp) if tf_resp is not None and tf_resp.status_code == 409 else None
         if refusal is not None:
             _record_express_destroy_refusal(product_id, trace_id, refusal)
         else:
-            _record_express_deploy_failure(product_id, trace_id, _express_deploy_failure(tf_resp))
+            _record_express_deploy_failure(product_id, trace_id, _express_deploy_failure(
+                tf_resp, target_project_id=vended_pid))
         return
     try:
         tf_data = tf_resp.json()
@@ -1301,8 +1336,14 @@ def execute_express_provisioning(
             }, merge=True)
             # EXP-7 RT B4: the deploy applied, so an earlier refusal is resolved
             # EXP-8 RT m1: an earlier failure's reason does not outlive a successful deploy
-            final_doc = {"status": "ACTIVE", "service_url": service_url, "destroy_requires_approval": None,
-                         "failure_reason": None}
+            final_doc = {
+                "status": "ACTIVE",
+                "service_url": service_url,
+                "destroy_requires_approval": None,
+                "failure_reason": None,
+                "late_vend_completion": None,
+                "abandon_check_unread": None,
+            }
             db.collection("workloads").document(product_id).set(final_doc, merge=True)
             logger.info(f"Express workload '{product_id}' successfully provisioned and marked ACTIVE.")
         except Exception as db_err:
@@ -1590,21 +1631,379 @@ def _destroy_approval_refusal(tf_resp: Any) -> Optional[Dict[str, Any]]:
             "approved_removals": [a for a in (detail.get("approved_removals") or []) if isinstance(a, str)]}
 
 
+EXPRESS_VENDING_FAILED = "EXPRESS_VENDING_FAILED"
+# The vend may still finish server-side (a timeout or transport error after the request was sent, or
+# vending's front end answering 504); decided by exception type / HTTP status only.
+EXPRESS_VENDING_OUTCOME_UNKNOWN = "EXPRESS_VENDING_OUTCOME_UNKNOWN"
+# Vending's Cloud Run request timeout (`infra/platform/main.tf` `template.timeout`, 1800 s) plus a margin,
+# so a vend that runs to vending's own limit is answered by Cloud Run's 504 (-> OUTCOME_UNKNOWN), not cut off here.
+EXPRESS_VEND_TIMEOUT_SECONDS = 1860.0
+# Connecting is short; only the wait for the answer is long.
+EXPRESS_VEND_CONNECT_TIMEOUT_SECONDS = 30.0
+
 EXPRESS_DEPLOY_FAILED = "EXPRESS_DEPLOY_FAILED"
-# EXP-8 RT M1: a /deploy call that timed out may still finish its apply server-side; decided by exception type only
+# An answer-less /deploy call after the request was sent, or an untyped HTTP 504: the apply may still finish
+# server-side; decided by exception type / HTTP status only.
 EXPRESS_DEPLOY_OUTCOME_UNKNOWN = "EXPRESS_DEPLOY_OUTCOME_UNKNOWN"
-# EXP-8 RT M1: the client waits as long as the terraform service itself may run a request (its Cloud Run request
-# timeout, `infra/platform/main.tf`), so a slow but successful apply (e.g. a Cloud SQL create) is not cut off.
-EXPRESS_DEPLOY_TIMEOUT_SECONDS = 1800.0
+# The terraform service's Cloud Run request timeout (`infra/platform/main.tf` `template.timeout`, 1800 s) plus a
+# margin, so an apply that runs to the server's own limit is answered by the server (typed) or by Cloud Run's 504,
+# not cut off here. A literal: tests read it from the source.
+EXPRESS_DEPLOY_TIMEOUT_SECONDS = 1860.0
+# Connecting is short; only the wait for the answer is long.
+EXPRESS_DEPLOY_CONNECT_TIMEOUT_SECONDS = 30.0
+
+EXPRESS_RUN_IN_FLIGHT = "EXPRESS_RUN_IN_FLIGHT"
+EXPRESS_RUN_LOST = "EXPRESS_RUN_LOST"
+EXPRESS_RUN_START_UNKNOWN = "EXPRESS_RUN_START_UNKNOWN"
+EXPRESS_RUN_NOT_STARTED = "EXPRESS_RUN_NOT_STARTED"
+EXPRESS_RUN_CLAIM_CONTENDED = "EXPRESS_RUN_CLAIM_CONTENDED"
+EXPRESS_RUN_SUPERSEDED = "EXPRESS_RUN_SUPERSEDED"
+EXPRESS_RUN_FENCE_UNREADABLE = "EXPRESS_RUN_FENCE_UNREADABLE"
+# The longest an Express run can legitimately stay in flight: the vend wait + the deploy wait + a margin for
+# synthesis, the VCS seed and Firestore writes. Derived so it follows both constants.
+EXPRESS_RUN_STALE_AFTER_SECONDS = EXPRESS_VEND_TIMEOUT_SECONDS + EXPRESS_DEPLOY_TIMEOUT_SECONDS + 900.0
+EXPRESS_RUN_TERMINAL_STATUSES = frozenset({"COMPLETED", "FAILED", "ABORTED"})
 
 
-def _is_transport_timeout(err: BaseException) -> bool:
-    """EXP-8 RT M1: an httpx timeout (read/connect/write/pool), by type only."""
+class ExpressRunInFlight(Exception):
+    """Typed refusal raised when an existing workload already has an Express run in flight."""
+
+    def __init__(self, trace_id: str, started_at: str, retry_after: str, retry_after_seconds: int):
+        self.trace_id = trace_id
+        self.started_at = started_at
+        self.retry_after = retry_after
+        self.retry_after_seconds = retry_after_seconds
+        super().__init__(
+            f"An Express run of this workload started at {started_at} is still in progress (pipeline {trace_id})."
+        )
+
+
+def _parse_iso_timestamp(value: Any) -> Optional[datetime]:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _resolve_express_run_start(
+    workload: Dict[str, Any],
+    pipeline: Optional[Dict[str, Any]],
+) -> Tuple[Optional[datetime], Optional[str]]:
+    created_at = pipeline.get("created_at") if isinstance(pipeline, dict) else None
+    start_dt = _parse_iso_timestamp(created_at)
+    if start_dt is not None:
+        return start_dt, str(created_at).strip()
+    rec_started = workload.get("express_run_started_at")
+    start_dt = _parse_iso_timestamp(rec_started)
+    if start_dt is not None:
+        return start_dt, str(rec_started).strip()
+    return None, None
+
+
+def _express_run_verdict(
+    workload: Optional[Dict[str, Any]],
+    pipeline: Optional[Dict[str, Any]],
+    now: datetime,
+) -> Tuple[str, Optional[str], Optional[str]]:
+    """Classify the latest Express run on `workload` as IN_FLIGHT, LOST, or CLEAR."""
+    if not isinstance(workload, dict):
+        return "CLEAR", None, None
+    prev_trace = workload.get("express_run_trace_id")
+    if not isinstance(prev_trace, str) or not prev_trace:
+        return "CLEAR", None, None
+    if isinstance(pipeline, dict) and pipeline.get("status") in EXPRESS_RUN_TERMINAL_STATUSES:
+        return "CLEAR", None, None
+    start_dt, start_iso = _resolve_express_run_start(workload, pipeline)
+    if start_dt is None:
+        return "LOST", None, None
+    now_utc = now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+    retry_after = (start_dt + timedelta(seconds=EXPRESS_RUN_STALE_AFTER_SECONDS)).isoformat()
+    if (now_utc - start_dt).total_seconds() <= EXPRESS_RUN_STALE_AFTER_SECONDS:
+        return "IN_FLIGHT", start_iso, retry_after
+    return "LOST", start_iso, retry_after
+
+
+def _lost_run_update(
+    pipeline: Dict[str, Any],
+    started_at: Optional[str],
+    now_iso: str,
+) -> Dict[str, Any]:
+    """Build the terminal FAILED update for a lost Express pipeline document."""
+    bound_s = int(EXPRESS_RUN_STALE_AFTER_SECONDS)
+    if started_at:
+        msg = f"Express run started at {started_at} exceeded the {bound_s} s stale bound and was treated as lost."
+    else:
+        msg = (
+            f"{EXPRESS_RUN_START_UNKNOWN}: Express run start time is unknown "
+            f"(bound {bound_s} s) and was treated as lost."
+        )
+    existing_stages = pipeline.get("stages") if isinstance(pipeline.get("stages"), dict) else {}
+    updated_stages: Dict[str, Any] = {}
+    for stage_name in dict.fromkeys(["vending", "hcl_synthesis", "vcs_seed", "terraform", *existing_stages.keys()]):
+        st = existing_stages.get(stage_name)
+        st_dict = st if isinstance(st, dict) else {}
+        cur_status = st_dict.get("status")
+        if cur_status == "SUCCESS":
+            updated_stages[stage_name] = dict(st_dict)
+        elif cur_status == "IN_FLIGHT":
+            updated_stages[stage_name] = {
+                "status": "FAILED",
+                "completed_at": now_iso,
+                "error_class": EXPRESS_RUN_LOST,
+                "summary": msg,
+            }
+        else:
+            updated_stages[stage_name] = {"status": "SKIPPED", "summary": "Skipped: previous run was lost"}
+    return {
+        "status": "FAILED",
+        "current_stage": "FAILED",
+        "error_class": EXPRESS_RUN_LOST,
+        "error_message": msg,
+        "completed_at": now_iso,
+        "ended_at": now_iso,
+        "stages": updated_stages,
+    }
+
+
+def _in_flight_exception(trace_id: str, started_at: str, retry_after: str, now: datetime) -> ExpressRunInFlight:
+    start_dt = _parse_iso_timestamp(started_at)
+    now_utc = now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+    if start_dt is not None:
+        end_dt = start_dt + timedelta(seconds=EXPRESS_RUN_STALE_AFTER_SECONDS)
+        remaining = max(0, int(math.ceil((end_dt - now_utc).total_seconds())))
+    else:
+        remaining = 1
+    return ExpressRunInFlight(trace_id, started_at, retry_after, remaining)
+
+
+def _read_claim_doc(read_fn: Any, label: str) -> Tuple[Any, Optional[Dict[str, Any]]]:
+    from google.api_core import exceptions as gexc
+
+    try:
+        snap = read_fn()
+    except gexc.Aborted:
+        raise
+    except Exception as read_err:
+        raise HTTPException(status_code=503, detail=f"{label} unreadable ({type(read_err).__name__})") from read_err
+    if not getattr(snap, "exists", False):
+        return snap, None
+    raw = snap.to_dict()
+    return snap, raw if isinstance(raw, dict) else None
+
+
+def _execute_claim_step(
+    db_client: Any,
+    product_id: str,
+    workload_ref: Any,
+    workload_record: Dict[str, Any],
+    now: datetime,
+    now_iso: str,
+    read_fn: Any,
+    set_merge_fn: Any,
+) -> None:
+    _, w_data = _read_claim_doc(lambda: read_fn(workload_ref), f"workloads/{product_id}")
+    prev_trace = w_data.get("express_run_trace_id") if w_data else None
+    p_ref, p_data = None, None
+    if isinstance(prev_trace, str) and prev_trace:
+        p_ref = db_client.collection("pipeline_executions").document(prev_trace)
+        _, p_data = _read_claim_doc(lambda: read_fn(p_ref), f"pipeline_executions/{prev_trace}")
+    verdict, started_at, retry_after = _express_run_verdict(w_data, p_data, now)
+    if verdict == "IN_FLIGHT":
+        raise _in_flight_exception(prev_trace, started_at or "", retry_after or "", now)
+    record_to_write = dict(workload_record)
+    if verdict == "LOST":
+        if started_at is None:
+            logger.warning(
+                f"{EXPRESS_RUN_START_UNKNOWN}: Express run '{prev_trace}' of workload '{product_id}' "
+                "has no parseable start time; treating as lost"
+            )
+        else:
+            logger.warning(
+                f"{EXPRESS_RUN_LOST}: Express run '{prev_trace}' of workload '{product_id}' started at "
+                f"{started_at} exceeded {int(EXPRESS_RUN_STALE_AFTER_SECONDS)} s; treating as lost"
+            )
+        if p_ref is not None and p_data is not None:
+            set_merge_fn(p_ref, _lost_run_update(p_data, started_at, now_iso))
+        record_to_write["previous_run_lost"] = {
+            "trace_id": prev_trace,
+            "started_at": started_at,
+            "recorded_at": now_iso,
+        }
+    set_merge_fn(workload_ref, record_to_write)
+
+
+def _claim_contended(product_id: str) -> HTTPException:
+    """The typed 503 for a claim transaction that could not commit (Firestore contention)."""
+    return HTTPException(
+        status_code=503,
+        detail={
+            "error_class": EXPRESS_RUN_CLAIM_CONTENDED,
+            "product_id": product_id,
+            "detail": f"Workload '{product_id}' claim contended; retry the request.",
+        },
+    )
+
+
+def _claim_workload_for_run(
+    db_client: Any,
+    product_id: str,
+    workload_record: Dict[str, Any],
+    now: datetime,
+    now_iso: str,
+) -> None:
+    """Claim `workloads/{product_id}` for a new run, refusing while an Express run is in flight."""
+    workload_ref = db_client.collection("workloads").document(product_id)
+    try:
+        from google.cloud.firestore_v1.document import DocumentReference
+    except ImportError:  # pragma: no cover
+        DocumentReference = None
+    if DocumentReference is not None and isinstance(workload_ref, DocumentReference):
+        from google.api_core import exceptions as gexc
+        from google.cloud.firestore_v1 import transactional
+
+        @transactional
+        def _txn(txn):
+            _execute_claim_step(
+                db_client, product_id, workload_ref, workload_record, now, now_iso,
+                lambda ref: ref.get(transaction=txn),
+                lambda ref, data: txn.set(ref, data, merge=True),
+            )
+
+        try:
+            _txn(workload_ref._client.transaction())
+            return
+        except gexc.Aborted as abort_err:
+            # An Aborted raised by a read inside the transaction (the library retries only commits).
+            raise _claim_contended(product_id) from abort_err
+        except ValueError as exhausted_err:
+            # The library raises ValueError chained from the last Aborted once every commit attempt aborted.
+            # Decided by the chained exception's type only; any other ValueError propagates unchanged.
+            if isinstance(exhausted_err.__cause__, gexc.Aborted):
+                raise _claim_contended(product_id) from exhausted_err
+            raise
+
+    _execute_claim_step(
+        db_client, product_id, workload_ref, workload_record, now, now_iso,
+        lambda ref: ref.get(),
+        lambda ref, data: ref.set(data, merge=True),
+    )
+
+
+def _record_express_run_not_started(db_client: Any, product_id: str, trace_id: str, error_text: str) -> None:
+    """Record a failed pipeline document with create() if an Express create fails after claiming the workload."""
+    failed_at = datetime.now(timezone.utc).isoformat()
+    try:
+        db_client.collection("pipeline_executions").document(trace_id).create({
+            "trace_id": trace_id,
+            "product_id": product_id,
+            "status": "FAILED",
+            "current_stage": "FAILED",
+            "error_class": EXPRESS_RUN_NOT_STARTED,
+            "error_message": error_text,
+            "creation_mode": "EXPRESS",
+            "completed_at": failed_at,
+            "ended_at": failed_at,
+        })
+    except Exception as not_started_err:
+        logger.error(
+            f"{EXPRESS_RUN_NOT_STARTED}: could not record pipeline_executions/{trace_id} "
+            f"for '{product_id}' after failed create ({type(not_started_err).__name__}: {not_started_err})"
+        )
+
+
+def _check_express_run_fence(product_id: str, trace_id: str) -> Optional[Tuple[str, str]]:
+    """Verify this Express run still owns `workloads/{product_id}`; return (error_class, detail) or None."""
+    if not db:
+        return None
+    try:
+        snap = db.collection("workloads").document(product_id).get()
+        if not getattr(snap, "exists", False):
+            return None
+        raw = snap.to_dict()
+        # A non-dict record carries no run owner: it passes like a record without the field (the same reading as
+        # the other workload readers here). Only a read that raises is unreadable.
+        record = raw if isinstance(raw, dict) else {}
+    except Exception as fence_err:
+        return (
+            EXPRESS_RUN_FENCE_UNREADABLE,
+            f"workloads/{product_id} unreadable at Express run fence ({type(fence_err).__name__}: {fence_err}).",
+        )
+    if "express_run_trace_id" in record and record.get("express_run_trace_id") != trace_id:
+        owner_trace = record.get("express_run_trace_id")
+        return (
+            EXPRESS_RUN_SUPERSEDED,
+            f"Express run '{trace_id}' was superseded by '{owner_trace}' on workloads/{product_id}.",
+        )
+    return None
+
+
+def _record_express_fence_failure(
+    product_id: str,
+    trace_id: str,
+    stage_name: str,
+    error_class: str,
+    detail: str,
+) -> None:
+    """Mark this run's stage and pipeline document FAILED without touching `workloads/{product_id}`."""
+    logger.warning(f"{error_class} at {stage_name} for '{product_id}' (trace={trace_id}): {detail}")
+    if not db:
+        return
+    try:
+        failed_at = datetime.now(timezone.utc).isoformat()
+        stages_update: Dict[str, Any] = {
+            stage_name: {
+                "status": "FAILED",
+                "completed_at": failed_at,
+                "error_class": error_class,
+                "summary": detail,
+            },
+        }
+        if stage_name == "vcs_seed":
+            stages_update["terraform"] = {"status": "SKIPPED", "summary": f"Skipped: {error_class}"}
+        db.collection("pipeline_executions").document(trace_id).set({
+            "status": "FAILED",
+            "current_stage": "FAILED",
+            "error_class": error_class,
+            "error_message": detail,
+            "completed_at": failed_at,
+            "ended_at": failed_at,
+            "stages": stages_update,
+        }, merge=True)
+    except Exception as db_err:
+        logger.error(f"Error recording {error_class} for {trace_id}: {db_err}")
+
+
+def _is_unsent_transport_error(err: BaseException) -> bool:
+    """An httpx transport error where the request never left the client, by type only."""
     try:
         import httpx
     except ImportError:
         return False
-    return isinstance(err, httpx.TimeoutException)
+    return isinstance(err, (
+        httpx.ConnectError,
+        httpx.ConnectTimeout,
+        httpx.PoolTimeout,
+        httpx.UnsupportedProtocol,
+        httpx.LocalProtocolError,
+        httpx.ProxyError,
+    ))
+
+
+def _is_sent_transport_error(err: BaseException) -> bool:
+    """An httpx transport error after the request may have reached the service, by type only."""
+    try:
+        import httpx
+    except ImportError:
+        return False
+    return isinstance(err, httpx.TransportError) and not _is_unsent_transport_error(err)
 
 
 def _is_error_class(value: Any) -> bool:
@@ -1613,25 +2012,79 @@ def _is_error_class(value: Any) -> bool:
     return isinstance(value, str) and bool(value) and all(part.isidentifier() for part in value.split("."))
 
 
-def _express_vending_failure(v_resp: Any) -> Optional[Dict[str, Any]]:
-    """FD-4AI: the typed failure of a non-200 Express `/vend-all` answer, or None. Only a body whose
-    `detail.error_class` is set (vending's VendingFailure, e.g. BILLING_NOT_LINKED) is a typed failure; any other
-    answer keeps today's behaviour. Message text is only displayed, never read to classify."""
+def _express_vending_failure(
+    v_resp: Any,
+    transport_error: Optional[BaseException] = None,
+    target_project_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """The typed failure of a non-success Express `/vend-all` outcome (`v_resp` None = no response). Always returns
+    a failure dict: a response with a well-formed `detail.error_class` keeps its class; any other non-success outcome
+    fails loudly (`EXPRESS_VENDING_OUTCOME_UNKNOWN` on sent transport errors and untyped HTTP 504;
+    `EXPRESS_VENDING_FAILED` otherwise). Message text is only displayed, never read to classify."""
+    project_label = target_project_id or "unknown"
     if v_resp is None:
-        return None
+        if transport_error is not None and _is_unsent_transport_error(transport_error):
+            return {
+                "error_class": EXPRESS_VENDING_FAILED,
+                "http_status": None,
+                "error": f"The vending service could not be reached ({type(transport_error).__name__}); nothing was vended.",
+            }
+        if transport_error is not None and _is_sent_transport_error(transport_error):
+            return {
+                "error_class": EXPRESS_VENDING_OUTCOME_UNKNOWN,
+                "http_status": None,
+                "error": (
+                    f"The vending /vend-all call ended without an answer ({type(transport_error).__name__}). "
+                    "The vend may still finish; when it does, the workload's failure reason changes to "
+                    f"VENDING.LATE_VEND_COMPLETED and names the project. Check project '{project_label}' "
+                    "before re-submitting."
+                ),
+            }
+        if transport_error is not None:
+            return {
+                "error_class": EXPRESS_VENDING_FAILED,
+                "http_status": None,
+                "error": (
+                    f"The vending /vend-all call raised {type(transport_error).__name__}: {transport_error}. "
+                    f"Whether the vend ran is unknown; check project '{project_label}' before re-submitting."
+                ),
+            }
+        return {
+            "error_class": EXPRESS_VENDING_FAILED,
+            "http_status": None,
+            "error": "The vending service URL is not configured; nothing was vended.",
+        }
+
+    raw_status = getattr(v_resp, "status_code", None)
+    http_status = raw_status if isinstance(raw_status, int) else None
     try:
         body = v_resp.json()
     except Exception:
-        return None
+        body = None
     detail = body.get("detail") if isinstance(body, dict) else None
-    error_class = detail.get("error_class") if isinstance(detail, dict) else None
-    if not _is_error_class(error_class):
-        return None
-    message = detail.get("detail")
-    http_status = getattr(v_resp, "status_code", None)
-    return {"error_class": error_class,
-            "http_status": http_status if isinstance(http_status, int) else None,
-            "error": message if isinstance(message, str) and message else f"Vending returned HTTP {http_status}."}
+    if isinstance(detail, dict) and _is_error_class(detail.get("error_class")):
+        message = detail.get("detail")
+        return {
+            "error_class": detail["error_class"],
+            "http_status": http_status,
+            "error": message if isinstance(message, str) and message else f"Vending returned HTTP {http_status}.",
+        }
+    if http_status == 504:
+        return {
+            "error_class": EXPRESS_VENDING_OUTCOME_UNKNOWN,
+            "http_status": 504,
+            "error": (
+                "Vending's front end answered HTTP 504 (the vend reached its time limit or the gateway timed out). "
+                "The vend may still finish; when it does, the workload's failure reason changes to "
+                f"VENDING.LATE_VEND_COMPLETED and names the project. Check project '{project_label}' "
+                "before re-submitting."
+            ),
+        }
+    return {
+        "error_class": EXPRESS_VENDING_FAILED,
+        "http_status": http_status,
+        "error": detail if isinstance(detail, str) and detail else f"Vending returned HTTP {http_status}.",
+    }
 
 
 def _record_express_vending_failure(product_id: str, trace_id: str, failure: Dict[str, Any]) -> None:
@@ -1651,7 +2104,7 @@ def _record_express_vending_failure(product_id: str, trace_id: str, failure: Dic
             "ended_at": failed_at,
             "stages": {
                 "vending": {"status": "FAILED", "completed_at": failed_at, "error_class": error_class,
-                            "summary": detail},
+                            "http_status": failure.get("http_status"), "summary": detail},
                 "hcl_synthesis": dict(skipped),
                 "vcs_seed": dict(skipped),
                 "terraform": dict(skipped),
@@ -1660,41 +2113,95 @@ def _record_express_vending_failure(product_id: str, trace_id: str, failure: Dic
         db.collection("workloads").document(product_id).set({
             "status": "FAILED",
             "failure_reason": f"{error_class}: {detail}",
+            "express_vend_abandoned": {
+                "trace_id": trace_id,
+                "error_class": error_class,
+                "recorded_at": failed_at,
+            },
         }, merge=True)
     except Exception as db_err:
         logger.error(f"Error recording failed express vending for {trace_id}: {db_err}")
 
 
-def _express_deploy_failure(tf_resp: Any, transport_error: Optional[BaseException] = None) -> Dict[str, Any]:
-    """EXP-8: the typed reason of a non-success Express `/deploy` outcome (`tf_resp` None = no response).
-    The class is the response's typed `detail.error_class` when it has one, else EXPRESS_DEPLOY_FAILED with the HTTP
-    status (None when there was no response). Message text is only displayed, never read to classify."""
-    if tf_resp is None:
-        if transport_error is not None and _is_transport_timeout(transport_error):
-            error = (f"The terraform service /deploy call timed out ({type(transport_error).__name__}) after "
-                     f"{int(EXPRESS_DEPLOY_TIMEOUT_SECONDS)} s. The apply may still finish; check the workload's "
-                     "deployment before re-submitting.")
-            return {"error_class": EXPRESS_DEPLOY_OUTCOME_UNKNOWN, "http_status": None, "error": error}
-        if transport_error is not None:
-            error = (f"The terraform service /deploy call raised {type(transport_error).__name__}: {transport_error}. "
-                     "Whether the apply ran is unknown; check the workload before re-submitting.")
-        else:
-            error = "The terraform service URL is not configured or could not be discovered; nothing was deployed."
+def _express_deploy_unknown_text(how: str, project_label: str) -> str:
+    """The message of an EXPRESS_DEPLOY_OUTCOME_UNKNOWN failure (display only): what a late apply leaves and what to
+    do meanwhile."""
+    return (
+        f"{how}. The apply may still finish: if it does, the workload's status changes to DEPLOYED (with its service "
+        "URL when it has one). Do not force-unlock the workload's state while it may still run. Check project "
+        f"'{project_label}'; re-submit once the workload is DEPLOYED, or if it is still FAILED a few minutes after "
+        "this message (a re-submit re-applies the same configuration)."
+    )
+
+
+def _express_deploy_no_response_failure(
+    transport_error: Optional[BaseException], project_label: str,
+) -> Dict[str, Any]:
+    """The typed failure of an Express `/deploy` call that got no response, decided by exception type only: no
+    terraform URL or an unsent transport error is EXPRESS_DEPLOY_FAILED (nothing was deployed); a transport error
+    after the request was sent is EXPRESS_DEPLOY_OUTCOME_UNKNOWN; any other exception is EXPRESS_DEPLOY_FAILED."""
+    if transport_error is None:
+        error = "The terraform service URL is not configured or could not be discovered; nothing was deployed."
         return {"error_class": EXPRESS_DEPLOY_FAILED, "http_status": None, "error": error}
+    error_type = type(transport_error).__name__
+    if _is_unsent_transport_error(transport_error):
+        error = f"The terraform service could not be reached ({error_type}); nothing was deployed."
+        return {"error_class": EXPRESS_DEPLOY_FAILED, "http_status": None, "error": error}
+    if _is_sent_transport_error(transport_error):
+        error = _express_deploy_unknown_text(
+            f"The terraform service /deploy call ended without an answer ({error_type})", project_label)
+        return {"error_class": EXPRESS_DEPLOY_OUTCOME_UNKNOWN, "http_status": None, "error": error}
+    error = (f"The terraform service /deploy call raised {error_type}: {transport_error}. "
+             "Whether the apply ran is unknown; check the workload before re-submitting.")
+    return {"error_class": EXPRESS_DEPLOY_FAILED, "http_status": None, "error": error}
+
+
+# A missing key, told apart from a key whose value is None (a structural read; no text is read).
+_NO_DETAIL = object()
+
+
+def _express_deploy_failure(
+    tf_resp: Any,
+    transport_error: Optional[BaseException] = None,
+    target_project_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """EXP-8: the typed reason of a non-success Express `/deploy` outcome (`tf_resp` None = no response).
+    A response with a well-formed `detail.error_class` keeps its class, on any status (including the typed 504
+    RUNNER_RESULT_TIMEOUT). Without one, an HTTP 504 is EXPRESS_DEPLOY_OUTCOME_UNKNOWN (the apply may still finish);
+    any other status is EXPRESS_DEPLOY_FAILED with the HTTP status, and a 5xx that carries no JSON `detail` (an answer
+    the terraform service did not send itself) gets a message saying whether the apply ran is unknown. No response:
+    see _express_deploy_no_response_failure. Decided by exception type and HTTP status only; message text is only
+    displayed, never read to classify. `target_project_id` is display only."""
+    project_label = target_project_id or "unknown"
+    if tf_resp is None:
+        return _express_deploy_no_response_failure(transport_error, project_label)
     http_status = getattr(tf_resp, "status_code", None)
     http_status = http_status if isinstance(http_status, int) else None
     try:
         body = tf_resp.json()
     except Exception:
         body = None
-    detail = body.get("detail") if isinstance(body, dict) else None
+    has_detail = isinstance(body, dict) and body.get("detail", _NO_DETAIL) is not _NO_DETAIL
+    detail = body.get("detail") if has_detail else None
     error_class = detail.get("error_class") if isinstance(detail, dict) else None
-    if not _is_error_class(error_class):
-        error_class = EXPRESS_DEPLOY_FAILED
     message = detail.get("error") if isinstance(detail, dict) else detail
+    if _is_error_class(error_class):
+        error = (message if isinstance(message, str) and message
+                 else f"The terraform service /deploy returned HTTP {http_status}.")
+        return {"error_class": error_class, "http_status": http_status, "error": error}
+    if http_status == 504:
+        error = _express_deploy_unknown_text(
+            "The terraform service's front end answered HTTP 504 (the request reached its time limit)", project_label)
+        return {"error_class": EXPRESS_DEPLOY_OUTCOME_UNKNOWN, "http_status": 504, "error": error}
+    if http_status is not None and 500 <= http_status <= 599 and not has_detail:
+        error = (f"The terraform service /deploy answered HTTP {http_status} without a response body from the "
+                 "service. Whether the apply ran is unknown: check project "
+                 f"'{project_label}' and whether the workload changes to DEPLOYED in the next few minutes before "
+                 "re-submitting; do not force-unlock its state while an apply may still run.")
+        return {"error_class": EXPRESS_DEPLOY_FAILED, "http_status": http_status, "error": error}
     error = (message if isinstance(message, str) and message
              else f"The terraform service /deploy returned HTTP {http_status}.")
-    return {"error_class": error_class, "http_status": http_status, "error": error}
+    return {"error_class": EXPRESS_DEPLOY_FAILED, "http_status": http_status, "error": error}
 
 
 def _record_express_terraform_failed(product_id: str, trace_id: str, error_class: str, detail: str,
@@ -2125,7 +2632,8 @@ def create_workload(req: CreateWorkloadRequest, request: Request, background_tas
         if not clean_prefix or not clean_prefix[0].isalpha():
             clean_prefix = f"p-{clean_prefix}".rstrip("-")[:23]
         target_project_id = f"{clean_prefix}-{uuid.uuid4().hex[:6]}".strip("-")[:30].rstrip("-")
-    now_iso = datetime.now(timezone.utc).isoformat()
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.isoformat()
 
     # Resolve VCS Provider (workload override > platform settings > env > default GITHUB)
     chosen_vcs = req.vcs_provider
@@ -2279,6 +2787,7 @@ def create_workload(req: CreateWorkloadRequest, request: Request, background_tas
     sandbox_expires_at = compute_sandbox_expiry(sandbox_ttl_days) if is_sandbox else None
     sandbox_decommission_status = "SCHEDULED" if is_sandbox else None
 
+    express_trace_id = f"express-{clean_pid}-{uuid.uuid4().hex[:6]}" if is_express else None
     workload_record = {
         "product_id": clean_pid,
         "project_id": target_project_id,
@@ -2289,6 +2798,8 @@ def create_workload(req: CreateWorkloadRequest, request: Request, background_tas
         "folder_name": folder_name or target_folder,
         "status": "PROVISIONING",
         "creation_mode": "EXPRESS" if is_express else "AGENT",
+        "express_run_trace_id": express_trace_id,
+        "express_run_started_at": now_iso if is_express else None,
         "budget_ceiling_monthly_usd": budget,
         "current_spend_usd": 0.0,
         "projected_monthly_spend_usd": 0.0,
@@ -2359,6 +2870,9 @@ def create_workload(req: CreateWorkloadRequest, request: Request, background_tas
     chosen_access = access_record(req.access.to_policy("intake")) if req.access is not None else None
     default_access_applied = False
     express_record = None   # FD-4CS: the access record an Express create is checked against (below)
+    # The stored record as the access read below found it ({} for no record, an unreadable shape or no store); the
+    # project id decision after the access block reads it (an unreadable record has already refused with 503).
+    existing_doc: Dict[str, Any] = {}
     if chosen_access is not None:
         # RT F2: a re-create never changes an existing record silently (no audit entry); that is the admin PATCH's job.
         if db:
@@ -2367,6 +2881,8 @@ def create_workload(req: CreateWorkloadRequest, request: Request, background_tas
             except Exception as e:  # noqa: BLE001 - cannot tell whether a different record exists: refuse
                 raise HTTPException(status_code=503, detail=f"workloads/{clean_pid} unreadable ({type(e).__name__})")
             existing_exists = bool(getattr(existing_snap, "exists", False))
+            existing_raw = existing_snap.to_dict() if existing_exists else None
+            existing_doc = existing_raw if isinstance(existing_raw, dict) else {}
             existing_access = (existing_snap.to_dict() or {}).get("access") if existing_exists else None
             if existing_exists and existing_access is None:
                 # L19-F4 RT R1: the first record of an EXISTING workload is a widening (NO_PREVIOUS_RECORD); only the
@@ -2404,6 +2920,14 @@ def create_workload(req: CreateWorkloadRequest, request: Request, background_tas
         else:
             stored_doc = default_snap.to_dict()
             express_record = stored_doc.get("access") if isinstance(stored_doc, dict) else None
+            existing_doc = stored_doc if isinstance(stored_doc, dict) else {}
+    # A re-submit of an existing workload keeps the project its record names (the record's `project_id` is not
+    # written: the merge leaves the stored value); a new, decommissioned or archived workload, or a record without a
+    # valid id, gets the id computed above. A record that is the platform's own is refused here (400).
+    kept_project_id = _resubmit_project_id(clean_pid, existing_doc, current_project)
+    if kept_project_id is not None:
+        target_project_id = kept_project_id
+        workload_record.pop("project_id", None)
     if chosen_access is not None or default_access_applied:
         express_record = workload_record.get("access")
     if is_express and express_access_arguments is not None and express_record is not None:
@@ -2471,6 +2995,7 @@ def create_workload(req: CreateWorkloadRequest, request: Request, background_tas
         # a concurrent create (for example an explicit PUBLIC_APP answer) is never overwritten: AlreadyExists -> 409.
         from google.api_core import exceptions as _gexc
 
+        claimed_workload = False
         try:
             if default_access_applied:
                 try:
@@ -2478,8 +3003,29 @@ def create_workload(req: CreateWorkloadRequest, request: Request, background_tas
                 except _gexc.AlreadyExists:
                     raise HTTPException(status_code=409, detail=f"Workload '{clean_pid}' was created concurrently; "
                                                                 "retry the request.")
+                claimed_workload = True
             else:
-                db.collection("workloads").document(clean_pid).set(workload_record, merge=True)
+                try:
+                    _claim_workload_for_run(db, clean_pid, workload_record, now_dt, now_iso)
+                except ExpressRunInFlight as in_flight:
+                    raise HTTPException(
+                        status_code=409,
+                        headers={"Retry-After": str(in_flight.retry_after_seconds)},
+                        detail={
+                            "error_class": EXPRESS_RUN_IN_FLIGHT,
+                            "product_id": clean_pid,
+                            "trace_id": in_flight.trace_id,
+                            "started_at": in_flight.started_at,
+                            "retry_after": in_flight.retry_after,
+                            "detail": (
+                                f"An Express run of this workload started at {in_flight.started_at} is still in "
+                                f"progress (pipeline {in_flight.trace_id}). Wait for it to finish, or after "
+                                f"{in_flight.retry_after} submit again: a run still marked in progress then is "
+                                "treated as lost."
+                            ),
+                        },
+                    )
+                claimed_workload = True
             logger.info(f"Registered new workload '{clean_pid}' (Mode: {'EXPRESS' if is_express else 'AGENT'}, VCS: {clean_vcs_provider}, Sandbox: {is_sandbox}) in Firestore by {admin_email}")
 
             # Persist initial specification in feature_requests collection
@@ -2507,15 +3053,18 @@ def create_workload(req: CreateWorkloadRequest, request: Request, background_tas
             db.collection("feature_requests").document(req_id).set(spec_doc)
             initial_request_id = req_id
         except HTTPException:
+            if claimed_workload and is_express and express_trace_id:
+                _record_express_run_not_started(db, clean_pid, express_trace_id, "HTTPException before dispatch")
             raise
         except Exception as e:
+            if claimed_workload and is_express and express_trace_id:
+                _record_express_run_not_started(db, clean_pid, express_trace_id, f"{type(e).__name__}: {e}")
             logger.error(f"Failed to persist workload '{clean_pid}' to Firestore: {e}")
             raise HTTPException(status_code=500, detail=f"Failed to save workload to Firestore: {e}")
 
     # Dispatch: Express Pipeline vs Autonomous Pub/Sub Swarm
     build_queue_view: Optional[Dict[str, Any]] = None   # BUILD-ADMISSION-QUEUE: set when the build waits for a slot
     if is_express:
-        express_trace_id = f"express-{clean_pid}-{uuid.uuid4().hex[:6]}"
         module_instances_payload = [
             inst.model_dump() if hasattr(inst, "model_dump") else (inst.dict() if hasattr(inst, "dict") else inst)
             for inst in (req.module_instances or [])
@@ -2943,6 +3492,21 @@ def get_workload_details(product_id: str, request: Request):
         max_cumulative_days_allowed=90,
         creator_email=workload_data.get("creator_email") or workload_data.get("initialized_by"),
         **compliance_label(workload_data),   # COMPLIANCE-BASELINE-LABEL (display only)
+        failure_reason=(
+            workload_data.get("failure_reason")
+            if isinstance(workload_data.get("failure_reason"), str)
+            else None
+        ),
+        late_vend_completion=(
+            workload_data.get("late_vend_completion")
+            if isinstance(workload_data.get("late_vend_completion"), dict)
+            else None
+        ),
+        abandon_check_unread=(
+            workload_data.get("abandon_check_unread")
+            if isinstance(workload_data.get("abandon_check_unread"), dict)
+            else None
+        ),
     )
 
 
@@ -3838,16 +4402,42 @@ PLATFORM_WORKLOAD_RUN_REFUSED = "PLATFORM_WORKLOAD_RUN_REFUSED"
 
 
 def _refuse_platform_workload_run(product_id: str, workload: Dict[str, Any], host_project: str, action: str) -> None:
-    """RT14 RT F5: a retrigger or Fast-Path re-apply of the StackVend platform record (a platform pseudo-id, a record
-    with ``is_castor: true`` or a record whose ``project_id`` is the host project) is refused with 400 before anything
-    is written or published. The gateway refuses that event on every non-autonomous channel (RT14-02), so it used to be
-    answered as sent and fail afterwards. Exact comparisons only (the gateway's rule)."""
+    """RT14 RT F5: a retrigger, a Fast-Path re-apply or a create (a re-submit of an existing record) of the StackVend
+    platform record (a platform pseudo-id, a record with ``is_castor: true`` or a record whose ``project_id`` is the
+    host project) is refused with 400 before anything is written or published. The gateway refuses that event on every
+    non-autonomous channel (RT14-02), so it used to be answered as sent and fail afterwards. Exact comparisons only
+    (the gateway's rule)."""
     host = (host_project or "").strip()
     if (product_id in PLATFORM_PSEUDO_WORKLOADS or workload.get("is_castor") is True
             or (host and workload.get("project_id") == host)):
         raise HTTPException(status_code=400, detail={
             "code": PLATFORM_WORKLOAD_RUN_REFUSED, "product_id": product_id,
             "detail": f"The StackVend platform workload cannot be the target of a {action}; nothing was started."})
+
+
+# A GCP project id: 6-30 characters, lower-case letters, digits and hyphens, a letter first, no trailing hyphen.
+_PROJECT_ID_FORMAT = re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]")
+
+
+def _resubmit_project_id(product_id: str, existing_doc: Dict[str, Any], host_project: str) -> Optional[str]:
+    """The project id a create of an existing workload keeps, or None (the create computes one as for a new workload).
+    No record: None. A record that is the platform's own is refused first (_refuse_platform_workload_run, the typed
+    400, as retrigger and Fast-Path do). A gone record (status in WORKLOAD_GONE_STATUSES: its project is deleted or
+    being deleted): None. Otherwise the stored `project_id` when it is a well-formed project id (a full match), else
+    None, with one warning when an id is stored but malformed (a missing id is normal before the first vend). Typed
+    fields only: a status membership test and a format check of the stored id; no text is searched."""
+    if not existing_doc:
+        return None
+    _refuse_platform_workload_run(product_id, existing_doc, host_project, "create")
+    status = existing_doc.get("status")
+    if isinstance(status, str) and status in _build_admission.WORKLOAD_GONE_STATUSES:
+        return None
+    stored_id = existing_doc.get("project_id")
+    if isinstance(stored_id, str) and _PROJECT_ID_FORMAT.fullmatch(stored_id):
+        return stored_id
+    if stored_id is not None:
+        logger.warning(f"Workload '{product_id}': its record names no valid project id; this create computes a new one")
+    return None
 
 
 @router.post("/api/workloads/{product_id}/feature-requests/{request_id}/retrigger", dependencies=[require(WORKLOAD_CHILD("request_id", "feature_requests", manager=True, child_field="request_id"))])

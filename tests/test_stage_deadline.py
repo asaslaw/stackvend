@@ -7,6 +7,7 @@ Hermetic: no network, no cloud clients; fake LLM clients and an in-memory Firest
 """
 
 import hermetic_guard  # noqa: F401,E402  (must stay the first import: tests/hermetic_guard.py)
+from platform_settings_defaults import default_platform_settings  # noqa: F401,E402  (autouse)
 
 import ast
 import logging

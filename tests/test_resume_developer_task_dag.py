@@ -6,6 +6,7 @@ not kept (before developer spend) and keeps it out of the workflow's data, the d
 long enough to rule out the solo path, `/agent/qa/verify` on a resume-shaped trace reads it, and the Control Center's
 relaunch stops a resume that cannot succeed. Hermetic: in-memory stores, no cloud clients."""
 import hermetic_guard  # noqa: F401,E402  (must stay the first import: tests/hermetic_guard.py)
+from platform_settings_defaults import default_platform_settings  # noqa: F401,E402  (autouse)
 
 import ast
 import json

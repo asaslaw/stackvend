@@ -11,6 +11,7 @@ Hermetic: the Service Usage client is a fake."""
 import hermetic_guard  # noqa: F401,E402  (must stay the first import: tests/hermetic_guard.py)
 
 import json
+import logging
 import os
 import sys
 from unittest.mock import MagicMock, patch
@@ -124,15 +125,19 @@ def test_negative_baseline_is_unchanged():
 
 
 # ------------------------------------------------------------------------------------------------ enablement
-def test_one_batch_requests_the_baseline_first_then_the_table_additions():
+def test_one_batch_requests_the_baseline_first_then_the_table_additions(caplog):
     su = _ServiceUsage()
-    r = _engine().enable_child_apis("child-1", serviceusage=su)
+    with caplog.at_level(logging.INFO, logger="project-repo-vending-service"):
+        r = _engine().enable_child_apis("child-1", serviceusage=su)
     added = [a for a in REQUIRED if a not in PRE_BASELINE]
     assert su.batches == [("projects/child-1", PRE_BASELINE + added)]
     assert {"iap.googleapis.com", "pubsub.googleapis.com", "storage.googleapis.com"} <= set(added)
     assert len(PRE_BASELINE + added) <= vending.SERVICE_USAGE_BATCH_MAX
     assert r == {"required": REQUIRED, "best_effort": PRE_BASELINE, "requested": PRE_BASELINE + added,
                  "status": "ENABLED", "failed": [], "code": None, "error": None}
+    assert any(rec.levelno == logging.INFO and "Enabled essential GCP APIs on 'child-1'" in rec.message
+               for rec in caplog.records)
+    assert not any(rec.levelno >= logging.WARNING for rec in caplog.records)
 
 
 def test_more_ids_than_one_call_takes_are_split():
@@ -144,26 +149,35 @@ def test_more_ids_than_one_call_takes_are_split():
     assert sum((b for _p, b in su.batches), []) == r["requested"] and r["status"] == "ENABLED"
 
 
-def test_a_refused_required_api_is_typed_and_the_baseline_still_enabled_one_by_one():
+def test_a_refused_required_api_is_typed_and_the_baseline_still_enabled_one_by_one(caplog):
     su = _ServiceUsage(op_error={"code": 9, "message": "iap refused"}, refuse={"iap.googleapis.com"})
-    r = _engine().enable_child_apis("child-1", serviceusage=su)
+    with caplog.at_level(logging.INFO, logger="project-repo-vending-service"):
+        r = _engine().enable_child_apis("child-1", serviceusage=su)
     assert r["status"] == "FAILED" and r["failed"] == ["iap.googleapis.com"]
     assert r["code"] == "VENDING.API_ENABLE_FAILED" and "iap refused" in r["error"]
     assert {n.rsplit("/", 1)[1] for n in su.enabled} == set(r["requested"]) - {"iap.googleapis.com"}
+    assert not any("Enabled essential GCP APIs" in rec.message for rec in caplog.records)
 
 
-def test_negative_a_refused_best_effort_api_is_no_required_failure():
+def test_negative_a_refused_best_effort_api_is_no_required_failure(caplog):
     su = _ServiceUsage(batch_raises=RuntimeError("batch quota"), refuse={"eventarc.googleapis.com"})
-    r = _engine().enable_child_apis("child-1", serviceusage=su)
+    with caplog.at_level(logging.INFO, logger="project-repo-vending-service"):
+        r = _engine().enable_child_apis("child-1", serviceusage=su)
     assert r["failed"] == ["eventarc.googleapis.com"] and r["status"] == "FAILED" and r["code"] is None
+    assert not any("Enabled essential GCP APIs" in rec.message for rec in caplog.records)
 
 
-def test_operation_still_running_is_pending_not_failed():
+def test_operation_still_running_is_pending_not_failed(caplog):
     su = _ServiceUsage(never_done=True)
     t = iter(range(0, 10_000, 30))
-    with patch.object(vending.time, "time", lambda: next(t)):
-        r = _engine().enable_child_apis("child-1", serviceusage=su)
+    with caplog.at_level(logging.INFO, logger="project-repo-vending-service"):
+        with patch.object(vending.time, "time", lambda: next(t)):
+            r = _engine().enable_child_apis("child-1", serviceusage=su)
     assert r["status"] == "PENDING" and r["failed"] == [] and r["code"] is None
+    warnings = [rec for rec in caplog.records if rec.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "VENDING.API_ENABLE_PENDING" in warnings[0].message and "operations/op-1" in warnings[0].message
+    assert not any("Enabled essential GCP APIs" in rec.message for rec in caplog.records)
 
 
 def test_missing_table_requests_only_the_baseline_typed():

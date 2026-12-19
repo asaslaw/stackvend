@@ -669,7 +669,8 @@ def test_cc_express_readers_keep_a_dotted_class(monkeypatch):
     tf = wl._express_deploy_failure(_resp(500, {"detail": {"error_class": "TF.SOME_CLASS", "error": "e"}}))
     assert tf["error_class"] == "TF.SOME_CLASS"
     # negative: a malformed class is still untyped on both readers
-    assert wl._express_vending_failure(_resp(502, {"detail": {"error_class": "A B"}})) is None
+    assert wl._express_vending_failure(_resp(502, {"detail": {"error_class": "A B"}}))["error_class"] == \
+        "EXPRESS_VENDING_FAILED"
     assert wl._express_deploy_failure(_resp(500, {"detail": {"error_class": "A."}}))["error_class"] == \
         "EXPRESS_DEPLOY_FAILED"
 

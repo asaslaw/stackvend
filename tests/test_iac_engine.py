@@ -38,6 +38,8 @@ from shared.settings import (
 import schemas as cc_schemas
 import service as tf_service_mod
 
+_PINNED_ENGINE_OS_ARCH = "linux_amd64"   # P9-FD240: the Cloud Run platform; never the machine running the test
+
 
 class TestDualIaCEngineSupport(unittest.TestCase):
     def test_iac_engine_enum_and_settings_defaults(self):
@@ -101,30 +103,60 @@ class TestDualIaCEngineSupport(unittest.TestCase):
         )
         self.assertEqual(details.iac_engine, "OPENTOFU")
 
-    @patch("service.shutil.which")
-    def test_binary_resolution_for_terraform_and_tofu(self, mock_which):
+    def test_binary_resolution_for_terraform_and_tofu(self):
         """Tests that _ensure_binary finds tofu or terraform and honors cache fallback."""
         svc = tf_service_mod.TerraformService(project_id="test-p", state_bucket="test-b")
 
-        mock_which.side_effect = lambda cmd: "/usr/local/bin/" + cmd if cmd in ("terraform", "tofu") else None
+        # P9-FD240: the platform is pinned (bound patch on the module that defines TerraformService; never a string
+        # target, other tests swap sys.modules["service"]) and must have the rows these blocks download against.
+        for engine_key, version in (("terraform", "1.5.7"), ("opentofu", "1.9.0")):
+            self.assertTrue(
+                tf_service_mod._binary_checksums_module().expected_sha256(engine_key, version, _PINNED_ENGINE_OS_ARCH),
+                "P9-FD240: pinned platform lost its row")
 
-        # RT14-22: a PATH binary is never used. Terraform 1.5.7 has a pinned row since RT14 RT D1; offline, its
-        # download fails -> typed refusal (never the PATH binary).
-        with patch("binary_checksums.fetch_to", side_effect=OSError("offline test")), \
-                self.assertRaises(tf_service_mod.EngineUnverifiable):
-            svc._ensure_binary(engine="TERRAFORM", version="1.5.7")
+        def _which(cmd):
+            return "/usr/local/bin/" + cmd if cmd in ("terraform", "tofu") else None
 
-        # FD-05 B-7: Terraform >= 1.6.0 (BSL) is refused by policy (6677523), even when present on PATH.
-        with self.assertRaises(ValueError):
-            svc._ensure_binary(engine="TERRAFORM", version="1.7.5")
+        with patch.object(tf_service_mod.shutil, "which", side_effect=_which):
+            # RT14-22: a PATH binary is never used. Terraform 1.5.7 has a pinned row since RT14 RT D1; offline, its
+            # download fails -> typed refusal (never the PATH binary).
+            with patch.object(tf_service_mod, "engine_os_arch", return_value=_PINNED_ENGINE_OS_ARCH) as os_arch, \
+                    patch.object(tf_service_mod._binary_checksums_module(), "fetch_to",
+                                 side_effect=OSError("offline test")) as fetch, \
+                    self.assertRaises(tf_service_mod.EngineUnverifiable) as ctx:
+                svc._ensure_binary(engine="TERRAFORM", version="1.5.7")
+            self.assertEqual(fetch.call_count, 1)
+            self.assertTrue(fetch.call_args[0][0].endswith("terraform_1.5.7_linux_amd64.zip"), fetch.call_args)
+            self.assertIn("download/verify failed", str(ctx.exception))
+            self.assertIn("OSError", str(ctx.exception))
+            os_arch.assert_called_once_with()
 
-        # RT14-22: OpenTofu 1.9.0 is downloaded and verified; a zip that does not match the pinned sha256 is refused
-        def _wrong_zip(url, fobj, max_bytes, timeout=None):
-            fobj.write(b"not the release zip")
-        with patch("binary_checksums.fetch_to", side_effect=_wrong_zip):  # RT14 RT F2: the bounded fetch primitive
-            with self.assertRaises(tf_service_mod.EngineUnverifiable) as ctx:
-                svc._ensure_binary(engine="OPENTOFU", version="1.9.0")
-        self.assertIn("!= owner-verified", str(ctx.exception))
+            # FD-05 B-7: Terraform >= 1.6.0 (BSL) is refused by policy (6677523), even when present on PATH; the
+            # ceiling comes before the platform read and any download.
+            with patch.object(tf_service_mod, "engine_os_arch", return_value=_PINNED_ENGINE_OS_ARCH) as os_arch, \
+                    patch.object(tf_service_mod._binary_checksums_module(), "fetch_to",
+                                 side_effect=AssertionError("must not download")) as fetch, \
+                    self.assertRaises(ValueError):
+                svc._ensure_binary(engine="TERRAFORM", version="1.7.5")
+            fetch.assert_not_called()
+            os_arch.assert_not_called()
+
+            # RT14-22: OpenTofu 1.9.0 is downloaded and verified; a zip that does not match the pinned sha256 is
+            # refused
+            urls = []
+
+            def _wrong_zip(url, fobj, max_bytes, timeout=None):
+                urls.append(url)
+                fobj.write(b"not the release zip")
+            with patch.object(tf_service_mod, "engine_os_arch", return_value=_PINNED_ENGINE_OS_ARCH) as os_arch, \
+                    patch.object(tf_service_mod._binary_checksums_module(), "fetch_to",
+                                 side_effect=_wrong_zip):  # RT14 RT F2: the bounded fetch
+                with self.assertRaises(tf_service_mod.EngineUnverifiable) as ctx:
+                    svc._ensure_binary(engine="OPENTOFU", version="1.9.0")
+            self.assertIn("!= owner-verified", str(ctx.exception))
+            self.assertEqual(len(urls), 1)
+            self.assertTrue(urls[0].endswith("tofu_1.9.0_linux_amd64.zip"), urls)
+            os_arch.assert_called_once_with()
 
     @patch("binary_checksums.fetch_to", side_effect=OSError("offline test"))  # FD-4BQ fetch primitive
     def test_provider_mirror_generates_dual_registries(self, mock_fetch):

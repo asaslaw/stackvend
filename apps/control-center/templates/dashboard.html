@@ -140,6 +140,11 @@
             color: #0369a1 !important;
         }
 
+        /* the upgrade card's waiting message and its approval rules stay readable on a light page */
+        html.theme-light .upgrade-waiting p {
+            color: #92400e !important;
+        }
+
         /* Inputs, Selects & Textareas */
         html.theme-light input:not([type="checkbox"]):not([type="radio"]),
         html.theme-light select,
@@ -456,7 +461,14 @@
                     <!-- Agent Details Main Content -->
                     <template x-if="agentDetailsData">
                         <div class="space-y-6">
-                            <!-- 4 KPI Metrics Badges -->
+                            <!-- Metrics read failure: the configuration below still shows -->
+                            <template x-if="agentDetailsData?.metrics_status">
+                                <div class="p-3 bg-rose-950/30 border border-rose-500/30 rounded-xl text-xs text-rose-200">
+                                    <span class="font-bold" x-text="agentDetailsData.metrics_status.code"></span>:
+                                    <span x-text="agentDetailsData.metrics_status.message"></span>
+                                </div>
+                            </template>
+                            <!-- 4 KPI Metrics Badges (null = no data yet; never a made-up value) -->
                             <div class="grid grid-cols-2 lg:grid-cols-4 gap-4 text-center">
                                 <div @click="openAgentAuditModal('adherence')"
                                      class="p-3.5 bg-slate-900 border border-slate-800 hover:border-emerald-500/50 hover:bg-slate-900/90 rounded-xl transition cursor-pointer group shadow-sm flex flex-col justify-between">
@@ -466,21 +478,12 @@
                                             <span class="text-[10px] text-slate-500 group-hover:text-emerald-400 transition">Audit 🔍</span>
                                         </div>
                                         <div class="flex items-baseline justify-center gap-2 mt-0.5">
-                                            <div class="text-xl font-bold font-mono text-emerald-400" x-text="Math.round((agentDetailsData?.average_adherence ?? 1.0) * 100) + '%'"></div>
-                                            <template x-if="agentDetailsData?.adherence_trend && agentDetailsData?.adherence_trend.includes('▲')">
-                                                <span class="text-[10px] font-mono font-bold text-emerald-400" x-text="agentDetailsData?.adherence_trend"></span>
-                                            </template>
+                                            <div class="text-xl font-bold font-mono" :class="evalScoreClass(agentDetailsData?.average_adherence, 0.95, 'text-amber-400')" x-text="formatAgentScore(agentDetailsData?.average_adherence, agentDetailsData?.evaluation_status)"></div>
+                                            <span class="text-[10px] font-mono font-bold" :class="trendClass(agentDetailsData?.adherence_trend_direction)" x-text="agentDetailsData?.adherence_trend || ''"></span>
                                         </div>
                                     </div>
                                     <div class="mt-1 pt-1 border-t border-slate-800/60">
-                                        <template x-if="(agentDetailsData?.average_adherence ?? 1.0) < 1.0">
-                                            <span class="text-[10px] font-semibold text-amber-400 flex items-center justify-center gap-1">
-                                                <span>⚠️</span> View Missed Directives &rarr;
-                                            </span>
-                                        </template>
-                                        <template x-if="(agentDetailsData?.average_adherence ?? 1.0) >= 1.0">
-                                            <span class="text-[10px] text-emerald-400/90 font-medium">100% Negative constraint compliance</span>
-                                        </template>
+                                        <span class="text-[10px] text-slate-500" x-text="agentDetailsData?.evaluation_status === 'EVALUABLE' ? 'Exceptions →' : evaluationStatusText(agentDetailsData?.evaluation_status)"></span>
                                     </div>
                                 </div>
                                 <div @click="openAgentAuditModal('grounding')"
@@ -491,21 +494,12 @@
                                             <span class="text-[10px] text-slate-500 group-hover:text-emerald-400 transition">Audit 🔍</span>
                                         </div>
                                         <div class="flex items-baseline justify-center gap-2 mt-0.5">
-                                            <div class="text-xl font-bold font-mono text-emerald-400" x-text="Math.round((agentDetailsData?.average_grounding ?? 1.0) * 100) + '%'"></div>
-                                            <template x-if="agentDetailsData?.grounding_trend && agentDetailsData?.grounding_trend.includes('▲')">
-                                                <span class="text-[10px] font-mono font-bold text-emerald-400" x-text="agentDetailsData?.grounding_trend"></span>
-                                            </template>
+                                            <div class="text-xl font-bold font-mono" :class="evalScoreClass(agentDetailsData?.average_grounding, 0.95, 'text-rose-400')" x-text="formatAgentScore(agentDetailsData?.average_grounding, agentDetailsData?.evaluation_status)"></div>
+                                            <span class="text-[10px] font-mono font-bold" :class="trendClass(agentDetailsData?.grounding_trend_direction)" x-text="agentDetailsData?.grounding_trend || ''"></span>
                                         </div>
                                     </div>
                                     <div class="mt-1 pt-1 border-t border-slate-800/60">
-                                        <template x-if="(agentDetailsData?.average_grounding ?? 1.0) < 1.0">
-                                            <span class="text-[10px] font-semibold text-rose-400 flex items-center justify-center gap-1">
-                                                <span>⚠️</span> Inspect Hallucinations &rarr;
-                                            </span>
-                                        </template>
-                                        <template x-if="(agentDetailsData?.average_grounding ?? 1.0) >= 1.0">
-                                            <span class="text-[10px] text-slate-500 group-hover:text-slate-400">🛡️ Zero hallucinated APIs</span>
-                                        </template>
+                                        <span class="text-[10px] text-slate-500" x-text="(agentDetailsData?.unreadable_count || 0) > 0 ? (agentDetailsData.unreadable_count + ' unreadable evaluation(s) skipped') : 'Exceptions →'"></span>
                                     </div>
                                 </div>
                                 <div class="p-3.5 bg-slate-900 border border-slate-800 rounded-xl flex flex-col justify-between">
@@ -515,17 +509,17 @@
                                             <select x-model="selectedEvaluationWindow"
                                                     @change="changeEvaluationWindow($event.target.value)"
                                                     class="bg-slate-950 border border-slate-700 text-[10px] rounded px-1.5 py-0.5 text-cyan-300 font-mono outline-none focus:border-cyan-500">
-                                                <option value="5">Last 5 Builds</option>
-                                                <option value="10">Last 10 Builds</option>
-                                                <option value="25">Last 25 Builds</option>
-                                                <option value="0">All Lifetime</option>
+                                                <option value="5">Last 5 evaluations</option>
+                                                <option value="10">Last 10 evaluations</option>
+                                                <option value="25">Last 25 evaluations</option>
+                                                <option value="0">All (newest 1,000)</option>
                                             </select>
                                         </div>
-                                        <div class="text-xl font-bold font-mono text-cyan-400 mt-0.5" x-text="(agentDetailsData?.total_builds_evaluated ?? 0) + ' Builds Evaluated'"></div>
+                                        <div class="text-xl font-bold font-mono text-cyan-400 mt-0.5" x-text="(agentDetailsData?.total_builds_evaluated ?? 0) + ' Evaluations'"></div>
                                     </div>
-                                    <div class="mt-1 pt-1 border-t border-slate-800/60 text-[10px] text-slate-500 flex items-center justify-between">
-                                        <span x-text="(agentDetailsData?.approval_rate ?? 100) + '% HITL Approval 👍'"></span>
-                                        <span class="text-slate-400 font-mono" x-text="selectedEvaluationWindow == 0 ? 'Lifetime' : ('Window: ' + selectedEvaluationWindow)"></span>
+                                    <div class="mt-1 pt-1 border-t border-slate-800/60 text-[10px] text-slate-500 flex items-center justify-between gap-2">
+                                        <span x-text="agentDetailsData?.agent_id === 'release-engineer' ? 'No stage to review in this release' : (agentDetailsData?.approval_rate == null ? 'Approval: no data yet' : (agentDetailsData.approval_rate + '% approved 👍'))"></span>
+                                        <span class="text-slate-400 font-mono" x-text="agentDetailsData?.window_label || ''"></span>
                                     </div>
                                 </div>
                                 <div class="p-3.5 bg-slate-900 border border-slate-800 rounded-xl flex flex-col justify-between">
@@ -533,9 +527,15 @@
                                         <span class="text-[10px] uppercase font-bold text-slate-400 block">Active Directives</span>
                                         <div class="text-xl font-bold font-mono text-indigo-400 mt-0.5" x-text="(agentDetailsData?.directives?.length ?? 0) + ' / 5'"></div>
                                     </div>
-                                    <div class="mt-1 pt-1 border-t border-slate-800/60 text-[10px] text-slate-500 truncate" x-text="'Model: ' + (agentDetailsData?.active_model || 'gemini-3.7-flash')"></div>
+                                    <div class="mt-1 pt-1 border-t border-slate-800/60 text-[10px] text-slate-500" :title="agentDetailsData?.model_note || ''">
+                                        <span class="truncate block" x-text="'Model: ' + (agentDetailsData?.active_model || 'no model')"></span>
+                                        <span class="block text-slate-600 italic" x-show="agentDetailsData?.model_note" x-text="agentDetailsData?.model_note"></span>
+                                    </div>
                                 </div>
                             </div>
+                            <p class="text-[10px] text-slate-500 italic" x-show="agentDetailsData?.flakiest_directive" x-text="'Most frequent violation (exact text, ' + (agentDetailsData?.flakiest_directive_count || 0) + '×): ' + (agentDetailsData?.flakiest_directive || '')"></p>
+                            <p class="text-[10px] text-slate-500 italic" x-show="agentDetailsData?.agent_id === 'developer'">The Developer (lead) figures combine its junior engineers' evaluations; its approval rate counts reviews of the developer stage.</p>
+                            <p class="text-[10px] text-slate-500 italic">Evaluations are made by hand with <b>Evaluate</b> on a run's stage; evaluations made before <span x-text="agentDetailsData?.log_since || '0.9.1-preview.9'"></span> are not shown. Figures may lag up to a minute on other Control Center instances.</p>
 
                             <!-- 2-Column Section: Operational Directives & Attached Skills -->
                             <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -560,6 +560,7 @@
                                         <p class="text-xs text-slate-400">
                                             Immediate tactical constraints injected directly into the agent's prompt on every run. Enforces a maximum ceiling of 5 active directives.
                                         </p>
+                                        <p class="text-[11px] text-amber-300/90" x-show="agentDetailsData && agentDetailsData.directives_applied === false">Directives are stored but not applied to this agent.</p>
 
                                         <!-- Directives List -->
                                         <div class="space-y-2 max-h-52 overflow-y-auto pr-1">
@@ -968,10 +969,9 @@
                             <div class="flex items-center gap-2">
                                 <span class="text-xl">🛰️</span>
                                 <h3 class="text-base font-bold text-white tracking-tight">Agent Quality Glass Pane & Evaluation Cockpit</h3>
-                                <span class="px-2 py-0.5 text-[9px] font-mono font-bold rounded uppercase bg-indigo-500/10 text-indigo-400 border border-indigo-500/30">Gemini 3.7 Flash Auditor</span>
                             </div>
                             <p class="text-xs text-slate-400 mt-1">
-                                Real-time instruction adherence, negative constraint compliance, grounding scores, and operator review feedback.
+                                Instruction adherence and grounding from evaluations made with Evaluate, and approval rates from operator reviews.
                             </p>
                         </div>
                         <div class="flex items-center gap-2 self-start sm:self-auto">
@@ -980,10 +980,10 @@
                                 <select x-model="glassPaneWindow"
                                         @change="fetchGlassPaneOverview($event.target.value)"
                                         class="bg-slate-950 border border-slate-700 text-xs rounded px-2 py-0.5 text-cyan-300 font-mono outline-none focus:border-cyan-500 cursor-pointer">
-                                    <option value="5">Last 5 Builds</option>
-                                    <option value="10">Last 10 Builds</option>
-                                    <option value="25">Last 25 Builds</option>
-                                    <option value="0">All Lifetime</option>
+                                    <option value="5">Last 5 evaluations</option>
+                                    <option value="10">Last 10 evaluations</option>
+                                    <option value="25">Last 25 evaluations</option>
+                                    <option value="0">All (newest 1,000)</option>
                                 </select>
                             </div>
                             <button @click="fetchGlassPaneOverview()" class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold rounded-xl border border-slate-700 transition flex items-center gap-1.5">
@@ -992,22 +992,27 @@
                         </div>
                     </div>
 
-                    <!-- 4 Platform KPI Badges -->
+                    <!-- Read failure (503): the error, never stale or made-up figures -->
+                    <template x-if="glassPaneError">
+                        <div class="p-3 bg-rose-950/30 border border-rose-500/30 rounded-xl text-xs text-rose-200" x-text="glassPaneError"></div>
+                    </template>
+
+                    <!-- 4 Platform KPI Badges (null = no data yet) -->
                     <div class="grid grid-cols-2 lg:grid-cols-4 gap-4 text-center">
                         <div class="p-3.5 bg-slate-950/80 rounded-xl border border-slate-800">
                             <span class="text-[10px] uppercase font-bold text-slate-400 block">Platform Adherence</span>
-                            <div class="text-xl font-bold font-mono text-emerald-400 mt-0.5" x-text="Math.round((glassPaneOverview?.platform_adherence_avg ?? 0.96) * 100) + '%'"></div>
-                            <span class="text-[10px] text-slate-500">Constraint compliance</span>
+                            <div class="text-xl font-bold font-mono mt-0.5" :class="evalScoreClass(glassPaneOverview?.platform_adherence_avg, 0.95, 'text-amber-400')" x-text="formatAgentScore(glassPaneOverview?.platform_adherence_avg)"></div>
+                            <span class="text-[10px] text-slate-500">Mean over the evaluations in the window</span>
                         </div>
                         <div class="p-3.5 bg-slate-950/80 rounded-xl border border-slate-800">
                             <span class="text-[10px] uppercase font-bold text-slate-400 block">Technical Grounding</span>
-                            <div class="text-xl font-bold font-mono text-emerald-400 mt-0.5" x-text="Math.round((glassPaneOverview?.platform_grounding_avg ?? 0.99) * 100) + '%'"></div>
-                            <span class="text-[10px] text-slate-500">Zero hallucinated APIs</span>
+                            <div class="text-xl font-bold font-mono mt-0.5" :class="evalScoreClass(glassPaneOverview?.platform_grounding_avg, 0.95, 'text-amber-400')" x-text="formatAgentScore(glassPaneOverview?.platform_grounding_avg)"></div>
+                            <span class="text-[10px] text-slate-500" x-text="(glassPaneOverview?.total_evaluations ?? 0) + ' evaluations'"></span>
                         </div>
                         <div class="p-3.5 bg-slate-950/80 rounded-xl border border-slate-800">
-                            <span class="text-[10px] uppercase font-bold text-slate-400 block">HITL Approval Rate</span>
-                            <div class="text-xl font-bold font-mono text-cyan-400 mt-0.5" x-text="(glassPaneOverview?.approval_rate_pct ?? 96.0) + '%'"></div>
-                            <span class="text-[10px] text-slate-500" x-text="(glassPaneOverview?.total_reviews ?? 0) + ' human gate reviews'"></span>
+                            <span class="text-[10px] uppercase font-bold text-slate-400 block">Review Approval Rate</span>
+                            <div class="text-xl font-bold font-mono mt-0.5" :class="glassPaneOverview?.approval_rate_pct == null ? 'text-slate-500' : 'text-cyan-400'" x-text="glassPaneOverview?.approval_rate_pct == null ? 'no data yet' : (glassPaneOverview.approval_rate_pct + '%')"></div>
+                            <span class="text-[10px] text-slate-500" x-text="(glassPaneOverview?.total_reviews ?? 0) + ' operator reviews'"></span>
                         </div>
                         <div class="p-3.5 bg-slate-950/80 rounded-xl border border-slate-800">
                             <span class="text-[10px] uppercase font-bold text-slate-400 block">Active Directives</span>
@@ -1025,32 +1030,36 @@
                                     <th class="py-2.5 px-3">Active Model</th>
                                     <th class="py-2.5 px-3 text-center">Adherence</th>
                                     <th class="py-2.5 px-3 text-center">Grounding</th>
-                                    <th class="py-2.5 px-3 text-center">HITL Approval Rate</th>
-                                    <th class="py-2.5 px-3">Flakiest Directive</th>
+                                    <th class="py-2.5 px-3 text-center">Review Approval Rate</th>
+                                    <th class="py-2.5 px-3">Most Frequent Violation (exact text)</th>
                                     <th class="py-2.5 px-3 text-right">Actions</th>
                                 </tr>
                             </thead>
                             <tbody class="divide-y divide-slate-800/60 font-sans">
-                                <template x-for="ag in (glassPaneOverview?.agents || [])" :key="ag.agent_role">
+                                <template x-for="ag in (glassPaneOverview?.agents || [])" :key="ag.agent_id">
                                     <tr class="hover:bg-slate-800/30 transition">
                                         <td class="py-3 px-3 font-bold text-white flex items-center gap-2">
                                             <span class="text-sm">🤖</span>
                                             <div>
-                                                <button @click="openAgentDetails(ag.agent_role.toLowerCase().replace('_agent', '').replace('_', '-'))"
+                                                <button @click="openAgentDetails(ag.agent_id)"
                                                         class="text-left font-bold text-white hover:text-indigo-400 transition flex items-center gap-1 group">
-                                                    <span x-text="ag.agent_role"></span>
+                                                    <span x-text="ag.name || ag.agent_role"></span>
                                                     <span class="text-[10px] text-indigo-400 opacity-0 group-hover:opacity-100 transition">&rarr;</span>
                                                 </button>
-                                                <div class="text-[10px] text-slate-500 font-mono" x-text="ag.active_directives_count + ' active directives'"></div>
+                                                <div class="text-[10px] text-slate-500 font-mono" x-text="ag.active_directives_count + ' active directives' + (ag.directives_applied ? '' : ' (stored, not applied)')"></div>
                                             </div>
                                         </td>
-                                        <td class="py-3 px-3 font-mono text-cyan-300 text-[11px]" x-text="ag.active_model"></td>
-                                        <td class="py-3 px-3 text-center font-mono font-bold" :class="ag.average_adherence >= 0.95 ? 'text-emerald-400' : 'text-amber-400'" x-text="Math.round(ag.average_adherence * 100) + '%'"></td>
-                                        <td class="py-3 px-3 text-center font-mono font-bold" :class="ag.average_grounding >= 0.98 ? 'text-emerald-400' : 'text-amber-400'" x-text="Math.round(ag.average_grounding * 100) + '%'"></td>
-                                        <td class="py-3 px-3 text-center font-mono font-bold text-slate-200" x-text="ag.approval_rate + '% 👍'"></td>
+                                        <td class="py-3 px-3 font-mono text-[11px]" :title="ag.model_note || ''">
+                                            <span class="text-cyan-300" x-show="ag.active_model" x-text="ag.active_model"></span>
+                                            <span class="text-slate-500 italic" x-show="!ag.active_model">no model</span>
+                                            <span class="block text-[10px] text-slate-500 font-sans" x-show="ag.model_note" x-text="ag.model_note"></span>
+                                        </td>
+                                        <td class="py-3 px-3 text-center font-mono font-bold" :class="evalScoreClass(ag.average_adherence, 0.95, 'text-amber-400')" x-text="formatAgentScore(ag.average_adherence, ag.evaluation_status)"></td>
+                                        <td class="py-3 px-3 text-center font-mono font-bold" :class="evalScoreClass(ag.average_grounding, 0.95, 'text-amber-400')" x-text="formatAgentScore(ag.average_grounding, ag.evaluation_status)"></td>
+                                        <td class="py-3 px-3 text-center font-mono font-bold" :class="ag.approval_rate == null ? 'text-slate-500 font-normal italic' : 'text-slate-200'" x-text="ag.agent_id === 'release-engineer' ? 'no stage to review in this release' : (ag.approval_rate == null ? 'no data yet' : (ag.approval_rate + '% 👍'))"></td>
                                         <td class="py-3 px-3 text-slate-400 text-[11px]">
-                                            <span x-show="ag.flakiest_directive" class="text-amber-400" x-text="ag.flakiest_directive"></span>
-                                            <span x-show="!ag.flakiest_directive" class="text-slate-500 italic">Zero flakiness detected</span>
+                                            <span x-show="ag.flakiest_directive" class="text-amber-400" x-text="(ag.flakiest_directive || '') + ' (' + (ag.flakiest_directive_count || 0) + '×)'"></span>
+                                            <span x-show="!ag.flakiest_directive" class="text-slate-500 italic">none recorded</span>
                                         </td>
                                         <td class="py-3 px-3 text-right space-x-1">
                                             <template x-if="userRole === 'ADMIN' && ag.active_directives_count > 0">
@@ -1064,6 +1073,10 @@
                             </tbody>
                         </table>
                     </div>
+                    <p class="text-[10px] text-slate-500 italic">
+                        Evaluations are made by hand with <b>Evaluate</b> on a run's stage; evaluations made before <span x-text="glassPaneOverview?.log_since || '0.9.1-preview.9'"></span> are not shown.
+                        The Developer (lead) row combines its junior engineers' evaluations. Figures may lag up to a minute on other Control Center instances.
+                    </p>
                 </div>
 
                 <!-- Core MCP Tool Servers & Infrastructure Vending Grid -->
@@ -1338,15 +1351,33 @@
                                 </template>
 
                                 <!-- ACCESS-INTERNAL-SERVICE-ADVISORY: services the plan leaves reachable from the internet (plain text via x-text) -->
-                                <template x-if="item.approval_type === 'ARCHITECTURAL_PLAN' && ((item.access_advisories && item.access_advisories.length > 0) || item.access_advisories_unreadable)">
+                                <template x-if="item.approval_type === 'ARCHITECTURAL_PLAN' && (item.access_advisories || []).filter(a => a.code === 'ACCESS.INTERNAL_SERVICE_PUBLIC').length > 0">
                                     <div class="p-3 bg-slate-950 rounded-xl border border-amber-700/50 space-y-1.5" data-testid="approval-access-advisories">
                                         <span class="text-[10px] font-bold text-amber-300 uppercase tracking-wider block">Reachable from the internet</span>
-                                        <template x-for="adv in (item.access_advisories || [])" :key="adv.service">
+                                        <template x-for="adv in (item.access_advisories || []).filter(a => a.code === 'ACCESS.INTERNAL_SERVICE_PUBLIC')" :key="adv.code + ':' + adv.service">
                                             <p class="text-xs text-slate-300 leading-relaxed" data-testid="approval-access-advisory" x-text="adv.message"></p>
                                         </template>
                                         <p class="text-xs text-slate-300" x-show="item.access_advisories_omitted > 0" data-testid="approval-access-advisories-more" x-text="'And ' + item.access_advisories_omitted + ' more Cloud Run services in the same situation.'"></p>
-                                        <p class="text-[11px] text-rose-300" x-show="item.access_advisories_unreadable" data-testid="approval-access-advisories-unreadable">The plan's access warnings could not be read. Check which services this workload makes public before you approve.</p>
                                         <p class="text-[10px] text-slate-500">A warning only: approving does not change it. To make every service private, reject this plan, choose a Private mode under Who may use this app, and run a full build again.</p>
+                                    </div>
+                                </template>
+
+                                <!-- PUSH-IAP-ADVISORY: Pub/Sub push targets of a Private (IAP) workload (plain text via x-text) -->
+                                <template x-if="item.approval_type === 'ARCHITECTURAL_PLAN' && (item.access_advisories || []).filter(a => a.code === 'ACCESS.PUSH_UNDELIVERED_IAP').length > 0">
+                                    <div class="p-3 bg-slate-950 rounded-xl border border-rose-700/50 space-y-1.5" data-testid="approval-push-iap-advisories">
+                                        <span class="text-[10px] font-bold text-rose-300 uppercase tracking-wider block">Messages will not be delivered</span>
+                                        <template x-for="adv in (item.access_advisories || []).filter(a => a.code === 'ACCESS.PUSH_UNDELIVERED_IAP')" :key="adv.code + ':' + adv.service">
+                                            <p class="text-xs text-slate-300 leading-relaxed" data-testid="approval-push-iap-advisory" x-text="adv.message"></p>
+                                        </template>
+                                        <p class="text-xs text-slate-300" x-show="item.access_advisories_omitted > 0" data-testid="approval-push-iap-advisories-more" x-text="'And ' + item.access_advisories_omitted + ' more Cloud Run services in the same situation.'"></p>
+                                        <p class="text-[10px] text-slate-500">A warning only: approving deploys the app as planned, and its push subscription stays refused. The fix (a separate push receiver) is on the way.</p>
+                                    </div>
+                                </template>
+
+                                <!-- The plan's access warnings could not be read (the copy carries no code to choose a block by) -->
+                                <template x-if="item.approval_type === 'ARCHITECTURAL_PLAN' && item.access_advisories_unreadable">
+                                    <div class="p-3 bg-slate-950 rounded-xl border border-slate-700/50 space-y-1.5" data-testid="approval-access-advisories-unreadable-block">
+                                        <p class="text-[11px] text-rose-300" data-testid="approval-access-advisories-unreadable">The plan's access warnings could not be read. Check them before you approve.</p>
                                     </div>
                                 </template>
 
@@ -1897,6 +1928,24 @@
                                 <span :class="isRedeploying ? 'animate-spin' : ''">🚀</span>
                                 <span x-text="isRedeploying ? 'Redeploying...' : 'Redeploy Workload'"></span>
                             </button>
+                        </div>
+                    </template>
+
+                    <!-- Workload Failure Reason Card (FAILED workloads only) -->
+                    <template x-if="workloadDetails?.status === 'FAILED' && (workloadDetails?.failure_reason || workloadDetails?.late_vend_completion || workloadDetails?.abandon_check_unread)">
+                        <div class="p-4 bg-rose-950/30 border border-rose-500/40 rounded-2xl text-xs text-rose-200 space-y-1.5" data-testid="workload-failure-reason-card">
+                            <p class="font-bold text-rose-300">Workload provisioning failed</p>
+                            <template x-if="workloadDetails?.failure_reason">
+                                <p class="font-mono break-words text-[11px]" x-text="workloadDetails.failure_reason"></p>
+                            </template>
+                            <template x-if="workloadDetails?.late_vend_completion">
+                                <p class="text-[11px] text-rose-200/90" data-testid="late-vend-completion-note"
+                                   x-text="'The vend finished at ' + (workloadDetails.late_vend_completion.completed_at || 'unknown time') + '; project ' + (workloadDetails.late_vend_completion.project_id || 'unknown') + '.'"></p>
+                            </template>
+                            <template x-if="workloadDetails?.abandon_check_unread">
+                                <p class="text-[11px] text-amber-300" data-testid="abandon-check-unread-note"
+                                   x-text="'Warning: the abandoned-run guard could not be read during vending (trace ' + (workloadDetails.abandon_check_unread.trace_id || 'unknown') + ').'"></p>
+                            </template>
                         </div>
                     </template>
 
@@ -3767,11 +3816,11 @@
                                                         <span>🛡️</span>
                                                         <span class="font-bold text-slate-200">Consensus Engine:</span>
                                                         <span class="font-mono text-cyan-300 font-bold"
-                                                              x-text="Math.round((flightDeckExecution?.stages?.architect?.details?.architect_consensus?.soundness_score ?? 1.0) * 100) + '% Soundness'"></span>
+                                                              x-text="'Critic soundness: ' + formatEvalPct(flightDeckExecution?.stages?.architect?.details?.architect_consensus?.soundness_score)"></span>
                                                     </div>
                                                     <span class="px-1.5 py-0.5 rounded font-mono text-[8px] font-bold uppercase"
                                                           :class="flightDeckExecution?.stages?.architect?.details?.architect_consensus?.consensus_status === 'CONSENSUS_VERIFIED' ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30' : (flightDeckExecution?.stages?.architect?.details?.architect_consensus?.consensus_status === 'AUTO_REMEDIATED' ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30' : 'bg-slate-800 text-slate-400')"
-                                                          x-text="flightDeckExecution?.stages?.architect?.details?.architect_consensus?.consensus_status || 'VERIFIED'"></span>
+                                                          x-text="flightDeckExecution?.stages?.architect?.details?.architect_consensus?.consensus_status || '—'"></span>
                                                 </div>
 
                                                 <!-- Dual-Architect Subagents Progression -->
@@ -3822,7 +3871,7 @@
                                                                 <span class="font-bold text-amber-200">Targeted DAG Patch (N=1)</span>
                                                             </div>
                                                             <span class="text-[9px] font-mono text-amber-400"
-                                                                  x-text="flightDeckExecution?.stages?.architect?.details?.architect_consensus?.remediation_diff_summary || 'Auto-Patched Invariant Violations'"></span>
+                                                                  x-text="flightDeckExecution?.stages?.architect?.details?.architect_consensus?.remediation_diff_summary || 'not recorded'"></span>
                                                         </div>
                                                     </template>
                                                 </div>
@@ -5458,13 +5507,13 @@
                                 <p x-show="upgrades.updates.latest && upgrades.updates.latest.tag">
                                     <span>Newest release: </span><span class="font-mono text-white" x-text="upgrades.updates.latest?.tag"></span>
                                     <span x-show="upgrades.updates.latest?.prerelease" class="text-amber-300"> (preview)</span>
-                                    <span x-text="upgrades.updates.update_available ? ' — newer than this install' : ' — this install is up to date'"></span>
+                                    <span x-text="!upgrades.updates.update_available ? ' — this install is up to date' : (upgrades.updates.older_than_install ? ' — older than part of this install (it runs ' + (upgrades.updates.floor || 'a newer release') + ')' : (upgrades.updates.installed_releases ? ' — newer than part of this install (it runs several releases)' : ' — newer than this install'))"></span>
                                     <a x-show="upgrades.updates.latest?.url" :href="safeUrl(upgrades.updates.latest?.url)" target="_blank" rel="noopener noreferrer" class="text-indigo-400 hover:text-indigo-300 ml-1">release notes ↗</a>
                                 </p>
                                 <p x-show="upgrades.updates.latest && upgrades.updates.latest.commit" x-text="'Newest commit on ' + upgrades.updates.latest?.branch + ': ' + String(upgrades.updates.latest?.commit || '').slice(0, 12) + (upgrades.updates.update_available ? ' (not deployed here)' : ' (deployed here)')"></p>
                                 <p x-show="upgrades.updates.manifest" x-text="'requires apply.sh: ' + (upgrades.updates.manifest?.requires_apply_sh ? 'yes' : 'no') + ' · oldest platform release it runs on: ' + upgrades.updates.manifest?.min_platform_release"></p>
                                 <p x-show="upgrades.updates.manifest_error" class="text-amber-300" x-text="'release-manifest.json: ' + upgrades.updates.manifest_error?.code + ' ' + (upgrades.updates.manifest_error?.message || '')"></p>
-                                <div x-show="upgrades.updates.update_available && upgrades.updates.steps" class="p-3 rounded-xl border border-slate-700 bg-slate-950 space-y-1">
+                                <div x-show="upgrades.updates.update_available && upgrades.updates.steps && !upgrades.updates.older_than_install" class="p-3 rounded-xl border border-slate-700 bg-slate-950 space-y-1">
                                     <p class="font-semibold" :class="upgrades.updates.guard?.decision === 'NEEDS_APPLY_SH' ? 'text-amber-300' : 'text-slate-300'"
                                        x-text="(upgrades.updates.guard?.decision === 'NEEDS_APPLY_SH' ? 'This release needs apply.sh (platform ' + upgrades.updates.guard?.platform_release + ' is older than it needs). ' : 'To install it, ') + 'run in a terminal, from the checkout you installed from (upgrade.sh verifies the signed tag, then runs apply.sh and deploy-services.sh):'"></p>
                                     <template x-for="step in (upgrades.updates.steps || [])" :key="step">
@@ -5481,7 +5530,6 @@
                         <div class="flex items-center justify-between">
                             <h4 class="text-sm font-bold text-white">Update StackVend</h4>
                             <div class="flex flex-col items-end gap-1">
-                                <a x-show="upgrades.upgrade?.current?.status === 'WAITING_FOR_BUILD' && upgrades.upgrade?.current?.cloud_build_pending_url" :href="safeUrl(upgrades.upgrade?.current?.cloud_build_pending_url)" target="_blank" rel="noopener noreferrer" class="text-indigo-400 hover:text-indigo-300 font-semibold">Open this request's build ↗</a>
                                 <a x-show="upgrades.upgrade?.cloud_build_history_url" :href="safeUrl(upgrades.upgrade?.cloud_build_history_url)" target="_blank" rel="noopener noreferrer" class="text-indigo-400 hover:text-indigo-300">Cloud Build ▸ History ↗</a>
                             </div>
                         </div>
@@ -5514,17 +5562,24 @@
                                     <a x-show="upgrades.upgrade.current.build_url" :href="safeUrl(upgrades.upgrade.current.build_url)" target="_blank" rel="noopener noreferrer" class="text-indigo-400 hover:text-indigo-300">build log ↗</a>
                                 </div>
                                 <p class="text-slate-500" x-text="'Requested by ' + (upgrades.upgrade.current.requested_by || '') + ' at ' + formatDateLocal(upgrades.upgrade.current.requested_at) + ' · request ' + upgrades.upgrade.current.request_id"></p>
-                                <div x-show="upgrades.upgrade.current.status === 'WAITING_FOR_BUILD'" class="space-y-1">
+                                <div x-show="upgrades.upgrade.current.status === 'WAITING_FOR_BUILD'" class="space-y-1 upgrade-waiting">
                                     <p class="text-amber-300 font-semibold" x-text="upgrades.upgrade.current.waiting_text"></p>
                                     <p x-show="upgrades.upgrade.approval_required" class="text-amber-200">Approve only a request you made yourself, or one whose requester (named on this card) confirms it to you outside StackVend, made in the last 60 minutes by pressing Update StackVend, Retry or Roll back services. The console cannot show what this build installs. If no one you trust started it, reject it and check Settings ▸ Upgrades ▸ Release source.</p>
                                     <p x-show="upgrades.upgrade.approval_required" class="text-amber-200">In the console, the build's trigger must be stackvend-platform-upgrade and its state Awaiting approval. The build's _REQUEST_ID substitution must equal the request id shown on this card. If more than one build shows, approve only one.</p>
+                                    <p x-show="!upgrades.upgrade.approval_required" class="text-amber-200">If the console shows this build as Awaiting approval, approve it only if you made this request yourself and its _REQUEST_ID equals the request id below.</p>
+                                    <div x-show="upgrades.upgrade.current.cloud_build_pending_url" data-testid="upgrade-pending-build" class="flex flex-wrap items-center gap-2 pt-1">
+                                        <a :href="safeUrl(upgrades.upgrade.current.cloud_build_pending_url)" target="_blank" rel="noopener noreferrer"
+                                           data-testid="upgrade-pending-build-link"
+                                           class="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white font-semibold rounded-xl transition">Open this request's build ↗</a>
+                                        <span class="text-slate-400">request <span class="font-mono text-slate-200" data-testid="upgrade-pending-build-id" x-text="upgrades.upgrade.current.request_id"></span></span>
+                                    </div>
                                 </div>
                                 <p x-show="upgrades.upgrade.lease?.state === 'STALE' && upgrades.upgrade.lease?.request_id === upgrades.upgrade.current.request_id" class="text-amber-300">This upgrade's lease expired before its build reported an end. If no build is running (Cloud Build ▸ History), clear the lease.</p>
                                 <p x-show="upgrades.upgrade.current.message" class="text-slate-300" x-text="(upgrades.upgrade.current.code ? upgrades.upgrade.current.code + ': ' : '') + upgrades.upgrade.current.message"></p>
                                 <template x-for="step in (upgrades.upgrade.current.steps || [])" :key="step">
                                     <p class="font-mono text-slate-200" x-text="step"></p>
                                 </template>
-                                <p x-show="upgrades.upgrade.current.terraform_ready" class="text-slate-400" x-text="'Terraform server /validate/ready: ' + upgrades.upgrade.current.terraform_ready"></p>
+                                <p x-show="upgrades.upgrade.current.terraform_ready || (upgrades.upgrade.current.terminal && upgrades.upgrade.current.terraform_ready_state === 'FAILED_TO_RUN')" class="text-slate-400" x-text="'Terraform server /validate/ready: ' + (upgrades.upgrade.current.terraform_ready || (upgrades.upgrade.current.terminal && upgrades.upgrade.current.terraform_ready_state === 'FAILED_TO_RUN' ? 'the check could not run (see the build log)' : ''))"></p>
                                 <p x-show="upgrades.upgrade.current.terraform_ready_cc" data-upgrade-cc-ready
                                    :class="(upgrades.upgrade.current.terraform_ready_cc || {}).state === 'READY' ? 'text-emerald-300' : 'text-amber-300'"
                                    x-text="'Checked by the Control Center: ' + ((upgrades.upgrade.current.terraform_ready_cc || {}).state || '') + ((upgrades.upgrade.current.terraform_ready_cc || {}).reason ? ' (' + upgrades.upgrade.current.terraform_ready_cc.reason + ')' : '') + ((upgrades.upgrade.current.terraform_ready_cc || {}).checked_at ? ' at ' + upgrades.upgrade.current.terraform_ready_cc.checked_at : '')"></p>
@@ -9085,30 +9140,33 @@
                                 <span class="text-base">📊</span>
                                 <div>
                                     <h4 class="text-xs font-bold text-white uppercase tracking-wider">
-                                        Evaluation Benchmark (<span x-text="stageEvalModalData?.eval_metric?.eval_judge_model || 'gemini-3.7-flash'"></span>)
+                                        Evaluation<template x-if="stageEvalModalData?.eval_metric?.eval_judge_model"><span> (judge: <span x-text="stageEvalModalData.eval_metric.eval_judge_model"></span>)</span></template>
                                     </h4>
-                                    <p class="text-[11px] text-slate-400 mt-0.5" x-text="stageEvalModalData?.eval_metric?.eval_summary || 'No automated evaluation run yet for this trace.'"></p>
+                                    <p class="text-[11px] text-slate-400 mt-0.5" x-text="stageEvalStatusText(stageEvalModalData?.status)"></p>
+                                    <p class="text-[11px] text-slate-300 mt-0.5" x-show="stageEvalModalData?.eval_metric?.eval_summary" x-text="stageEvalModalData?.eval_metric?.eval_summary"></p>
+                                    <p class="text-[11px] text-rose-300 mt-0.5" x-show="stageEvalModalData?.metrics_status" x-text="(stageEvalModalData?.metrics_status?.code || '') + ': ' + (stageEvalModalData?.metrics_status?.message || '')"></p>
+                                    <p class="text-[11px] text-rose-300 mt-0.5" x-show="stageEvalError" x-text="stageEvalError"></p>
                                 </div>
                             </div>
                             <button @click="triggerRunStageEval()" :disabled="isEvaluatingStage" class="px-3 py-1.5 bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 border border-indigo-500/30 text-xs font-bold rounded-xl transition flex items-center gap-1.5 shrink-0 disabled:opacity-50">
-                                <span x-show="!isEvaluatingStage">⚡ Run Evaluation Audit</span>
-                                <span x-show="isEvaluatingStage">Auditing with Gemini...</span>
+                                <span x-show="!isEvaluatingStage">⚡ Evaluate</span>
+                                <span x-show="isEvaluatingStage">Evaluating...</span>
                             </button>
                         </div>
 
-                        <!-- 3 Metric Badges -->
+                        <!-- 3 Metric Badges (only with an evaluation to show) -->
                         <div class="grid grid-cols-3 gap-2 pt-2 border-t border-slate-800/80 text-center" x-show="stageEvalModalData?.eval_metric">
                             <div class="p-2 bg-slate-900/80 rounded-lg border border-slate-800">
                                 <span class="text-[10px] text-slate-400 block font-semibold">Instruction Adherence</span>
-                                <span class="text-sm font-bold font-mono" :class="(stageEvalModalData?.eval_metric?.instruction_adherence_score ?? 1.0) >= 0.9 ? 'text-emerald-400' : 'text-amber-400'" x-text="Math.round((stageEvalModalData?.eval_metric?.instruction_adherence_score ?? 1.0) * 100) + '%'"></span>
+                                <span class="text-sm font-bold font-mono" :class="evalScoreClass(stageEvalModalData?.eval_metric?.instruction_adherence_score, 0.9, 'text-amber-400')" x-text="formatEvalPct(stageEvalModalData?.eval_metric?.instruction_adherence_score)"></span>
                             </div>
                             <div class="p-2 bg-slate-900/80 rounded-lg border border-slate-800">
                                 <span class="text-[10px] text-slate-400 block font-semibold">Technical Grounding</span>
-                                <span class="text-sm font-bold font-mono" :class="(stageEvalModalData?.eval_metric?.grounding_score ?? 1.0) >= 0.95 ? 'text-emerald-400' : 'text-rose-400'" x-text="Math.round((stageEvalModalData?.eval_metric?.grounding_score ?? 1.0) * 100) + '%'"></span>
+                                <span class="text-sm font-bold font-mono" :class="evalScoreClass(stageEvalModalData?.eval_metric?.grounding_score, 0.95, 'text-rose-400')" x-text="formatEvalPct(stageEvalModalData?.eval_metric?.grounding_score)"></span>
                             </div>
                             <div class="p-2 bg-slate-900/80 rounded-lg border border-slate-800">
                                 <span class="text-[10px] text-slate-400 block font-semibold">Synthesis Efficiency</span>
-                                <span class="text-sm font-bold font-mono text-cyan-400" x-text="Math.round((stageEvalModalData?.eval_metric?.tool_efficiency_score ?? 1.0) * 100) + '%'"></span>
+                                <span class="text-sm font-bold font-mono text-cyan-400" x-text="formatEvalPct(stageEvalModalData?.eval_metric?.tool_efficiency_score)"></span>
                             </div>
                         </div>
 
@@ -9160,7 +9218,7 @@
                                     <span>🧐</span> Red-Team 5-Point Invariant Gauntlet Results
                                 </span>
                                 <span class="text-[11px] font-mono text-cyan-300 font-bold"
-                                      x-text="stageEvalModalData?.eval_metric?.instruction_adherence_score ? Math.round(stageEvalModalData.eval_metric.instruction_adherence_score * 100) + '% Soundness' : 'Audit Ready'"></span>
+                                      x-text="'Critic soundness: ' + formatEvalPct(stageEvalModalData?.critic_soundness)"></span>
                             </div>
 
                             <!-- 5-Point Gauntlet Checklist Cards -->
@@ -9208,7 +9266,7 @@
                                     <span class="font-bold flex items-center gap-1">
                                         <span>🛠️</span> Auto-Remediation Turn Summary:
                                     </span>
-                                    <p class="font-mono text-slate-200 mt-1" x-text="JSON.parse(stageEvalModalData?.agent_output || '{}')?.remediation_diff_summary || 'Plan reconciled with 0 cycles'"></p>
+                                    <p class="font-mono text-slate-200 mt-1" x-text="JSON.parse(stageEvalModalData?.agent_output || '{}')?.remediation_diff_summary || 'not recorded'"></p>
                                 </div>
                             </template>
                         </div>
@@ -9248,6 +9306,7 @@
                         <!-- Rating Controls -->
                         <div class="flex items-center gap-2">
                             <span class="text-xs text-slate-400 font-semibold">Operator Rating:</span>
+                            <span class="text-[10px] text-slate-500 italic" x-show="['discovery', 'vending', 'gatekeeper'].includes(stageEvalStageName)">(stored, not counted in the Glass Pane: no agent role)</span>
                             <button @click="submitStageFeedback('THUMBS_UP')" :class="stageEvalModalData?.human_feedback?.rating === 'THUMBS_UP' ? 'bg-emerald-600 text-white' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'" class="px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1 border border-slate-700">
                                 <span>👍</span> Exemplary
                             </button>
@@ -9292,9 +9351,15 @@
                     </div>
 
                     <div class="p-3 bg-indigo-950/30 border border-indigo-500/30 rounded-xl text-xs text-indigo-200">
-                        <span class="font-bold">Gemini 3.7 Flash Consolidation Summary:</span>
-                        <p class="mt-1" x-text="streamlineModalData?.diff_summary"></p>
+                        <span class="font-bold">Consolidation Summary:</span>
+                        <p class="mt-1" x-text="streamlineModalData?.diff_summary || 'No summary given.'"></p>
                     </div>
+                    <template x-if="streamlineModalData?.method === 'APPENDED_NO_MODEL'">
+                        <div class="p-3 bg-amber-950/30 border border-amber-500/30 rounded-xl text-xs text-amber-200 space-y-1">
+                            <span class="font-bold">No model answered: the directives were appended as a section, not merged.</span>
+                            <p class="font-mono text-[11px]" x-text="(streamlineModalData?.error_class || '') + (streamlineModalData?.error_cause ? ': ' + streamlineModalData.error_cause : '')"></p>
+                        </div>
+                    </template>
 
                     <div class="flex-1 overflow-hidden min-h-[300px] flex flex-col space-y-1">
                         <span class="text-xs text-slate-400 font-semibold">Streamlined Prompt Preview:</span>
@@ -9325,8 +9390,8 @@
                                     <span class="px-2 py-0.5 text-[9px] font-mono font-bold rounded uppercase bg-indigo-500/20 text-indigo-300 border border-indigo-500/30" x-text="agentAuditData?.agent_role"></span>
                                 </div>
                                 <p class="text-xs text-slate-400">
-                                    Continuous evaluation logs, missed directives, and hallucination exceptions across
-                                    <span class="text-slate-200 font-semibold" x-text="(agentAuditData?.total_builds_evaluated || 0) + ' evaluated builds'"></span>.
+                                    Evaluations made with Evaluate:
+                                    <span class="text-slate-200 font-semibold" x-text="(agentAuditData?.total_builds_evaluated || 0) + ' in the window (' + (agentAuditData?.window_label || '') + ')'"></span>.
                                 </p>
                             </div>
                         </div>
@@ -9346,7 +9411,7 @@
                         <button @click="activeAuditTab = 'grounding'"
                                 class="px-3.5 py-1.5 rounded-xl text-xs font-semibold transition flex items-center gap-2"
                                 :class="activeAuditTab === 'grounding' ? 'bg-indigo-600 text-white shadow-md shadow-indigo-600/30' : 'bg-slate-800/60 text-slate-400 hover:text-slate-200 hover:bg-slate-800'">
-                            <span>🔬 Grounding &amp; Hallucinations</span>
+                            <span title="Evaluations with grounding below 100%">🔬 Grounding below 100%</span>
                             <span class="px-1.5 py-0.2 rounded-full text-[10px] font-mono font-bold"
                                   :class="activeAuditTab === 'grounding' ? 'bg-white/20 text-white' : 'bg-slate-700 text-slate-300'"
                                   x-text="agentAuditData?.hallucinations_detected_count || 0"></span>
@@ -9362,18 +9427,16 @@
 
                     <!-- Main Content Area -->
                     <div x-show="!isAuditLoading" class="flex-1 overflow-y-auto space-y-4 pr-1 min-h-[260px] max-h-[50vh]">
+                        <template x-if="agentAuditData?.metrics_status">
+                            <div class="p-3 bg-rose-950/30 border border-rose-500/30 rounded-xl text-xs text-rose-200" x-text="agentAuditData.metrics_status.code + ': ' + agentAuditData.metrics_status.message"></div>
+                        </template>
 
                         <!-- TAB 1: INSTRUCTION ADHERENCE EXCEPTIONS -->
                         <div x-show="activeAuditTab === 'adherence'" class="space-y-3">
                             <!-- Clean Record Banner when 0 exceptions -->
                             <template x-if="!agentAuditData?.adherence_exceptions || agentAuditData?.adherence_exceptions?.length === 0">
-                                <div class="p-6 text-center bg-emerald-950/20 border border-emerald-500/30 rounded-xl space-y-2">
-                                    <div class="text-2xl">🎉</div>
-                                    <h4 class="text-sm font-bold text-emerald-300">100% Negative Constraint Compliance</h4>
-                                    <p class="text-xs text-slate-400 max-w-md mx-auto">
-                                        Zero instruction drift, dropped directives, or output schema violations detected across all
-                                        <span class="text-emerald-400 font-semibold" x-text="agentAuditData?.total_builds_evaluated || 0"></span> evaluated builds.
-                                    </p>
+                                <div class="p-6 text-center bg-slate-950/40 border border-slate-800 rounded-xl space-y-2">
+                                    <p class="text-xs text-slate-400 max-w-md mx-auto" x-text="auditEmptyText('adherence')"></p>
                                 </div>
                             </template>
 
@@ -9384,7 +9447,7 @@
                                         <div class="flex items-center gap-2">
                                             <span class="px-2 py-0.5 rounded text-[9px] font-mono font-bold uppercase bg-rose-500/10 text-rose-300 border border-rose-500/30" x-text="exc.category"></span>
                                             <span class="text-xs font-bold text-white font-mono" x-text="exc.build_id || exc.trace_id"></span>
-                                            <span class="text-[10px] text-slate-500" x-text="'• Workload: ' + (exc.workload_id || 'StackVend platform')"></span>
+                                            <span class="text-[10px] text-slate-500" x-text="'• Workload: ' + (exc.workload_id || 'not recorded')"></span>
                                         </div>
                                         <div class="flex items-center gap-2">
                                             <span class="text-xs font-mono font-bold text-rose-400" x-text="Math.round(exc.score * 100) + '% Adherence'"></span>
@@ -9415,18 +9478,19 @@
                                     <!-- Flagged Snippet / Diff (if available) -->
                                     <template x-if="exc.snippet_or_diff">
                                         <div class="space-y-1">
-                                            <span class="text-[10px] uppercase font-bold text-slate-500">Flagged Output Snippet</span>
+                                            <span class="text-[10px] uppercase font-bold text-slate-500">Start of the judged output</span>
+                                            <span class="text-[10px] text-slate-500" x-show="exc.output_chars != null" x-text="'judged the first ' + exc.judged_chars + ' of ' + exc.output_chars + ' characters'"></span>
                                             <pre class="p-2.5 rounded bg-slate-900 border border-slate-800 text-[10px] font-mono text-slate-300 overflow-x-auto whitespace-pre-wrap leading-tight" x-text="exc.snippet_or_diff"></pre>
                                         </div>
                                     </template>
 
                                     <!-- Remediation Action -->
                                     <div class="flex items-center justify-between pt-1 text-xs">
-                                        <span class="text-[10px] text-slate-500" x-text="'Audited at ' + (exc.timestamp || 'recent build')"></span>
+                                        <span class="text-[10px] text-slate-500" x-text="'Evaluated at ' + (exc.timestamp || 'time not recorded') + (exc.judge_model ? ' by ' + exc.judge_model : '')"></span>
                                         <template x-if="exc.rule_or_directive">
                                             <button @click="quickApplyDirectiveFromAudit(exc.rule_or_directive)"
                                                     class="px-3 py-1 bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 hover:text-white border border-indigo-500/30 rounded-lg text-[11px] font-semibold transition flex items-center gap-1">
-                                                <span>+ Enforce Directive in 1-Click</span>
+                                                <span>+ Draft a directive from this finding</span>
                                             </button>
                                         </template>
                                     </div>
@@ -9438,13 +9502,8 @@
                         <div x-show="activeAuditTab === 'grounding'" class="space-y-3">
                             <!-- Clean Record Banner when 0 hallucinations -->
                             <template x-if="!agentAuditData?.grounding_exceptions || agentAuditData?.grounding_exceptions?.length === 0">
-                                <div class="p-6 text-center bg-emerald-950/20 border border-emerald-500/30 rounded-xl space-y-2">
-                                    <div class="text-2xl">🛡️</div>
-                                    <h4 class="text-sm font-bold text-emerald-300">100% Technically Grounded</h4>
-                                    <p class="text-xs text-slate-400 max-w-md mx-auto">
-                                        Zero fictitious GCP APIs, invalid Terraform provider arguments, or fabricated library imports detected across all
-                                        <span class="text-emerald-400 font-semibold" x-text="agentAuditData?.total_builds_evaluated || 0"></span> evaluated builds.
-                                    </p>
+                                <div class="p-6 text-center bg-slate-950/40 border border-slate-800 rounded-xl space-y-2">
+                                    <p class="text-xs text-slate-400 max-w-md mx-auto" x-text="auditEmptyText('grounding')"></p>
                                 </div>
                             </template>
 
@@ -9455,7 +9514,7 @@
                                         <div class="flex items-center gap-2">
                                             <span class="px-2 py-0.5 rounded text-[9px] font-mono font-bold uppercase bg-amber-500/10 text-amber-300 border border-amber-500/30" x-text="exc.category"></span>
                                             <span class="text-xs font-bold text-white font-mono" x-text="exc.build_id || exc.trace_id"></span>
-                                            <span class="text-[10px] text-slate-500" x-text="'• Workload: ' + (exc.workload_id || 'StackVend platform')"></span>
+                                            <span class="text-[10px] text-slate-500" x-text="'• Workload: ' + (exc.workload_id || 'not recorded')"></span>
                                         </div>
                                         <div class="flex items-center gap-2">
                                             <span class="text-xs font-mono font-bold text-amber-400" x-text="Math.round(exc.score * 100) + '% Grounding'"></span>
@@ -9483,18 +9542,19 @@
 
                                     <template x-if="exc.snippet_or_diff">
                                         <div class="space-y-1">
-                                            <span class="text-[10px] uppercase font-bold text-slate-500">Flagged Attribute Snippet</span>
+                                            <span class="text-[10px] uppercase font-bold text-slate-500">Start of the judged output</span>
+                                            <span class="text-[10px] text-slate-500" x-show="exc.output_chars != null" x-text="'judged the first ' + exc.judged_chars + ' of ' + exc.output_chars + ' characters'"></span>
                                             <pre class="p-2.5 rounded bg-slate-900 border border-slate-800 text-[10px] font-mono text-slate-300 overflow-x-auto whitespace-pre-wrap leading-tight" x-text="exc.snippet_or_diff"></pre>
                                         </div>
                                     </template>
 
                                     <!-- Remediation Action for Hallucination -->
                                     <div class="flex items-center justify-between pt-1 text-xs">
-                                        <span class="text-[10px] text-slate-500" x-text="'Audited at ' + (exc.timestamp || 'recent build')"></span>
+                                        <span class="text-[10px] text-slate-500" x-text="'Evaluated at ' + (exc.timestamp || 'time not recorded') + (exc.judge_model ? ' by ' + exc.judge_model : '')"></span>
                                         <template x-if="exc.rule_or_directive">
                                             <button @click="quickApplyDirectiveFromAudit(exc.rule_or_directive)"
                                                     class="px-3 py-1 bg-amber-600/20 hover:bg-amber-600/30 text-amber-300 hover:text-white border border-amber-500/30 rounded-lg text-[11px] font-semibold transition flex items-center gap-1">
-                                                <span>+ Enforce Guardrail Directive in 1-Click</span>
+                                                <span>+ Draft a guardrail directive from this finding</span>
                                             </button>
                                         </template>
                                     </div>
@@ -9507,7 +9567,7 @@
                     <div class="pt-3 border-t border-slate-800 flex items-center justify-between">
                         <div class="text-[11px] text-slate-500 flex items-center gap-2">
                             <span>Auditor:</span>
-                            <span class="px-2 py-0.5 rounded bg-slate-950 border border-slate-800 text-indigo-300 font-mono text-[10px]">Gemini 3.7 Flash LLM-as-a-Judge</span>
+                            <span class="px-2 py-0.5 rounded bg-slate-950 border border-slate-800 text-indigo-300 font-mono text-[10px]">the judge model recorded on each evaluation</span>
                         </div>
                         <button @click="closeAgentAuditModal()" class="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-xl transition">
                             Close
@@ -9962,6 +10022,7 @@
                 showStreamlineModal: false,
                 streamlineModalData: null,
                 glassPaneOverview: null,
+                glassPaneError: '',
                 glassPaneWindow: '10',
 
                 // Agent Details Drilldown State
@@ -9980,6 +10041,7 @@
                 // Architecture Council & Developer Swarm Observability State
                 flightDeckLogFilterPersona: 'ALL',
                 stageEvalSubagent: null,
+                stageEvalError: '',
                 selectedArchitectPersona: 'LEAD',
                 stageEvalActiveTab: 'synthesis',
 
@@ -10090,7 +10152,10 @@
                     await this.fetchVcsStatus();
                     await this.fetchPipelineOverview();
                     await this.fetchActiveExecutions();
-                    await this.fetchGlassPaneOverview();
+                    // The Glass Pane loads when the Agent Evals tab is open (now or later), never awaited here: the
+                    // rest of the dashboard does not wait for its reads.
+                    if (this.activeTab === 'pipeline') this.fetchGlassPaneOverview();
+                    this.$watch('activeTab', (tab) => { if (tab === 'pipeline') this.fetchGlassPaneOverview(); });
                     await this.fetchWorkloads();
                     await this.fetchUsers();
                     await this.fetchApprovals();
@@ -14360,10 +14425,83 @@
                         const res = await fetch(`/api/platform/agent-health-glass-pane?window=${encodeURIComponent(win)}`);
                         if (res.ok) {
                             this.glassPaneOverview = await res.json();
+                            this.glassPaneError = '';
+                        } else if (res.status === 503) {
+                            // the figures could not be read: say so; never keep showing older figures as current
+                            const err = await res.json().catch(() => ({}));
+                            this.glassPaneOverview = null;
+                            this.glassPaneError = this.evalErrorText(err, 'The evaluation figures could not be read (HTTP 503).');
                         }
+                        // any other status (a non-admin's 403) shows nothing, as before
                     } catch (e) {
                         console.error('Failed to fetch agent health glass pane:', e);
                     }
+                },
+
+                // A mean score as a percent; null shows why there is no figure (never a made-up value).
+                formatAgentScore(value, evaluationStatus = 'EVALUABLE') {
+                    if (typeof value === 'number' && isFinite(value)) return Math.round(value * 100) + '%';
+                    if (evaluationStatus && evaluationStatus !== 'EVALUABLE') return this.evaluationStatusText(evaluationStatus);
+                    return 'no data yet';
+                },
+
+                // Why a role has no evaluation figures (exact status values from the API).
+                evaluationStatusText(status) {
+                    if (status === 'NO_RECORDED_OUTPUT') return 'not evaluated: this agent records no output';
+                    if (status === 'NO_MODEL') return 'no model';
+                    return 'no data yet';
+                },
+
+                // The colour of a trend from its typed direction (up / down / flat / null).
+                trendClass(direction) {
+                    if (direction === 'up') return 'text-emerald-400';
+                    if (direction === 'down') return 'text-rose-400';
+                    return 'text-slate-500';
+                },
+
+                // The audit modal's empty state: no evaluations at all is not "none below 100%".
+                auditEmptyText(tab) {
+                    const d = this.agentAuditData || {};
+                    if (d.metrics_status) return 'The evaluations could not be read.';
+                    if (d.evaluation_status && d.evaluation_status !== 'EVALUABLE') return this.evaluationStatusText(d.evaluation_status) + '.';
+                    const n = d.total_builds_evaluated || 0;
+                    if (n === 0) return 'No evaluations recorded for this agent yet.';
+                    return `${n} evaluation${n === 1 ? '' : 's'}, none with ${tab === 'grounding' ? 'grounding' : 'adherence'} below 100%.`;
+                },
+
+                // An API error body as text: a typed detail {code, message} reads "<code>: <message>" (never
+                // [object Object]); a plain detail string as it is; else the fallback.
+                evalErrorText(body, fallback) {
+                    const d = body && body.detail;
+                    if (d && typeof d === 'object' && !Array.isArray(d)) {
+                        return `${d.code || 'ERROR'}: ${d.message || ''}`;
+                    }
+                    return (typeof d === 'string' && d) ? d : fallback;
+                },
+
+                // The typed status of a stage record in the Evaluate modal (exact key lookup).
+                stageEvalStatusText(status) {
+                    const texts = {
+                        EVALUATED: 'Evaluated with Evaluate (logged).',
+                        OUTPUT_CHANGED: 'This output has not been evaluated; the last evaluation was of an earlier output.',
+                        LEGACY_UNCHECKED: 'Evaluated before 0.9.1-preview.9; not checked, not counted.',
+                        STORED_UNREADABLE: 'Stored evaluation unreadable.',
+                        NOT_EVALUATED: 'Not evaluated yet: press Evaluate to score this recorded output.',
+                        NOTHING_RECORDED: 'This stage has no recorded agent output to evaluate.',
+                        EVALUATION_UNREADABLE: 'The evaluation log could not be read; the evaluation is not shown.',
+                    };
+                    return (typeof status === 'string' && Object.prototype.hasOwnProperty.call(texts, status)) ? texts[status] : '';
+                },
+
+                // A score in 0..1 as a whole percent; null or missing is "—" (never a made-up value).
+                formatEvalPct(value) {
+                    return (typeof value === 'number' && isFinite(value)) ? Math.round(value * 100) + '%' : '—';
+                },
+
+                // The colour of a score: grey without a value, green at or above the threshold, else `lowClass`.
+                evalScoreClass(value, threshold, lowClass) {
+                    if (typeof value !== 'number' || !isFinite(value)) return 'text-slate-500';
+                    return value >= threshold ? 'text-emerald-400' : lowClass;
                 },
 
                 async openStageEvalModal(traceId, stageName, subagent = null) {
@@ -14376,19 +14514,24 @@
                     this.stageEvalStageName = stage;
                     this.stageEvalSubagent = subagent;
                     this.stageEvalModalData = null;
+                    this.stageEvalError = '';
                     this.showStageEvalModal = true;
+                    await this.loadStageEvalRecord();
+                },
 
+                // (Re-)reads the stage record shown in the Evaluate modal, so its typed status is current.
+                async loadStageEvalRecord() {
                     try {
-                        let url = `/api/pipeline/executions/${traceId}/stages/${stage}/eval`;
-                        if (subagent) {
-                            url += `?subagent=${encodeURIComponent(subagent)}`;
+                        let url = `/api/pipeline/executions/${this.stageEvalTraceId}/stages/${this.stageEvalStageName}/eval`;
+                        if (this.stageEvalSubagent) {
+                            url += `?subagent=${encodeURIComponent(this.stageEvalSubagent)}`;
                         }
                         const res = await fetch(url);
                         if (res.ok) {
                             this.stageEvalModalData = await res.json();
                         } else {
-                            const err = await res.json();
-                            this.showToast(err.detail || 'Could not load stage evaluation record', 'error');
+                            const err = await res.json().catch(() => ({}));
+                            this.showToast(this.evalErrorText(err, 'Could not load stage evaluation record'), 'error');
                         }
                     } catch (e) {
                         console.error('Error opening stage eval modal:', e);
@@ -14399,6 +14542,7 @@
                 async triggerRunStageEval() {
                     if (!this.stageEvalTraceId || !this.stageEvalStageName) return;
                     this.isEvaluatingStage = true;
+                    this.stageEvalError = '';
                     try {
                         let url = `/api/pipeline/executions/${this.stageEvalTraceId}/stages/${this.stageEvalStageName}/evaluate`;
                         if (this.stageEvalSubagent) {
@@ -14409,15 +14553,16 @@
                         });
                         if (res.ok) {
                             const evalMetric = await res.json();
-                            if (this.stageEvalModalData) {
-                                this.stageEvalModalData.eval_metric = evalMetric;
-                            }
-                            this.showToast(`Audit complete: Instruction Adherence ${Math.round((evalMetric.instruction_adherence_score || 0)*100)}%`, 'success');
-                            await this.fetchGlassPaneOverview();
+                            this.showToast(`Evaluated: instruction adherence ${this.formatEvalPct(evalMetric.instruction_adherence_score)}`, 'success');
                         } else {
-                            const err = await res.json();
-                            this.showToast(err.detail || 'Failed to run stage evaluation audit', 'error');
+                            const err = await res.json().catch(() => ({}));
+                            this.stageEvalError = this.evalErrorText(err, `Evaluate failed (HTTP ${res.status})`);
+                            this.showToast(this.stageEvalError, 'error');
                         }
+                        // the record and the figures are re-read either way (a logged evaluation can exist after a
+                        // failed stage-record write)
+                        await this.loadStageEvalRecord();
+                        this.fetchGlassPaneOverview();
                     } catch (e) {
                         console.error('Run stage eval error:', e);
                         this.showToast('Network error triggering audit', 'error');
@@ -14434,7 +14579,11 @@
                     }
 
                     try {
-                        const res = await fetch(`/api/pipeline/executions/${this.stageEvalTraceId}/stages/${this.stageEvalStageName}/feedback`, {
+                        let url = `/api/pipeline/executions/${this.stageEvalTraceId}/stages/${this.stageEvalStageName}/feedback`;
+                        if (this.stageEvalSubagent) {
+                            url += `?subagent=${encodeURIComponent(this.stageEvalSubagent)}`;
+                        }
+                        const res = await fetch(url, {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
                             body: JSON.stringify({
@@ -14449,10 +14598,10 @@
                                 this.stageEvalModalData.human_feedback = fbRecord;
                             }
                             this.showToast(`Feedback recorded: ${rating}`, 'success');
-                            await this.fetchGlassPaneOverview();
+                            this.fetchGlassPaneOverview();
                         } else {
-                            const err = await res.json();
-                            this.showToast(err.detail || 'Failed to record feedback', 'error');
+                            const err = await res.json().catch(() => ({}));
+                            this.showToast(this.evalErrorText(err, 'Failed to record feedback'), 'error');
                         }
                     } catch (e) {
                         console.error('Submit stage feedback error:', e);
@@ -14531,8 +14680,8 @@
                             await this.fetchGlassPaneOverview();
                             await this.fetchPlatformSettings();
                         } else {
-                            const err = await res.json();
-                            this.showToast(err.detail || 'Prompt streamlining failed', 'error');
+                            const err = await res.json().catch(() => ({}));
+                            this.showToast(this.evalErrorText(err, 'Prompt streamlining failed'), 'error');
                         }
                     } catch (e) {
                         console.error('Streamline error:', e);
@@ -14555,8 +14704,8 @@
                         if (res.ok) {
                             this.agentDetailsData = await res.json();
                         } else {
-                            const err = await res.json();
-                            this.showToast(err.detail || 'Could not load agent details', 'error');
+                            const err = await res.json().catch(() => ({}));
+                            this.showToast(this.evalErrorText(err, 'Could not load agent details'), 'error');
                             this.selectedAgentForDetails = null;
                         }
                     } catch (e) {
@@ -14656,8 +14805,8 @@
                         if (res.ok) {
                             this.agentAuditData = await res.json();
                         } else {
-                            const err = await res.json();
-                            this.showToast(err.detail || 'Could not load evaluation exceptions', 'error');
+                            const err = await res.json().catch(() => ({}));
+                            this.showToast(this.evalErrorText(err, 'Could not load evaluation exceptions'), 'error');
                         }
                     } catch (e) {
                         console.error('Error fetching audit exceptions:', e);
@@ -14673,10 +14822,12 @@
                 },
 
                 async quickApplyDirectiveFromAudit(directive) {
+                    // The finding is the judge model's own text about untrusted output: it only fills the directive
+                    // box; the operator reads, edits and submits it there (never applied in one click).
                     if (!directive || !this.agentDetailsData) return;
                     this.agentDetailsNewDirective = directive;
-                    await this.submitDirectiveInDetails();
                     this.showAgentAuditModal = false;
+                    this.showToast('Review and edit the drafted directive, then add it.', 'info');
                 },
 
                 // ==============================================================================

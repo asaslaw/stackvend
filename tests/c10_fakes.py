@@ -18,6 +18,23 @@ class FailedPrecondition(Exception):
 _ids = itertools.count(1)
 
 
+def _merged(cur, data, merge):
+    """The document a `set` leaves. merge falsy: `data` replaces the document. A list of top-level field names (a
+    field-path merge): only those fields are written, each replaced whole (a map field keeps no key of its old
+    value), and a listed field missing from `data` is an error, as in Firestore. merge=True: a top-level update (real
+    Firestore merges maps key by key; a test that must tell the two apart asserts the merge argument recorded in
+    `db.set_merges`)."""
+    data = dict(data)
+    if not merge:
+        return data
+    if merge is True:
+        return {**(cur or {}), **data}
+    missing = [f for f in merge if f not in data]
+    if missing:
+        raise ValueError(f"merge fields not in the data: {missing}")
+    return {**(cur or {}), **{f: data[f] for f in merge}}
+
+
 class _Snap:
     def __init__(self, doc_id, data, update_time):
         self.id, self._data, self.update_time = doc_id, data, update_time
@@ -36,10 +53,14 @@ class DocRef:
     def _key(self):
         return tuple(self.path)
 
-    def get(self):
+    def get(self, field_paths=None):
+        """`field_paths` (a field mask) returns only those fields, as Firestore does; recorded in `db.masked_gets`."""
         if ("get", self._key()) in self.db.fail:
             raise RuntimeError("get failed")
         data = self.db.docs.get(self._key())
+        if field_paths is not None:
+            self.db.masked_gets.append((self._key(), tuple(field_paths)))
+            data = None if data is None else {k: v for k, v in data.items() if k in field_paths}
         snap = _Snap(self.id, data, self.db.times.get(self._key()))
         snap.reference = self
         return snap
@@ -54,10 +75,10 @@ class DocRef:
 
     def set(self, data, merge=False):
         self.db.ops.append(("set", self._key()))
+        self.db.set_merges.append((self._key(), merge))
         if ("set", self.path[0]) in self.db.fail:
             raise RuntimeError("set failed")
-        cur = self.db.docs.get(self._key()) if merge else None
-        self._write({**(cur or {}), **dict(data)})
+        self._write(_merged(self.db.docs.get(self._key()), data, merge))
 
     def update(self, data, option=None):
         self.db.ops.append(("update", self._key()))
@@ -78,16 +99,31 @@ class DocRef:
 
 
 class Query:
-    def __init__(self, coll, filters, lim=None):
+    def __init__(self, coll, filters, lim=None, order=None, mask=None):
         self.coll, self.filters, self.lim = coll, filters, lim
+        self.order, self.mask = order, mask   # (field, direction) of order_by; the field list of select
+
+    def _with(self, **kw):
+        args = {"filters": self.filters, "lim": self.lim, "order": self.order, "mask": self.mask, **kw}
+        return Query(self.coll, args["filters"], args["lim"], args["order"], args["mask"])
 
     def where(self, field, op, value):
-        return Query(self.coll, self.filters + [(field, op, value)], self.lim)
+        return self._with(filters=self.filters + [(field, op, value)])
 
     def limit(self, n):
-        return Query(self.coll, self.filters, n)
+        return self._with(lim=n)
+
+    def order_by(self, field, direction="ASCENDING"):
+        """One single-field order, as Firestore: documents without the field are left out."""
+        return self._with(order=(field, direction))
+
+    def select(self, field_paths):
+        """A field mask: only these fields are returned (the mask is recorded in each streamed query)."""
+        return self._with(mask=list(field_paths))
 
     def stream(self):
+        self.coll.db.queries.append({"path": list(self.coll.path), "filters": list(self.filters), "order": self.order,
+                                     "mask": self.mask, "limit": self.lim})
         if ("stream", self.coll.path[-1]) in self.coll.db.fail:
             raise RuntimeError("query failed")
         out = []
@@ -101,10 +137,18 @@ class Query:
                     ok = False
                 if op == "in" and v not in value:
                     ok = False
-            if ok:
-                snap = DocRef(self.coll.db, list(key)).get()
-                out.append(snap)
-        return iter(out[: self.lim] if self.lim else out)
+            if ok and (self.order is None or self.order[0] in data):
+                out.append((key, data))
+        if self.order is not None:
+            field, direction = self.order
+            out.sort(key=lambda kd: kd[1][field], reverse=str(direction).upper() == "DESCENDING")
+        snaps = []
+        for key, data in (out[: self.lim] if self.lim else out):
+            snap = DocRef(self.coll.db, list(key)).get()
+            if self.mask is not None:
+                snap._data = {k: v for k, v in snap._data.items() if k in self.mask}
+            snaps.append(snap)
+        return iter(snaps)
 
 
 class Collection(Query):
@@ -137,8 +181,8 @@ class _Batch:
             raise RuntimeError("batch commit failed")
         for op, ref, data, merge in self.writes:
             if op == "set":
-                cur = self.db.docs.get(ref._key()) if merge else None
-                ref._write({**(cur or {}), **dict(data)})
+                self.db.set_merges.append((ref._key(), merge))
+                ref._write(_merged(self.db.docs.get(ref._key()), data, merge))
             else:
                 self.db.docs.pop(ref._key(), None)
 
@@ -149,9 +193,16 @@ class FakeDB:
         self.times: Dict[tuple, int] = {}
         self.ops: List[tuple] = []
         self.fail = set()
+        self.queries: List[Dict[str, Any]] = []   # every streamed query: path, filters, order, mask, limit
+        self.masked_gets: List[tuple] = []        # every get with a field mask: (document path, fields)
+        self.set_merges: List[tuple] = []         # every set's merge argument: (document path, merge)
 
     def collection(self, name):
         return Collection(self, [name])
+
+    def collection_group(self, name):
+        """A collection-group query needs a composite index no install has: never used."""
+        raise AssertionError(f"collection_group({name!r}) is not allowed")
 
     def write_option(self, last_update_time=None):
         return last_update_time

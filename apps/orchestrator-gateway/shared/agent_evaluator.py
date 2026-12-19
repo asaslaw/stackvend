@@ -1,17 +1,67 @@
 """
 Project Castor: Agent Quality Evaluator & Prompt Streamliner
-Uses the dynamically configured Admin Gemini model (default: the settings' default primary model, gemini-4-neon,
-NEON-DEFAULT-PRIMARY) to evaluate agent executions against their system instructions and streamline prompts.
+Uses the architect role's configured Gemini model (resolved via platform settings; default primary model:
+gemini-4-neon) to evaluate agent executions against their system instructions and streamline prompts.
 """
 
 import json
 import logging
+import math
 import os
 import re
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional
 
 logger = logging.getLogger("agent-evaluator")
+
+# Typed outcomes of an evaluation that has no valid model answer (nothing is scored and nothing is saved).
+EVAL_MODEL_UNAVAILABLE = "EVAL_MODEL_UNAVAILABLE"        # no client answered, the answer was cut off or not JSON
+EVAL_MODEL_ANSWER_INVALID = "EVAL_MODEL_ANSWER_INVALID"  # a JSON answer whose scores are not real numbers in 0..1
+# Typed outcomes of the prompt streamliner.
+STREAMLINE_METHOD_MODEL = "MODEL"                        # the model merged the directives into the prompt
+STREAMLINE_METHOD_APPENDED = "APPENDED_NO_MODEL"         # no usable model answer: the directives were appended
+STREAMLINE_MODEL_UNAVAILABLE = "STREAMLINE_MODEL_UNAVAILABLE"
+STREAMLINE_MODEL_ANSWER_INVALID = "STREAMLINE_MODEL_ANSWER_INVALID"
+STREAMLINE_APPENDED_SUMMARY = "No model answered: the directives were appended as a section, not merged."
+# The judge reads at most this many characters of the agent output (the rest is not judged).
+JUDGED_OUTPUT_CHARS = 8000
+SCORE_FIELDS = ("instruction_adherence_score", "grounding_score", "tool_efficiency_score")
+# The finish reason of an answer cut off at the output-token limit (google-genai and Vertex AI name it the same).
+FINISH_MAX_TOKENS = "MAX_TOKENS"
+
+
+class EvaluatorInferenceFailed(Exception):
+    """No client returned a usable answer. `causes` names each attempt's typed cause, in order: an exception class
+    name, MAX_TOKENS (the answer was cut off), EMPTY_ANSWER, or PROJECT_ID_UNSET (the backup client is not
+    configured)."""
+
+    def __init__(self, model: str, causes: List[str]):
+        self.model = model
+        self.causes = list(causes)
+        self.cause = "; ".join(self.causes)
+        super().__init__(f"no usable answer from model '{model}': {self.cause}")
+
+
+class EvaluationUnavailable(Exception):
+    """Evaluate has no valid model evaluation for `stage`: `code` is EVAL_MODEL_UNAVAILABLE or
+    EVAL_MODEL_ANSWER_INVALID, `cause` the typed cause. Nothing was scored."""
+
+    def __init__(self, code: str, stage: str, model: str, cause: str):
+        self.code = code
+        self.stage = stage
+        self.model = model
+        self.cause = cause
+        super().__init__(f"{code}: stage '{stage}', model '{model}': {cause}")
+
+
+class StreamlineResult(NamedTuple):
+    """The streamliner's result. `method` is MODEL or APPENDED_NO_MODEL; for APPENDED_NO_MODEL `error_class` is
+    STREAMLINE_MODEL_UNAVAILABLE or STREAMLINE_MODEL_ANSWER_INVALID and `error_cause` the typed cause."""
+    streamlined_prompt: str
+    diff_summary: str
+    method: str
+    error_class: Optional[str] = None
+    error_cause: Optional[str] = None
 
 
 def _model_config() -> Any:
@@ -31,34 +81,24 @@ def _model_config() -> Any:
 DEFAULT_EVALUATION_MODEL = getattr(_model_config(), "DEFAULT_PRIMARY_MODEL", None) or "gemini-4-neon"
 
 
+def _settings_module() -> Any:
+    """The platform settings module (`shared.settings`, else the vendored relative copy)."""
+    try:
+        from shared import settings as _settings
+    except ImportError:  # pragma: no cover - vendored as a relative package
+        from . import settings as _settings  # type: ignore
+    return _settings
+
+
 def get_evaluation_model(db_client: Any = None) -> str:
-    """
-    Resolves the evaluation model dynamically from Firestore platform_settings.
-    Defaults to DEFAULT_EVALUATION_MODEL (the settings' default primary model) if not explicitly configured.
-    """
-    default_model = DEFAULT_EVALUATION_MODEL
-    if not db_client:
-        try:
-            from google.cloud import firestore
-            project_id = os.getenv("PROJECT_ID", "")
-            if project_id:
-                db_client = firestore.Client(project=project_id)
-        except Exception:
-            pass
+    """Resolves the evaluation model as the architect role's primary model via platform settings.
 
-    if db_client:
-        try:
-            doc = db_client.collection("system_config").document("platform_settings").get()
-            if doc.exists:
-                data = doc.to_dict() or {}
-                models_cfg = data.get("models") or {}
-                eval_model = models_cfg.get("architect_model") or models_cfg.get("developer_model")
-                if eval_model and isinstance(eval_model, str):
-                    return eval_model
-        except Exception as e:
-            logger.debug(f"Could not load evaluation model from platform_settings: {e}")
-
-    return default_model
+    Uses cached platform settings (up to 60 s) through `get_model_cascade_for_agent("architect")[0]`, applying the
+    same validation, reset, last-good-settings, and `GEMINI_MODEL` fallback rules as the architect agent.
+    `db_client` is kept in the signature for caller compatibility and is not read.
+    """
+    _ = db_client
+    return _settings_module().get_model_cascade_for_agent("architect")[0]
 
 
 def _family_request_kwargs(model_name: str, types: Any) -> Dict[str, Any]:
@@ -80,62 +120,115 @@ def _family_request_kwargs(model_name: str, types: Any) -> Dict[str, Any]:
     return {"config": types.GenerateContentConfig(**kwargs)} if kwargs else {}
 
 
-def _call_gemini_inference(prompt_text: str, model_name: str) -> Optional[str]:
-    """
-    Invokes Gemini API via google-genai or vertexai, with fallback.
-    """
-    # 1. Try google-genai SDK
-    try:
-        from google import genai
-        from google.genai import types
-        client = genai.Client()
-        response = client.models.generate_content(
-            model=model_name,
-            contents=prompt_text,
-            **_family_request_kwargs(model_name, types),
-        )
-        if response and response.text:
-            return response.text
-    except Exception as e:
-        logger.debug(f"google-genai evaluation inference error with {model_name}: {e}")
+class _AttemptFailed(Exception):
+    """One client returned no usable answer; `cause` is its typed cause (MAX_TOKENS, EMPTY_ANSWER, PROJECT_ID_UNSET)."""
 
-    # 2. Try vertexai SDK fallback
-    try:
-        import vertexai
-        from vertexai.generative_models import GenerativeModel
-        project_id = os.getenv("PROJECT_ID", "")
-        if project_id:
-            # NEON-DEFAULT-PRIMARY: a region that does not serve the model's family (Gemini 4 Argon / Carbon /
-            # Neon / Hydrogen) is replaced by the global endpoint (typed rule, gemini_model_config.vertex_location_for).
-            location = os.getenv("DEFAULT_GCP_REGION", "us-central1")
-            gmc = _model_config()
-            if gmc is not None:
-                location = gmc.vertex_location_for(model_name, location)
-            vertexai.init(project=project_id, location=location)
-            model = GenerativeModel(model_name)
-            resp = model.generate_content(prompt_text)
-            if resp and resp.text:
-                return resp.text
-    except Exception as e2:
-        logger.debug(f"vertexai evaluation inference error with {model_name}: {e2}")
-
-    return None
+    def __init__(self, cause: str):
+        self.cause = cause
+        super().__init__(cause)
 
 
-def evaluate_agent_execution(
-    stage_name: str,
-    rendered_prompt: str,
-    agent_output: str,
-    context_metadata: Optional[Dict[str, Any]] = None,
-    db_client: Any = None,
-) -> Dict[str, Any]:
-    """
-    Evaluates an agent's output against its rendered system prompt.
-    Returns a structured dictionary matching AgentEvalMetric.
-    """
-    model_name = get_evaluation_model(db_client)
-    now_iso = datetime.now(timezone.utc).isoformat()
+def _finish_reason_name(response: Any) -> Optional[str]:
+    """The finish reason name of candidate 0 (google-genai: a str enum; Vertex AI: a proto enum), or None when the
+    response carries no candidate list or no finish reason. Read from the typed field, never from the answer text."""
+    candidates = getattr(response, "candidates", None)
+    if not isinstance(candidates, (list, tuple)) or not candidates:
+        return None
+    value = getattr(candidates[0], "finish_reason", None)
+    if value is None:
+        return None
+    if isinstance(getattr(value, "value", None), str):
+        return value.value
+    name = getattr(value, "name", None)
+    return name if isinstance(name, str) else str(value)
 
+
+def _answer_text(response: Any) -> str:
+    """The text of a complete answer. An answer cut off at the output-token limit (finish reason MAX_TOKENS) is
+    _AttemptFailed(MAX_TOKENS) and an answer without text is _AttemptFailed(EMPTY_ANSWER): neither is an answer."""
+    if _finish_reason_name(response) == FINISH_MAX_TOKENS:
+        raise _AttemptFailed(FINISH_MAX_TOKENS)
+    text = getattr(response, "text", None) if response is not None else None
+    if not isinstance(text, str) or not text.strip():
+        raise _AttemptFailed("EMPTY_ANSWER")
+    return text
+
+
+def _genai_answer(prompt_text: str, model_name: str) -> str:
+    """The google-genai client (the model family's request rules, _family_request_kwargs)."""
+    from google import genai
+    from google.genai import types
+    client = genai.Client()
+    response = client.models.generate_content(
+        model=model_name,
+        contents=prompt_text,
+        **_family_request_kwargs(model_name, types),
+    )
+    return _answer_text(response)
+
+
+def _vertex_answer(prompt_text: str, model_name: str) -> str:
+    """The legacy Vertex AI SDK backup client. It sends the bare prompt: no thinking level or other family rule."""
+    project_id = os.getenv("PROJECT_ID", "")
+    if not project_id:
+        raise _AttemptFailed("PROJECT_ID_UNSET")
+    import vertexai
+    from vertexai.generative_models import GenerativeModel
+    # NEON-DEFAULT-PRIMARY: a region that does not serve the model's family (Gemini 4 Argon / Carbon /
+    # Neon / Hydrogen) is replaced by the global endpoint (typed rule, gemini_model_config.vertex_location_for).
+    location = os.getenv("DEFAULT_GCP_REGION", "us-central1")
+    gmc = _model_config()
+    if gmc is not None:
+        location = gmc.vertex_location_for(model_name, location)
+    vertexai.init(project=project_id, location=location)
+    model = GenerativeModel(model_name)
+    return _answer_text(model.generate_content(prompt_text))
+
+
+def _inference_clients() -> tuple:
+    """The clients in the order they are tried (read at call time)."""
+    return (("google-genai", _genai_answer), ("vertexai", _vertex_answer))
+
+
+def _call_gemini_inference(prompt_text: str, model_name: str) -> str:
+    """The model's answer text: the google-genai client first, then the legacy Vertex AI SDK. Raises
+    EvaluatorInferenceFailed, naming each attempt's typed cause, only after both failed. An answer cut off at the
+    output-token limit (MAX_TOKENS) or without text is a failed attempt, never an answer."""
+    causes: List[str] = []
+    for client_name, attempt in _inference_clients():
+        try:
+            return attempt(prompt_text, model_name)
+        except _AttemptFailed as e:
+            cause = e.cause
+        except Exception as e:  # noqa: BLE001 - every client failure is a typed cause of the final error
+            cause = type(e).__name__
+            logger.warning(f"{client_name} evaluation inference error with {model_name}: {cause}: {e}")
+        causes.append(f"{client_name}: {cause}")
+    logger.error(f"no usable evaluation answer from {model_name}: {'; '.join(causes)}")
+    raise EvaluatorInferenceFailed(model_name, causes)
+
+
+def _strip_json_fences(raw: str) -> str:
+    """The answer without a surrounding markdown code fence."""
+    clean_json = raw.strip()
+    if clean_json.startswith("```json"):
+        clean_json = clean_json[7:]
+    if clean_json.startswith("```"):
+        clean_json = clean_json[3:]
+    if clean_json.endswith("```"):
+        clean_json = clean_json[:-3]
+    return clean_json.strip()
+
+
+def is_unit_score(value: Any) -> bool:
+    """A real number in 0..1 (not a bool, a string, NaN or infinity). The range is checked before isfinite: an int
+    compares with a float exactly, while isfinite raises OverflowError on an int too large for a float."""
+    return (isinstance(value, (int, float)) and not isinstance(value, bool) and 0.0 <= value <= 1.0
+            and math.isfinite(value))
+
+
+def _eval_rubric_prompt(stage_name: str, rendered_prompt: str, agent_output: str,
+                        context_metadata: Optional[Dict[str, Any]]) -> str:
     context_section = ""
     if context_metadata:
         context_section = f"""
@@ -145,7 +238,7 @@ def evaluate_agent_execution(
 ```
 """
 
-    eval_rubric_prompt = f"""You are the StackVend Agent Quality Auditor.
+    return f"""You are the StackVend Agent Quality Auditor.
 Audit the following autonomous agent execution. The agent executed stage: '{stage_name}'.
 
 ### 1. RENDERED SYSTEM PROMPT & CONSTRAINTS GIVEN TO AGENT:
@@ -155,7 +248,7 @@ Audit the following autonomous agent execution. The agent executed stage: '{stag
 
 ### 2. ACTUAL AGENT OUTPUT:
 ```
-{agent_output[:8000]}
+{agent_output[:JUDGED_OUTPUT_CHARS]}
 ```{context_section}
 
 ### AUDIT INSTRUCTIONS & RUBRIC:
@@ -183,76 +276,102 @@ You MUST respond strictly with a single valid JSON object in this exact schema:
 Do not include any surrounding markdown fences or text outside the JSON object.
 """
 
-    raw_resp = _call_gemini_inference(eval_rubric_prompt, model_name)
-    if raw_resp:
-        try:
-            clean_json = raw_resp.strip()
-            if clean_json.startswith("```json"):
-                clean_json = clean_json[7:]
-            if clean_json.startswith("```"):
-                clean_json = clean_json[3:]
-            if clean_json.endswith("```"):
-                clean_json = clean_json[:-3]
-            clean_json = clean_json.strip()
 
-            parsed = json.loads(clean_json)
-            return {
-                "instruction_adherence_score": float(parsed.get("instruction_adherence_score", 1.0)),
-                "grounding_score": float(parsed.get("grounding_score", 1.0)),
-                "tool_efficiency_score": float(parsed.get("tool_efficiency_score", 1.0)),
-                "eval_judge_model": model_name,
-                "eval_summary": str(parsed.get("eval_summary", "Autonomous evaluation completed.")),
-                "constraint_violations": list(parsed.get("constraint_violations", [])),
-                "attributed_violations": list(parsed.get("attributed_violations", [])),
-                "evaluated_at": now_iso,
-            }
-        except Exception as parse_err:
-            logger.warning(f"Error parsing Gemini evaluation response: {parse_err}. Content was: {raw_resp[:200]}")
+def _parsed_answer(raw: str, stage: str, model: str) -> Any:
+    try:
+        return json.loads(_strip_json_fences(raw))
+    except (ValueError, RecursionError) as e:  # json.JSONDecodeError; RecursionError: a deeply nested answer
+        raise EvaluationUnavailable(EVAL_MODEL_UNAVAILABLE, stage, model,
+                                    f"the answer is not JSON ({type(e).__name__})") from e
 
-    # Deterministic Fallback: Rule-based heuristic scoring
-    violations = []
-    adherence = 1.0
-    grounding = 1.0
 
-    # Heuristic 1: Check for public IP if forbidden
-    if "no public ip" in rendered_prompt.lower() or "private only" in rendered_prompt.lower():
-        if "0.0.0.0/0" in agent_output or "allUsers" in agent_output:
-            violations.append("Exposed public ingress when private network required.")
-            adherence -= 0.3
+def _invalid(stage: str, model: str, cause: str) -> EvaluationUnavailable:
+    return EvaluationUnavailable(EVAL_MODEL_ANSWER_INVALID, stage, model, cause)
 
-    # Heuristic 2: Valid JSON/HCL check
-    if rendered_prompt.strip().endswith("JSON object"):
-        try:
-            json.loads(agent_output.strip())
-        except Exception:
-            violations.append("Output did not conform to valid JSON format.")
-            adherence -= 0.25
 
-    # Heuristic 3: Zero-Dockerfiles Mandate check
-    if "dockerfile" in agent_output.lower() and ("dockerfile" in rendered_prompt.lower() or "buildpack" in rendered_prompt.lower()):
-        violations.append("Forbidden Dockerfile created in violation of Zero-Dockerfiles Mandate.")
-        adherence -= 0.5
+def _string_list(value: Any, field: str, stage: str, model: str) -> List[str]:
+    """A list of strings (absent: empty); anything else is EVAL_MODEL_ANSWER_INVALID."""
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise _invalid(stage, model, f"{field} is not a list of strings")
+    return list(value)
 
-    attributed_viols = []
-    for v in violations:
-        is_docker = "Dockerfile" in v
-        attributed_viols.append({
-            "rule_or_directive": "Zero-Dockerfile Mandate" if is_docker else "Platform Constraint",
-            "violation_message": v,
-            "persona": "DEVOPS_ENGINEER" if is_docker else None,
-            "file_path": "Dockerfile" if is_docker else None,
-        })
 
+_ATTRIBUTED_KEYS = ("violation", "persona", "file_path", "severity")
+
+
+def _attributed_list(value: Any, stage: str, model: str) -> List[Dict[str, Optional[str]]]:
+    """The attributed violations as the model gave them (violation text required; persona, file path and severity
+    text or absent); anything else is EVAL_MODEL_ANSWER_INVALID."""
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(v, dict) for v in value):
+        raise _invalid(stage, model, "attributed_violations is not a list of objects")
+    out = []
+    for item in value:
+        entry = {k: item.get(k) for k in _ATTRIBUTED_KEYS}
+        if not isinstance(entry["violation"], str) or any(v is not None and not isinstance(v, str)
+                                                         for v in entry.values()):
+            raise _invalid(stage, model, "an attributed violation is not text")
+        out.append(entry)
+    return out
+
+
+def _checked_answer(parsed: Any, stage: str, model: str) -> Dict[str, Any]:
+    """The validated scores and texts of a parsed answer. Each score must be a real number in 0..1: there is no
+    default score, and a missing summary stays empty."""
+    if not isinstance(parsed, dict):
+        raise _invalid(stage, model, f"the answer is a JSON {type(parsed).__name__}, not an object")
+    bad = [f for f in SCORE_FIELDS if not is_unit_score(parsed.get(f))]
+    if bad:
+        raise _invalid(stage, model, "not a real number in 0..1: " + ", ".join(bad))
+    summary = parsed.get("eval_summary")
+    if summary is not None and not isinstance(summary, str):
+        raise _invalid(stage, model, "eval_summary is not text")
     return {
-        "instruction_adherence_score": max(0.0, adherence),
-        "grounding_score": max(0.0, grounding),
-        "tool_efficiency_score": 1.0,
-        "eval_judge_model": f"{model_name}-heuristic-fallback",
-        "eval_summary": "Evaluated via deterministic heuristic checks.",
-        "constraint_violations": violations,
-        "attributed_violations": attributed_viols,
-        "evaluated_at": now_iso,
+        **{f: float(parsed[f]) for f in SCORE_FIELDS},
+        "eval_summary": summary or "",
+        "constraint_violations": _string_list(parsed.get("constraint_violations"), "constraint_violations",
+                                              stage, model),
+        "attributed_violations": _attributed_list(parsed.get("attributed_violations"), stage, model),
     }
+
+
+def evaluate_agent_execution(
+    stage_name: str,
+    rendered_prompt: str,
+    agent_output: str,
+    context_metadata: Optional[Dict[str, Any]] = None,
+    db_client: Any = None,
+) -> Dict[str, Any]:
+    """
+    Evaluates an agent's output against its rendered system prompt with the evaluation model.
+    Returns a structured dictionary matching AgentEvalMetric. Raises EvaluationUnavailable when no model answers, the
+    answer was cut off or is not JSON (EVAL_MODEL_UNAVAILABLE, the cause names each client's typed cause, MAX_TOKENS
+    for a cut-off answer), or its scores are not real numbers in 0..1 (EVAL_MODEL_ANSWER_INVALID). There is no
+    heuristic score.
+    """
+    model_name = get_evaluation_model(db_client)
+    eval_rubric_prompt = _eval_rubric_prompt(stage_name, rendered_prompt, agent_output, context_metadata)
+    try:
+        raw_resp = _call_gemini_inference(eval_rubric_prompt, model_name)
+    except EvaluatorInferenceFailed as e:
+        raise EvaluationUnavailable(EVAL_MODEL_UNAVAILABLE, stage_name, model_name, e.cause) from e
+    checked = _checked_answer(_parsed_answer(raw_resp, stage_name, model_name), stage_name, model_name)
+    return {
+        **checked,
+        "eval_judge_model": model_name,
+        "evaluated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def _appended_result(base_prompt: str, directives: List[str], error_class: str, cause: str) -> StreamlineResult:
+    """The deterministic no-model result: the directives appended as a section, typed APPENDED_NO_MODEL."""
+    logger.warning(f"{error_class}: prompt streamliner had no usable model answer ({cause}); the directives were "
+                   "appended as a section")
+    appended = base_prompt.rstrip() + "\n\n### OPERATIONAL DIRECTIVES:\n" + "\n".join(f"- {d}" for d in directives)
+    return StreamlineResult(appended, STREAMLINE_APPENDED_SUMMARY, STREAMLINE_METHOD_APPENDED, error_class, cause)
 
 
 def streamline_agent_prompt(
@@ -260,10 +379,12 @@ def streamline_agent_prompt(
     base_prompt: str,
     directives: List[str],
     db_client: Any = None,
-) -> Tuple[str, str]:
+) -> StreamlineResult:
     """
-    Invokes Gemini to consolidate ad-hoc directives into a clean, unified system prompt.
-    Returns (streamlined_prompt_text, diff_summary).
+    Invokes the evaluation model to consolidate ad-hoc directives into a clean, unified system prompt.
+    Returns a StreamlineResult: method MODEL with the model's merged prompt, or APPENDED_NO_MODEL (the directives
+    appended as a section) when no model answered (STREAMLINE_MODEL_UNAVAILABLE) or its answer has no merged prompt
+    (STREAMLINE_MODEL_ANSWER_INVALID). Nothing is saved here.
     """
     model_name = get_evaluation_model(db_client)
 
@@ -292,26 +413,16 @@ Respond strictly with a JSON object in this format:
 }}
 """
 
-    raw_resp = _call_gemini_inference(prompt_refactor_query, model_name)
-    if raw_resp:
-        try:
-            clean_json = raw_resp.strip()
-            if clean_json.startswith("```json"):
-                clean_json = clean_json[7:]
-            if clean_json.startswith("```"):
-                clean_json = clean_json[3:]
-            if clean_json.endswith("```"):
-                clean_json = clean_json[:-3]
-            clean_json = clean_json.strip()
-
-            parsed = json.loads(clean_json)
-            return (
-                str(parsed.get("streamlined_prompt", base_prompt)),
-                str(parsed.get("diff_summary", "Consolidated active directives into core instructions.")),
-            )
-        except Exception as e:
-            logger.warning(f"Error parsing prompt streamliner response: {e}")
-
-    # Fallback: append directives cleanly
-    fallback_prompt = base_prompt.rstrip() + "\n\n### OPERATIONAL DIRECTIVES:\n" + "\n".join(f"- {d}" for d in directives)
-    return fallback_prompt, "Directives appended as operational section (fallback consolidation)."
+    try:
+        parsed = json.loads(_strip_json_fences(_call_gemini_inference(prompt_refactor_query, model_name)))
+    except EvaluatorInferenceFailed as e:
+        return _appended_result(base_prompt, directives, STREAMLINE_MODEL_UNAVAILABLE, e.cause)
+    except (ValueError, RecursionError) as e:  # json.JSONDecodeError; RecursionError: a deeply nested answer
+        return _appended_result(base_prompt, directives, STREAMLINE_MODEL_UNAVAILABLE,
+                                f"the answer is not JSON ({type(e).__name__})")
+    merged = parsed.get("streamlined_prompt") if isinstance(parsed, dict) else None
+    if not isinstance(merged, str) or not merged.strip():
+        return _appended_result(base_prompt, directives, STREAMLINE_MODEL_ANSWER_INVALID,
+                                "the answer has no streamlined_prompt text")
+    summary = parsed.get("diff_summary")
+    return StreamlineResult(merged, summary if isinstance(summary, str) else "", STREAMLINE_METHOD_MODEL)
