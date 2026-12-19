@@ -2,20 +2,25 @@
 Project Castor: Unit Tests for Agent Glass Pane & Continuous Evaluation Feedback Cockpit
 Verifies:
 1. Dynamic model resolution from Firestore platform_settings (default: gemini-4-neon, NEON-DEFAULT-PRIMARY)
-2. Gemini 3.7 Flash LLM-as-a-judge evaluation scoring and schema parsing
-3. Heuristic deterministic fallback evaluation when Gemini is unavailable
+2. Model-as-a-judge evaluation scoring and schema parsing
+3. No heuristic score: no model answer, or an invalid one, is a typed error
 4. Strict enforcement of 5-directive ceiling per agent role
 5. Prompt streamlining and directive consolidation
 6. API routes for inspection, evaluation, feedback, promotion, and directives
 """
 
 import hermetic_guard  # noqa: F401,E402  (must stay the first import: tests/hermetic_guard.py)
+from platform_settings_defaults import default_platform_settings  # noqa: F401,E402  (autouse)
 
 import json
+import logging
 import os
 import sys
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 # Ensure project root and control-center directory are in sys.path
 repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -104,7 +109,10 @@ except ImportError:
     BaseModel = MockBaseModel
     Field = mock_pydantic.Field
 
+from shared import settings as settings_mod
 from shared.agent_evaluator import (
+    EvaluationUnavailable,
+    EvaluatorInferenceFailed,
     evaluate_agent_execution,
     get_evaluation_model,
     streamline_agent_prompt,
@@ -127,48 +135,50 @@ class TestAgentEvaluator(unittest.TestCase):
     """Unit tests for evaluator logic and prompt management."""
 
     def test_dynamic_model_resolution_defaults(self):
-        """When platform settings has default or missing architect_model, resolve the default primary model."""
-        mock_db = MagicMock()
-        mock_doc = MagicMock()
-        mock_doc.exists = False
-        mock_db.collection.return_value.document.return_value.get.return_value = mock_doc
-
-        model_name = get_evaluation_model(mock_db)
+        """When platform settings has no stored document, resolve the default primary model."""
+        with patch.object(settings_mod, "_read_stored_document", return_value=None), \
+                patch.object(settings_mod, "_WARNED_MODEL_DEFAULTS", set()), \
+                patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GEMINI_MODEL", None)
+            settings_mod.invalidate_settings_cache()
+            model_name = get_evaluation_model(None)
         self.assertEqual(model_name, "gemini-4-neon")
 
     def test_dynamic_model_resolution_custom(self):
-        """Resolves customized model from platform settings in Firestore."""
-        mock_db = MagicMock()
-        mock_doc = MagicMock()
-        mock_doc.exists = True
-        mock_doc.to_dict.return_value = {
-            "models": {
-                "architect_model": "gemini-3.7-flash"
-            }
-        }
-        mock_db.collection.return_value.document.return_value.get.return_value = mock_doc
-
-        model_name = get_evaluation_model(mock_db)
+        """Resolves customized architect_model from platform settings via the cached settings reader."""
+        stored = {"version": 3, "models": {"architect_model": "gemini-3.7-flash"}}
+        with patch.object(settings_mod, "_read_stored_document", return_value=stored), \
+                patch.object(settings_mod, "_WARNED_MODEL_DEFAULTS", set()):
+            settings_mod.invalidate_settings_cache()
+            model_name = get_evaluation_model(None)
         self.assertEqual(model_name, "gemini-3.7-flash")
 
-    @patch("shared.agent_evaluator._call_gemini_inference", return_value=None)
-    def test_heuristic_fallback_eval_success(self, mock_gemini):
-        """When Gemini client is not initialized, fallback heuristics evaluate output."""
+    # the judge model is patched: these tests sort before the model-resolution tests that warm the settings cache
+    @patch("shared.agent_evaluator.get_evaluation_model", return_value="gemini-4-neon")
+    @patch("shared.agent_evaluator._call_gemini_inference")
+    def test_no_model_answer_is_a_typed_error_not_a_score(self, mock_gemini, _mock_model):
+        """When no client answers there is no heuristic score: EvaluationUnavailable(EVAL_MODEL_UNAVAILABLE) names
+        each client's typed cause."""
+        mock_gemini.side_effect = EvaluatorInferenceFailed(
+            "gemini-4-neon", ["google-genai: ValueError", "vertexai: PROJECT_ID_UNSET"])
         prompt = "System prompt for architect: private only VPC network."
         output = "resource \"google_compute_subnetwork\" \"private\" { ip_cidr_range = \"10.0.0.0/24\" }"
-        eval_result = evaluate_agent_execution("architect", prompt, output, db_client=None)
-        self.assertGreaterEqual(eval_result["instruction_adherence_score"], 0.8)
-        self.assertEqual(eval_result["grounding_score"], 1.0)
-        self.assertIn("heuristic-fallback", eval_result["eval_judge_model"])
+        with self.assertRaises(EvaluationUnavailable) as ctx:
+            evaluate_agent_execution("architect", prompt, output, db_client=None)
+        self.assertEqual(ctx.exception.code, "EVAL_MODEL_UNAVAILABLE")
+        self.assertIn("vertexai: PROJECT_ID_UNSET", ctx.exception.cause)
 
-    @patch("shared.agent_evaluator._call_gemini_inference", return_value=None)
-    def test_heuristic_fallback_eval_violations(self, mock_gemini):
-        """When output violates constraints (e.g. 0.0.0.0/0 on private only), fallback deducts adherence."""
-        prompt = "System prompt: private only, no public ip allowed."
-        output = "resource \"google_compute_firewall\" \"allow_all\" { source_ranges = [\"0.0.0.0/0\"] }"
-        eval_result = evaluate_agent_execution("architect", prompt, output, db_client=None)
-        self.assertLess(eval_result["instruction_adherence_score"], 0.8)
-        self.assertIn("Exposed public ingress", eval_result["constraint_violations"][0])
+    @patch("shared.agent_evaluator.get_evaluation_model", return_value="gemini-4-neon")
+    @patch("shared.agent_evaluator._call_gemini_inference")
+    def test_answer_without_valid_scores_is_a_typed_error(self, mock_gemini, _mock_model):
+        """An answer whose scores are missing or not real numbers in 0..1 is EVAL_MODEL_ANSWER_INVALID (no default
+        score is filled in)."""
+        for answer in ({"eval_summary": "fine"}, {"instruction_adherence_score": 95, "grounding_score": 1.0,
+                                                  "tool_efficiency_score": 1.0}):
+            mock_gemini.return_value = json.dumps(answer)
+            with self.assertRaises(EvaluationUnavailable) as ctx:
+                evaluate_agent_execution("architect", "p", "o", db_client=None)
+            self.assertEqual(ctx.exception.code, "EVAL_MODEL_ANSWER_INVALID")
 
     @patch("shared.agent_evaluator._call_gemini_inference")
     def test_evaluate_agent_execution_with_gemini(self, mock_gemini):
@@ -194,6 +204,7 @@ class TestAgentEvaluator(unittest.TestCase):
         self.assertEqual(res["instruction_adherence_score"], 0.98)
         self.assertEqual(res["grounding_score"], 1.0)
         self.assertEqual(res["eval_judge_model"], "gemini-4-neon")
+        self.assertTrue(res["evaluated_at"])
         self.assertIn("Exemplary", res["eval_summary"])
 
     def test_directive_ceiling_enforcement_in_settings(self):
@@ -211,7 +222,7 @@ class TestAgentEvaluator(unittest.TestCase):
             "diff_summary": "Consolidated 2 ad-hoc directives into the core system instructions."
         })
 
-        streamlined_prompt, diff_summary = streamline_agent_prompt(
+        result = streamline_agent_prompt(
             agent_role="ARCHITECT_AGENT",
             base_prompt="System instructions for architect agent.",
             directives=[
@@ -221,8 +232,10 @@ class TestAgentEvaluator(unittest.TestCase):
             db_client=None
         )
 
-        self.assertIn("Consolidated", streamlined_prompt)
-        self.assertIn("Consolidated 2 ad-hoc directives", diff_summary)
+        self.assertEqual(result.method, "MODEL")
+        self.assertIsNone(result.error_class)
+        self.assertIn("Consolidated", result.streamlined_prompt)
+        self.assertIn("Consolidated 2 ad-hoc directives", result.diff_summary)
 
 
 class TestAgentEvalsAPIRoutes(unittest.TestCase):
@@ -233,8 +246,9 @@ class TestAgentEvalsAPIRoutes(unittest.TestCase):
         self.mock_db = MagicMock()
         evals_module.db = self.mock_db
 
-    def test_get_stage_eval_fallback_when_trace_exists_in_parent(self):
-        """When subcollection document is absent, synthesizes from parent execution."""
+    def test_get_stage_eval_without_a_stage_record_is_nothing_recorded(self):
+        """When the stage record is absent and the run exists, the answer says nothing is recorded: no prompt, output
+        or evaluation is synthesized from the run."""
         mock_subdoc = MagicMock()
         mock_subdoc.exists = False
 
@@ -254,11 +268,19 @@ class TestAgentEvalsAPIRoutes(unittest.TestCase):
         trace_record = self.evals_mod.get_stage_execution_eval("trace-100", "architect")
         self.assertEqual(trace_record.trace_id, "trace-100")
         self.assertEqual(trace_record.stage_name, "architect")
-        self.assertIn("unrecorded historical execution", trace_record.rendered_prompt)
+        self.assertEqual(trace_record.status, "NOTHING_RECORDED")
+        self.assertEqual(trace_record.rendered_prompt, "")
+        self.assertEqual(trace_record.agent_output, "")
+        self.assertIsNone(trace_record.eval_metric)
+        self.assertIsNone(trace_record.created_at)
 
     def test_submit_stage_feedback(self):
-        """Submitting feedback updates the stage trace document and global feedback collection."""
+        """A review by the signed-in user updates the recorded stage document and the review log, naming the
+        sub-agent and the role it counts for."""
         mock_subdoc_ref = MagicMock()
+        mock_subdoc_ref.get.return_value = MagicMock(exists=True, to_dict=lambda: {
+            "stage_name": "architect", "rendered_prompt": "You are the lead architect.",
+            "agent_output": "{\"steps\": []}", "created_at": "2026-09-16T12:00:00Z"})
         self.mock_db.collection.return_value.document.return_value.collection.return_value.document.return_value = mock_subdoc_ref
 
         req_payload = self.evals_mod.SubmitFeedbackRequest(
@@ -271,12 +293,25 @@ class TestAgentEvalsAPIRoutes(unittest.TestCase):
             trace_id="trace-101",
             stage_name="architect",
             payload=req_payload,
-            request=None
+            subagent="lead",
+            request=SimpleNamespace(state=SimpleNamespace(user_email="operator@example.com")),
         )
 
         self.assertEqual(record.rating, self.evals_mod.FeedbackRating.THUMBS_UP)
         self.assertEqual(record.trace_id, "trace-101")
+        self.assertEqual(record.reviewer_email, "operator@example.com")
+        self.assertEqual((record.subagent, record.role_key), ("lead", "architect"))
         mock_subdoc_ref.set.assert_called()
+        self.mock_db.collection.return_value.document.return_value.set.assert_called()
+
+    def test_submit_stage_feedback_without_a_signed_in_user_is_refused(self):
+        """No literal reviewer: a review without a signed-in user is a typed 500 and nothing is written."""
+        req_payload = self.evals_mod.SubmitFeedbackRequest(rating=self.evals_mod.FeedbackRating.THUMBS_UP)
+        with self.assertRaises(MockHTTPException) as ctx:
+            self.evals_mod.submit_stage_feedback("trace-101", "architect", req_payload, request=None)
+        self.assertEqual(ctx.exception.status_code, 500)
+        self.assertEqual(ctx.exception.detail["code"], "FEEDBACK_NO_IDENTITY")
+        self.mock_db.collection.return_value.document.return_value.set.assert_not_called()
 
     def test_add_directive_enforces_5_ceiling(self):
         """Enforces maximum of 5 active directives per agent role."""
@@ -299,7 +334,8 @@ class TestAgentEvalsAPIRoutes(unittest.TestCase):
         self.assertIn("already has 5 active directives", str(ctx.exception))
 
     def test_get_agent_details_success(self):
-        """Retrieves comprehensive agent details for a valid agent role."""
+        """Retrieves the configuration of a valid agent; with no logged evaluations or reviews every figure is None
+        (no data yet), never a made-up value."""
         mock_settings_doc = MagicMock()
         mock_settings_doc.exists = True
         mock_settings_doc.to_dict.return_value = {
@@ -311,19 +347,6 @@ class TestAgentEvalsAPIRoutes(unittest.TestCase):
         }
         self.mock_db.collection.return_value.document.return_value.get.return_value = mock_settings_doc
 
-        # Mock builds query for evaluations
-        mock_build_doc = MagicMock()
-        mock_build_doc.to_dict.return_value = {
-            "evaluations": {
-                "architect": {
-                    "adherence_score": 92.0,
-                    "grounding_score": 88.0,
-                    "approval_rate": 95.0
-                }
-            }
-        }
-        self.mock_db.collection.return_value.order_by.return_value.limit.return_value.stream.return_value = [mock_build_doc]
-
         details = self.evals_mod.get_agent_details("architect", None)
 
         self.assertEqual(details.agent_id, "architect")
@@ -331,8 +354,14 @@ class TestAgentEvalsAPIRoutes(unittest.TestCase):
         self.assertIn("Lead Cloud Architect Agent", details.base_prompt)
         self.assertTrue(len(details.attached_skills) > 0)
         self.assertIn("Enforce VPC-SC on all storage buckets", details.directives)
-        self.assertGreaterEqual(details.total_builds_evaluated, 1)
-        self.assertGreaterEqual(details.average_adherence, 0.0)
+        self.assertEqual(details.total_builds_evaluated, 0)
+        self.assertIsNone(details.average_adherence)
+        self.assertIsNone(details.average_grounding)
+        self.assertIsNone(details.approval_rate)
+        self.assertIsNone(details.metrics_status)
+        self.assertEqual(details.evaluation_status, "EVALUABLE")
+        self.assertTrue(details.directives_applied)
+        self.assertEqual(details.active_model, settings_mod.get_model_cascade_for_agent("architect")[0])
 
     def test_get_agent_details_not_found(self):
         """Returns 404 for unknown agent role."""
@@ -341,87 +370,194 @@ class TestAgentEvalsAPIRoutes(unittest.TestCase):
         self.assertIn("404", str(ctx.exception))
 
     def test_get_agent_audit_exceptions_developer(self):
-        """Returns exceptions for Developer Agent with adherence and grounding scores < 1.0."""
+        """Without logged evaluations there are no exceptions and no averages (the invented examples are gone)."""
         audit_data = self.evals_mod.get_agent_audit_exceptions("developer", None)
 
         self.assertEqual(audit_data.agent_id, "developer")
         self.assertEqual(audit_data.agent_role, "DEVELOPER_AGENT")
-        self.assertLess(audit_data.average_adherence, 1.0)
-        self.assertLess(audit_data.average_grounding, 1.0)
-        self.assertGreaterEqual(len(audit_data.adherence_exceptions), 1)
-        self.assertGreaterEqual(len(audit_data.grounding_exceptions), 1)
-        self.assertGreaterEqual(audit_data.hallucinations_detected_count, 1)
-
-        exc = audit_data.adherence_exceptions[0]
-        self.assertEqual(exc.category, "INSTRUCTION_OMISSION")
-        self.assertIn("probe", (exc.rule_or_directive or "").lower())
-        self.assertIn("probe", exc.deduction_reason.lower())
-
-        grd_exc = audit_data.grounding_exceptions[0]
-        self.assertEqual(grd_exc.category, "TERRAFORM_SCHEMA_HALLUCINATION")
-        self.assertIn("auto_heal_policy", grd_exc.deduction_reason)
+        self.assertIsNone(audit_data.average_adherence)
+        self.assertIsNone(audit_data.average_grounding)
+        self.assertEqual(audit_data.total_builds_evaluated, 0)
+        self.assertEqual(audit_data.adherence_exceptions, [])
+        self.assertEqual(audit_data.grounding_exceptions, [])
+        self.assertEqual(audit_data.hallucinations_detected_count, 0)
+        self.assertNotIn("customer-portal", audit_data.model_dump_json())
 
     def test_get_agent_audit_exceptions_clean_compliance(self):
-        """Returns zero exceptions for Compliance Agent with 100% adherence and grounding."""
+        """Compliance records no output that Evaluate scores: no figures, no exceptions."""
         audit_data = self.evals_mod.get_agent_audit_exceptions("compliance", 10, None)
 
         self.assertEqual(audit_data.agent_id, "compliance")
         self.assertEqual(audit_data.agent_role, "COMPLIANCE_AGENT")
-        self.assertEqual(audit_data.average_adherence, 1.0)
-        self.assertEqual(audit_data.average_grounding, 1.0)
+        self.assertEqual(audit_data.evaluation_status, "NO_RECORDED_OUTPUT")
+        self.assertIsNone(audit_data.average_adherence)
+        self.assertIsNone(audit_data.average_grounding)
         self.assertEqual(len(audit_data.adherence_exceptions), 0)
         self.assertEqual(len(audit_data.grounding_exceptions), 0)
         self.assertEqual(audit_data.hallucinations_detected_count, 0)
 
     def test_get_agent_details_window_and_trends(self):
-        """Validates that rolling window adjustments update evaluated counts and trends."""
-        # Test window = 5 for Developer (shows recent improvement)
+        """The window is the newest N evaluations; without records there is no trend and no figure."""
         details_5 = self.evals_mod.get_agent_details("developer", window=5, request=None)
         self.assertEqual(details_5.selected_window, 5)
-        self.assertEqual(details_5.total_builds_evaluated, 5)
-        self.assertEqual(details_5.average_adherence, 1.0)
-        self.assertEqual(details_5.approval_rate, 100.0)
-        self.assertIn("+7%", details_5.adherence_trend)
+        self.assertEqual(details_5.window_label, "Last 5 evaluations")
+        self.assertEqual(details_5.total_builds_evaluated, 0)
+        self.assertIsNone(details_5.average_adherence)
+        self.assertIsNone(details_5.approval_rate)
+        self.assertEqual(details_5.adherence_trend, "not enough data")
+        self.assertIsNone(details_5.adherence_trend_direction)
 
-        # Test window = 0 (Lifetime)
         details_all = self.evals_mod.get_agent_details("developer", window=0, request=None)
         self.assertEqual(details_all.selected_window, 0)
-        self.assertEqual(details_all.average_adherence, 0.93)
-        self.assertEqual(details_all.approval_rate, 92.0)
-        self.assertIn("Baseline", details_all.adherence_trend)
-
+        self.assertEqual(details_all.window_label, "All (newest 1,000)")
+        self.assertIsNone(details_all.average_adherence)
+        self.assertIsNone(details_all.adherence_trend)
 
     def test_get_glass_pane_overview_window_filtering(self):
-        """Validates that get_glass_pane_overview responds to window parameter."""
-        # Window = 5 (recent clean builds, 100% adherence, 100% grounding, 100% HITL approval)
-        overview_5 = self.evals_mod.get_glass_pane_overview(window=5, request=None)
-        self.assertEqual(overview_5.platform_adherence_avg, 1.0)
-        self.assertEqual(overview_5.platform_grounding_avg, 1.0)
-        self.assertEqual(overview_5.approval_rate_pct, 100.0)
-        for ag in overview_5.agents:
-            self.assertEqual(ag.total_evals, 5)
-            self.assertEqual(ag.average_adherence, 1.0)
-            self.assertEqual(ag.approval_rate, 100.0)
-            self.assertIsNone(ag.flakiest_directive)
+        """Every roster row is listed with its roster key; with no records every figure is None for every window."""
+        for window in (5, 10, 25, 0):
+            overview = self.evals_mod.get_glass_pane_overview(window=window, request=None)
+            self.assertIsNone(overview.platform_adherence_avg)
+            self.assertIsNone(overview.platform_grounding_avg)
+            self.assertIsNone(overview.approval_rate_pct)
+            self.assertEqual(overview.total_reviews, 0)
+            self.assertEqual(overview.log_since, "0.9.1-preview.9")
+            self.assertEqual(len(overview.agents), 15)
+            for ag in overview.agents:
+                self.assertEqual(ag.total_evals, 0)
+                self.assertIsNone(ag.average_adherence)
+                self.assertIsNone(ag.approval_rate)
+                self.assertIsNone(ag.flakiest_directive)
+                self.assertIn(ag.agent_id, self.evals_mod.AGENT_ROSTER_REGISTRY)
 
-        # Window = 10 (default 10 builds)
-        overview_10 = self.evals_mod.get_glass_pane_overview(window=10, request=None)
-        self.assertEqual(overview_10.platform_adherence_avg, 0.97)
-        self.assertEqual(overview_10.approval_rate_pct, 98.0)
-        dev_10 = next(ag for ag in overview_10.agents if ag.agent_role == "DEVELOPER_AGENT")
-        self.assertEqual(dev_10.total_evals, 10)
-        self.assertEqual(dev_10.average_adherence, 0.95)
-        self.assertEqual(dev_10.approval_rate, 95.0)
-        self.assertEqual(dev_10.flakiest_directive, "Cloud Run probe definition")
 
-        # Window = 0 (Lifetime)
-        overview_all = self.evals_mod.get_glass_pane_overview(window=0, request=None)
-        self.assertEqual(overview_all.platform_adherence_avg, 0.96)
-        self.assertEqual(overview_all.approval_rate_pct, 95.0)
-        dev_all = next(ag for ag in overview_all.agents if ag.agent_role == "DEVELOPER_AGENT")
-        self.assertEqual(dev_all.total_evals, 14)
-        self.assertEqual(dev_all.average_adherence, 0.93)
-        self.assertEqual(dev_all.approval_rate, 92.0)
+def _reset_settings_reader(monkeypatch, reader):
+    monkeypatch.setattr(settings_mod, "_read_stored_document", reader)
+    monkeypatch.setattr(settings_mod, "_SETTINGS_CACHE", None)
+    monkeypatch.setattr(settings_mod, "_LAST_FETCH_TIME", 0.0)
+    monkeypatch.setattr(settings_mod, "_LAST_FAILURE", None)
+    monkeypatch.setattr(settings_mod, "_LAST_FAILURE_TIME", 0.0)
+    monkeypatch.setattr(settings_mod, "_WARNED_MODEL_DEFAULTS", set())
+
+
+def test_unknown_stored_architect_model_uses_gemini_model_else_default(monkeypatch, caplog):
+    def _reader(project_id=None):
+        return {"version": 3, "models": {"architect_model": "acme-unknown-model"}}
+
+    _reset_settings_reader(monkeypatch, _reader)
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.7-flash")
+    with caplog.at_level(logging.ERROR):
+        assert get_evaluation_model() == "gemini-3.7-flash"
+    assert any(r.levelname == "ERROR" and "UNSUPPORTED_MODEL_CONFIG" in r.getMessage() for r in caplog.records)
+
+    _reset_settings_reader(monkeypatch, _reader)
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    caplog.clear()
+    with caplog.at_level(logging.ERROR):
+        assert get_evaluation_model() == settings_mod.DEFAULT_PRIMARY_MODEL
+    assert any(r.levelname == "ERROR" and "UNSUPPORTED_MODEL_CONFIG" in r.getMessage() for r in caplog.records)
+
+
+def test_empty_stored_architect_model_uses_gemini_model_else_default(monkeypatch):
+    def _reader(project_id=None):
+        return {"version": 3, "models": {"architect_model": ""}}
+
+    _reset_settings_reader(monkeypatch, _reader)
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.7-flash")
+    assert get_evaluation_model() == "gemini-3.7-flash"
+
+    _reset_settings_reader(monkeypatch, _reader)
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    got = get_evaluation_model()
+    assert got == settings_mod.DEFAULT_PRIMARY_MODEL and got != ""
+
+
+def test_only_developer_model_stored_follows_architect_rule(monkeypatch):
+    _reset_settings_reader(
+        monkeypatch,
+        lambda project_id=None: {"version": 3, "models": {"developer_model": "gemini-3.8-flash"}},
+    )
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.7-flash")
+    assert get_evaluation_model() == settings_mod.DEFAULT_PRIMARY_MODEL
+    assert get_evaluation_model() == settings_mod.get_model_cascade_for_agent("architect")[0]
+
+    # A passed db_client whose stored document holds only developer_model no longer picks the model (the old
+    # architect_model-or-developer_model read of db_client is gone; this line fails on the old code).
+    class _DeveloperOnlyDB:
+        def collection(self, name):
+            return self
+
+        def document(self, name):
+            return self
+
+        def get(self):
+            stored = {"version": 3, "models": {"developer_model": "gemini-3.8-flash"}}
+            return MagicMock(exists=True, to_dict=lambda: stored)
+
+    got = get_evaluation_model(_DeveloperOnlyDB())
+    assert got == settings_mod.get_model_cascade_for_agent("architect")[0]
+    assert got != "gemini-3.8-flash"
+
+
+def test_read_failure_with_last_good_copy_uses_cached_architect_model(monkeypatch, caplog):
+    _reset_settings_reader(
+        monkeypatch,
+        lambda project_id=None: {"version": 3, "models": {"architect_model": "gemini-3.8-flash"}},
+    )
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.7-flash")
+    assert get_evaluation_model() == "gemini-3.8-flash"
+
+    def boom(project_id=None):
+        raise settings_mod.PlatformSettingsReadError("could not read system_config/platform_settings: down")
+
+    monkeypatch.setattr(settings_mod, "_read_stored_document", boom)
+    monkeypatch.setattr(settings_mod, "_LAST_FETCH_TIME", 0.0)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert get_evaluation_model() == "gemini-3.8-flash"
+    assert any(r.levelname == "ERROR" and settings_mod.PlatformSettingsReadError.code in r.getMessage() for r in caplog.records)
+    assert not any(r.levelname == "WARNING" for r in caplog.records)
+
+
+def test_read_failure_with_no_cached_copy_uses_gemini_model_else_default(monkeypatch, caplog):
+    def boom(project_id=None):
+        raise settings_mod.PlatformSettingsReadError("could not read system_config/platform_settings: down")
+
+    _reset_settings_reader(monkeypatch, boom)
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.7-flash")
+    with caplog.at_level(logging.WARNING):
+        assert get_evaluation_model() == "gemini-3.7-flash"
+    assert any(r.levelname == "ERROR" and settings_mod.PlatformSettingsReadError.code in r.getMessage() for r in caplog.records)
+    assert any(r.levelname == "WARNING" and "PLATFORM_SETTINGS_UNAVAILABLE" in r.getMessage() for r in caplog.records)
+
+    _reset_settings_reader(monkeypatch, boom)
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert get_evaluation_model() == settings_mod.DEFAULT_PRIMARY_MODEL
+    assert any(r.levelname == "ERROR" and settings_mod.PlatformSettingsReadError.code in r.getMessage() for r in caplog.records)
+    assert any(r.levelname == "WARNING" and "PLATFORM_SETTINGS_UNAVAILABLE" in r.getMessage() for r in caplog.records)
+
+
+def test_get_evaluation_model_does_not_read_db_client(monkeypatch):
+    class _RaisingDB:
+        def __getattr__(self, name):
+            raise AssertionError(f"db_client.{name} must not be accessed")
+
+    _reset_settings_reader(
+        monkeypatch,
+        lambda project_id=None: {"version": 3, "models": {"architect_model": "gemini-3.8-flash"}},
+    )
+    assert get_evaluation_model(_RaisingDB()) == "gemini-3.8-flash"
+
+
+def test_valid_stored_architect_model_matches_architect_cascade_head(monkeypatch):
+    _reset_settings_reader(
+        monkeypatch,
+        lambda project_id=None: {"version": 3, "models": {"architect_model": "gemini-3.8-flash"}},
+    )
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.7-flash")
+    assert get_evaluation_model() == settings_mod.get_model_cascade_for_agent("architect")[0] == "gemini-3.8-flash"
 
 
 if __name__ == "__main__":

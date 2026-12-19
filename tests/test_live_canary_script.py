@@ -21,15 +21,21 @@ managed-folder ancestry, permission denied exit 5, unlisted exit 4); curl flags 
 `aud` differs is not sent; the token only in X-Serverless-Authorization, never `Authorization` to a workload; the IAM
 gates and ACCESS_RECORD_MISMATCH; HEALTH_NOT_PROBED_NO_ACCESS_RECORD; stripped, one-line printing (a body cannot
 forge a RESULT line).
+FD-281 (--push-checks / --expect-push, opt-in): every verdict from the committed live fixture
+(tests/fixtures/fd281_push), the host set from every confirmed service (both run.app forms), look-alike endpoints
+counted and never contacted, refused names, permission and unavailable reads (exit 5, never a verdict), paging, the
+re-read, the window, exit 7 and the precedence 4 > 5 > 7 > 6 > 0, the wrapper flags; the default run makes no push read.
 """
 import hermetic_guard  # noqa: F401,E402  (must stay the first import: tests/hermetic_guard.py)
 
 import base64
+import copy
 import datetime
 import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1774,6 +1780,760 @@ class TestSpecExtraction(_Harness):
         r = self.run_follower("spec", path)
         self.assertEqual(r.returncode, 2)
         self.assertIn("no 'Workload Form Submission Prompt' block", r.stderr)
+
+
+# ------------------------------------------------------------------------------------ FD-281 push checks (opt-in)
+PUSH_FIXTURES = os.path.join(HERE, "fixtures", "fd281_push")
+FIXTURE_HOST = "ex01-p9b-abcdefghij-uc.a.run.app"          # the fixture's service host (live hash redacted)
+PRIMARY_HOST = "canary-svc-hash-uc.a.run.app"               # cloud_run_service(): canary-svc's `uri`
+URLS_HOST = SERVICE_URL.split("/")[2]                       # cloud_run_service(): canary-svc's `urls` (other form)
+OTHER_HOST = "other-svc-hash-uc.a.run.app"                  # cloud_run_service(): a secondary service, iapEnabled off
+SUB = "canary-wl-01-test-events-inbound-sub"
+SUBS_READ = f"pubsub.googleapis.com/v1/projects/{PID}/subscriptions?pageSize=100"
+SERIES_READ = f"monitoring.googleapis.com/v3/projects/{PID}/timeSeries?"
+IAP_PAIR_LINE = "remote_server_4xx/auth_required_401=2050"   # the fixture's exact labels and count
+
+
+def push_fixture(name):
+    with open(os.path.join(PUSH_FIXTURES, name), encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+_DEFAULT_NAME = object()
+
+
+def fixture_subscription(endpoint=None, name=_DEFAULT_NAME, sub_id=SUB):
+    """The fixture's subscription, moved to the test child (its endpoint host -> canary-svc's `uri` host)."""
+    sub = copy.deepcopy(push_fixture("ex01_p9b_subscriptions.json")["subscriptions"][0])
+    sub["name"] = f"projects/{PID}/subscriptions/{sub_id}" if name is _DEFAULT_NAME else name
+    sub["pushConfig"]["pushEndpoint"] = (endpoint if endpoint is not None else
+                                         sub["pushConfig"]["pushEndpoint"].replace(FIXTURE_HOST, PRIMARY_HOST))
+    return sub
+
+
+def fixture_series(sub_id=SUB, pairs=None, project=PID):
+    """The fixture's push_request_count answer moved to the test child; `pairs` [(class, code, count)] replace its
+    labels and count (default: the fixture's own, unchanged)."""
+    base = push_fixture("ex01_p9b_push_request_count.json")["timeSeries"][0]
+    own = (base["metric"]["labels"]["response_class"], base["metric"]["labels"]["response_code"],
+           base["points"][0]["value"]["int64Value"])
+    out = []
+    for cls, code, n in pairs or [own]:
+        ts = copy.deepcopy(base)
+        ts["resource"]["labels"] = {"subscription_id": sub_id, "project_id": project}
+        ts["metric"]["labels"] = {"response_class": cls, "response_code": code}
+        ts["points"][0]["value"] = {"int64Value": n}
+        out.append(ts)
+    return {"timeSeries": out}
+
+
+def push_routes(subs=None, series=None, mode="PRIVATE_IAP", health=None, extra=(), **confirm):
+    subs = subs if subs is not None else [200, {"subscriptions": [fixture_subscription()]}]
+    series = series if series is not None else [200, fixture_series()]
+    return (list(extra) + [(SERIES_READ, [series]), (SUBS_READ, [subs])]
+            + success_routes(health or [[302, "", SIGN_IN]], workload=workload_with_access(mode), **confirm))
+
+
+class TestPushFixture(unittest.TestCase):
+    def test_fixture_is_the_live_answer_redacted(self):
+        """The committed answer keeps Google's exact labels; project numbers and service-account emails are gone."""
+        series = push_fixture("ex01_p9b_push_request_count.json")
+        subs = push_fixture("ex01_p9b_subscriptions.json")
+        [ts] = series["timeSeries"]
+        self.assertEqual(ts["metric"]["type"], "pubsub.googleapis.com/subscription/push_request_count")
+        self.assertEqual(ts["metric"]["labels"], {"response_class": "remote_server_4xx",
+                                                  "response_code": "auth_required_401"})
+        self.assertEqual(ts["valueType"], "INT64")
+        self.assertIsInstance(ts["points"][0]["value"]["int64Value"], str)
+        [sub] = subs["subscriptions"]
+        self.assertEqual(sub["pushConfig"]["pushEndpoint"], f"https://{FIXTURE_HOST}/api/v1/tasks/process")
+        blob = json.dumps(series) + json.dumps(subs)
+        self.assertNotRegex(blob, r"[0-9]{10,}")                       # no project number
+        self.assertNotIn("sa-ex01-p9b@", blob)
+        self.assertIn("REDACTED", sub["pushConfig"]["oidcToken"]["serviceAccountEmail"])
+        self.assertEqual(sub["pushConfig"]["oidcToken"]["audience"], f"https://{FIXTURE_HOST}")
+        hosts = set(re.findall(r"[a-z0-9-]+\.a\.run\.app", blob))
+        self.assertEqual(hosts, {FIXTURE_HOST})                        # only the placeholder Cloud Run host
+
+
+class TestPushChecks(_Harness):
+    """FD-281: --push-checks / --expect-push through the wrapper (and the follower for the no-time-left cases)."""
+
+    def run_push(self, routes, *flags):
+        self.set_routes(routes)
+        open(self.log, "w").close()
+        return self.run_watch(*flags)
+
+    def run_push_follower(self, routes, *flags):
+        """The follower itself with --timeout-min 0.001: no time is left for the 5-minute re-read."""
+        self.set_routes(routes)
+        open(self.log, "w").close()
+        return self.run_follower("follow", "--project", PROJ, "--product-id", PID, "--poll-sec", "0",
+                                 "--timeout-min", "0.001", *flags)
+
+    def push_reads(self):
+        return [c for c in self.curl_calls() if "pubsub.googleapis.com" in c["url"]
+                or "monitoring.googleapis.com" in c["url"]]
+
+    def assert_push_contract(self, r):
+        """Read-only GETs with the token only to Google; nothing to a push endpoint; RESULT is the last line."""
+        self.assert_read_only()
+        self.assert_curl_contract()
+        self.assert_no_token_leak(r)
+        for c in self.push_reads():
+            self.assertNotIn("--data-binary", c["argv"])
+            self.assertTrue(c["auth"])
+        self.assertEqual([c["url"] for c in self.workload_calls()], [SERVICE_URL + "/health"] * len(
+            self.workload_calls()))                                    # only the health probe ever left Google
+        for c in self.curl_calls():
+            self.assertNotIn("/api/v1/tasks/process", c["url"])
+        self.assertTrue(r.stdout.rstrip("\n").splitlines()[-1].startswith("RESULT: "), r.stdout)
+
+    # ------------------------------------------------------------------------------------------- the verdicts
+    def test_iap_limit_from_the_fixture_exits_7_with_expect_push(self):
+        r = self.run_push(push_routes(), "--push-checks", "--expect-push")
+        self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
+        self.assertIn(f"canary-svc  subscription {SUB}: PUSH_REFUSED_IAP_LIMIT  {IAP_PAIR_LINE}", r.stdout)
+        self.assertIn("window ", r.stdout)
+        self.assertIn("(no completed_at on the run record: the last 60 minutes)", r.stdout)
+        [result] = self.result_lines(r.stdout)
+        self.assertTrue(result.startswith("RESULT: DEPLOYED, PUSH_REFUSED_IAP_LIMIT, health DEPLOYED, "
+                                          "HEALTH_NOT_PROBED_PRIVATE_IAP ("), result)
+        self.assertRegex(r.stdout, r"\n  push +PUSH_REFUSED_IAP_LIMIT\n")
+        self.assertEqual(len([c for c in self.push_reads() if SUBS_READ in c["url"]]), 1)
+        [series] = [c["url"] for c in self.push_reads() if SERIES_READ in c["url"]]
+        for part in ("filter=metric.type%3D%22pubsub.googleapis.com%2Fsubscription%2Fpush_request_count%22%20AND%20"
+                     "resource.type%3D%22pubsub_subscription%22", "aggregation.perSeriesAligner=ALIGN_DELTA",
+                     "aggregation.crossSeriesReducer=REDUCE_SUM",
+                     "aggregation.groupByFields=resource.label.project_id",
+                     "aggregation.groupByFields=resource.label.subscription_id",
+                     "aggregation.groupByFields=metric.label.response_class",
+                     "aggregation.groupByFields=metric.label.response_code", "aggregation.alignmentPeriod=3600s"):
+            self.assertIn(part, series)
+        self.assert_push_contract(r)
+
+    def test_iap_limit_without_expect_push_keeps_the_exit(self):
+        r = self.run_push(push_routes(), "--push-checks")
+        self.assertEqual(r.returncode, 6, r.stdout + r.stderr)
+        self.assertTrue(self.result_lines(r.stdout)[0].endswith(", PUSH_REFUSED_IAP_LIMIT"))
+        self.assert_push_contract(r)
+
+    def test_delivered(self):
+        series = fixture_series(pairs=[("ack", "success", "5"), ("remote_server_4xx", "auth_required_401", "3")])
+        r = self.run_push(push_routes(series=[200, series]), "--expect-push")
+        self.assertEqual(r.returncode, 6, r.stdout + r.stderr)          # health not probed (IAP) stays 6
+        self.assertIn(f"canary-svc  subscription {SUB}: PUSH_DELIVERED  ack/success=5, remote_server_4xx/auth_required_401=3",
+                      r.stdout)
+        self.assertTrue(self.result_lines(r.stdout)[0].endswith(", PUSH_DELIVERED"))
+        # a public app with a delivered push passes
+        r = self.run_push(push_routes(series=[200, series], mode="PUBLIC_APP", health=[[200, "ok"]]), "--expect-push")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("RESULT: PASS, PUSH_DELIVERED", r.stdout)
+        self.assert_push_contract(r)
+
+    def test_failing_exits_4_with_or_without_expect_push(self):
+        cases = ([("remote_server_5xx", "internal_server_error_500", "4")],
+                 [("brand_new_class", "whatever", "1")],                              # unknown class = non-ack
+                 [("remote_server_4xx", "auth_required_401", "7"), ("unreachable", "unreachable", "1")],
+                 [("remote_server_4xx", "forbidden_403", "2")])
+        for pairs in cases:
+            for flags in (("--push-checks",), ("--expect-push",)):
+                with self.subTest(pairs=pairs, flags=flags):
+                    r = self.run_push(push_routes(series=[200, fixture_series(pairs=pairs)]), *flags)
+                    self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+                    self.assertIn(f"subscription {SUB}: PUSH_FAILING  ", r.stdout)
+                    [result] = self.result_lines(r.stdout)
+                    self.assertTrue(result.startswith("RESULT: FAIL (PUSH_FAILING), health DEPLOYED, "
+                                                      "HEALTH_NOT_PROBED_PRIVATE_IAP"), result)
+                    self.assert_push_contract(r)
+
+    def test_iap_limit_needs_iap_enabled_on_the_matched_service(self):
+        """The fixture's 401 pair from a service whose iapEnabled is not true is the workload's own refusal."""
+        r = self.run_push(push_routes(mode="PUBLIC_APP", health=[[200, "ok"]],
+                                      listing=[200, cloud_run_service(iap=False)]), "--expect-push")
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn(f"canary-svc  subscription {SUB}: PUSH_FAILING  {IAP_PAIR_LINE}", r.stdout)
+        self.assertIn("RESULT: FAIL (PUSH_FAILING), health PASS", r.stdout)
+
+    def test_a_push_to_a_secondary_service_is_checked(self):
+        subs = {"subscriptions": [fixture_subscription(endpoint=f"https://{OTHER_HOST}/ingest")]}
+        r = self.run_push(push_routes(subs=[200, subs]), "--expect-push")
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)        # other-svc has iapEnabled false
+        self.assertIn(f"other-svc  subscription {SUB}: PUSH_FAILING  {IAP_PAIR_LINE}", r.stdout)
+        series = fixture_series(pairs=[("ack", "success", "9")])
+        r = self.run_push(push_routes(subs=[200, subs], series=[200, series]), "--expect-push")
+        self.assertEqual(r.returncode, 6, r.stdout + r.stderr)
+        self.assertIn(f"other-svc  subscription {SUB}: PUSH_DELIVERED  ack/success=9", r.stdout)
+        self.assert_push_contract(r)
+
+    def test_both_run_app_host_forms_match(self):
+        subs = {"subscriptions": [
+            fixture_subscription(endpoint=f"https://{PRIMARY_HOST}/a", sub_id="sub-uri-form"),
+            fixture_subscription(endpoint=f"https://{URLS_HOST}/b?x=1", sub_id="sub-urls-form"),
+            fixture_subscription(endpoint=f"https://{URLS_HOST.upper()}", sub_id="sub-upper-case")]}
+        series = {"timeSeries": [ts for sid in ("sub-uri-form", "sub-urls-form", "sub-upper-case")
+                                 for ts in fixture_series(sub_id=sid)["timeSeries"]]}
+        r = self.run_push(push_routes(subs=[200, subs], series=[200, series]), "--expect-push")
+        self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
+        for sid in ("sub-uri-form", "sub-urls-form", "sub-upper-case"):
+            self.assertIn(f"canary-svc  subscription {sid}: PUSH_REFUSED_IAP_LIMIT  {IAP_PAIR_LINE}", r.stdout)
+        self.assertNotIn("PUSH_ENDPOINT_OUTSIDE_WORKLOAD", r.stdout)
+        self.assert_push_contract(r)
+
+    def test_other_hosts_are_counted_never_checked_or_contacted(self):
+        endpoints = [f"https://{PRIMARY_HOST}.evil.test/x", f"https://{PRIMARY_HOST}./x", f"https://u@{PRIMARY_HOST}/x",
+                     f"https://@{PRIMARY_HOST}/x", f"https://{PRIMARY_HOST}:8443/x", f"https://{PRIMARY_HOST}:443/x",
+                     f"https://{PRIMARY_HOST}:/x", "https://another-proj-svc-abc-uc.a.run.app/x",
+                     f"http://{PRIMARY_HOST}/x", "https://[x/y", f"https://evil.test/{PRIMARY_HOST}",
+                     f"https://{PRIMARY_HOST}\n/x", f"https://x.{PRIMARY_HOST}/x", 42,
+                     "https://canary-svc-hash-u\u00e7.a.run.app/x", f"https://evil.test\\@{PRIMARY_HOST}/x"]
+        subs = [fixture_subscription(endpoint=e, sub_id=f"outside-{i:02d}") for i, e in enumerate(endpoints)]
+        subs.append(fixture_subscription(endpoint="https://evil.test/x", name="projects/x/subscriptions/%2F.."))
+        pull = fixture_subscription(sub_id="a-pull-sub")
+        pull["pushConfig"] = {}
+        subs.append(pull)
+        routes = push_routes(subs=[200, {"subscriptions": subs}])
+        r = self.run_push(routes, "--expect-push")
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn(f"PUSH_ENDPOINT_OUTSIDE_WORKLOAD: {len(endpoints) + 1}  (push subscriptions to a host that is "
+                      f"not a confirmed Cloud Run service of {PID} in us-central1; not checked, nothing sent)", r.stdout)
+        self.assertIn(f"PUSH_NOT_CHECKED  no push subscription in {PID} delivers to a Cloud Run service", r.stdout)
+        self.assertIn("RESULT: FAIL (PUSH_NOT_CHECKED), health DEPLOYED", r.stdout)
+        self.assertNotIn("outside-", r.stdout)                          # names are never printed
+        self.assertNotIn("evil.test", r.stdout)
+        self.assertFalse([c for c in self.push_reads() if SERIES_READ in c["url"]])   # nothing to measure
+        self.assert_push_contract(r)
+        r = self.run_push(routes, "--push-checks")                     # not a gate run: reported, exit unchanged
+        self.assertEqual(r.returncode, 6, r.stdout + r.stderr)
+        self.assertTrue(self.result_lines(r.stdout)[0].endswith(", PUSH_NOT_CHECKED"))
+
+    def test_a_matched_subscription_with_a_refused_name_exits_5(self):
+        for name in (f"projects/{PID}/subscriptions/a%2Fb", f"projects/other-proj-1/subscriptions/{SUB}",
+                     f"projects/{PID}/subscriptions/{SUB}\n", f"projects/{PID}/subscriptions/..",
+                     f"projects/{PID}/subscriptions/{SUB}/extra", f"projects/{PID}/subscriptions/1abc", 123, None):
+            with self.subTest(name=name):
+                subs = {"subscriptions": [fixture_subscription(name=name)]}
+                r = self.run_push(push_routes(subs=[200, subs]), "--expect-push")
+                self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+                self.assertIn("RECORD_VALUE_REFUSED: subscription name", r.stdout)
+                self.assertIn("RESULT: ERROR (push: RECORD_VALUE_REFUSED), health DEPLOYED", r.stdout)
+                self.assertNotIn("PUSH_NOT_CHECKED", r.stdout)
+                self.assertFalse([c for c in self.push_reads() if SERIES_READ in c["url"]])
+
+    # ------------------------------------------------------------------------------- reads that cannot decide
+    def test_permission_denied_exits_5_never_a_verdict(self):
+        denied = [403, {"error": {"code": 403}}]
+        for routes in (push_routes(subs=denied), push_routes(series=denied), push_routes(subs=[401, "x"])):
+            with self.subTest():
+                r = self.run_push(routes, "--expect-push")
+                self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+                self.assertIn("PERMISSION_DENIED: permission denied (the push check needs roles/pubsub.viewer and "
+                              "roles/monitoring.viewer in the child project, or roles/viewer; or the API is not enabled in the "
+                              "child project)", r.stdout)
+                self.assertIn("RESULT: ERROR (push: permission denied), health DEPLOYED", r.stdout)
+                self.assertRegex(r.stdout, r"\n  push +ERROR \(push: permission denied\)\n")
+                for verdict in ("PUSH_DELIVERED", "PUSH_REFUSED", "PUSH_FAILING", "PUSH_NO_TRAFFIC", "PUSH_NOT_CHECKED"):
+                    self.assertNotIn(verdict, r.stdout)
+                self.assert_push_contract(r)
+
+    def test_unavailable_reads_exit_5_never_a_verdict(self):
+        cases = (("subs", [0, ""], 3, "PUBSUB_API_UNAVAILABLE", "no answer"),
+                 ("subs", [503, "x"], 3, "PUBSUB_API_UNAVAILABLE", "503"),
+                 ("subs", [429, "x"], 3, "PUBSUB_API_UNAVAILABLE", "429"),
+                 ("subs", [404, {"error": {}}], 1, "PUBSUB_API_UNAVAILABLE", "404"),
+                 ("subs", [200, "not json"], 1, "PUBSUB_API_UNAVAILABLE", "200"),
+                 ("subs", [200, ["a", "list"]], 1, "PUBSUB_API_UNAVAILABLE", "200"),
+                 ("series", [0, ""], 3, "MONITORING_API_UNAVAILABLE", "no answer"),
+                 ("series", [500, "x"], 3, "MONITORING_API_UNAVAILABLE", "500"),
+                 ("series", [200, "not json"], 1, "MONITORING_API_UNAVAILABLE", "200"))
+        for which, answer, tries, cls, code in cases:
+            with self.subTest(which=which, answer=answer[:1]):
+                r = self.run_push(push_routes(**{which: answer}), "--expect-push")
+                self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+                self.assertIn(f"{cls}: ", r.stdout)
+                self.assertIn(f"(HTTP {code})", r.stdout)
+                self.assertIn(f"RESULT: ERROR (push: {cls}), health DEPLOYED", r.stdout)
+                read = SUBS_READ if which == "subs" else SERIES_READ
+                self.assertEqual(len([c for c in self.push_reads() if read in c["url"]]), tries)
+                self.assertNotIn("PUSH_NOT_CHECKED", r.stdout)
+                self.assertNotIn("PUSH_NO_TRAFFIC", r.stdout)
+
+    def test_a_count_that_is_not_a_non_negative_int64_is_unavailable(self):
+        for value in ("-3", True, "1.5", 2.0, "9" * 20, "", None, {"x": 1}):
+            with self.subTest(value=value):
+                series = fixture_series()
+                series["timeSeries"][0]["points"][0]["value"] = {"int64Value": value}
+                r = self.run_push(push_routes(series=[200, series]), "--expect-push")
+                self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+                self.assertIn("MONITORING_API_UNAVAILABLE: the pubsub.googleapis.com/subscription/push_request_count "
+                              "answer holds a count that is not a non-negative int64", r.stdout)
+
+    def test_every_page_is_read(self):
+        page1 = {"subscriptions": [fixture_subscription(endpoint="https://evil.test/x", sub_id="elsewhere")],
+                 "nextPageToken": "p/2"}
+        page2 = {"subscriptions": [fixture_subscription()]}
+        s_page1 = {"timeSeries": [], "nextPageToken": "s2"}
+        extra = [("pageToken=p%2F2", [[200, page2]]), ("pageToken=s2", [[200, fixture_series()]])]
+        r = self.run_push(push_routes(subs=[200, page1], series=[200, s_page1], extra=extra), "--expect-push")
+        self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
+        subs = [c["url"] for c in self.push_reads() if SUBS_READ in c["url"]]
+        self.assertEqual(len(subs), 2)
+        self.assertTrue(subs[1].endswith("&pageToken=p%2F2"))
+        series = [c["url"] for c in self.push_reads() if SERIES_READ in c["url"]]
+        self.assertEqual(len(series), 2)
+        self.assertTrue(series[1].endswith("&pageToken=s2"))
+        self.assertIn("PUSH_ENDPOINT_OUTSIDE_WORKLOAD: 1", r.stdout)
+        self.assert_push_contract(r)
+
+    def test_listings_longer_than_the_page_bound_are_unavailable(self):
+        for which, read, cls in (("subs", SUBS_READ, "PUBSUB_API_UNAVAILABLE"),
+                                 ("series", SERIES_READ, "MONITORING_API_UNAVAILABLE")):
+            with self.subTest(which=which):
+                endless = {"subscriptions": [fixture_subscription()], "timeSeries": [], "nextPageToken": "again"}
+                r = self.run_push(push_routes(**{which: [200, endless]}), "--expect-push")
+                self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+                self.assertIn(f"RESULT: ERROR (push: {cls})", r.stdout)
+                self.assertEqual(len([c for c in self.push_reads() if read in c["url"]]), 20)   # not retried
+
+    def test_a_page_token_that_is_not_printable_is_unavailable(self):
+        page1 = {"subscriptions": [], "nextPageToken": "p\n2"}
+        r = self.run_push(push_routes(subs=[200, page1]), "--expect-push")
+        self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+        self.assertIn("RESULT: ERROR (push: PUBSUB_API_UNAVAILABLE)", r.stdout)
+
+    def test_series_of_another_project_or_subscription_do_not_count(self):
+        series = {"timeSeries": fixture_series(project="other-proj-1", pairs=[("ack", "success", "5")])["timeSeries"]
+                  + fixture_series(sub_id="another-sub", pairs=[("ack", "success", "5")])["timeSeries"]}
+        r = self.run_push_follower(push_routes(series=[200, series]), "--expect-push")
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn(f"subscription {SUB}: PUSH_NO_TRAFFIC  no requests", r.stdout)
+
+    # ---------------------------------------------------------------------------------- no traffic, window
+    def test_no_traffic_without_time_left_for_the_re_read(self):
+        for series in ({"timeSeries": []}, fixture_series(pairs=[("remote_server_4xx", "auth_required_401", "0")])):
+            with self.subTest(series=len(series["timeSeries"])):
+                r = self.run_push_follower(push_routes(series=[200, series]), "--expect-push")
+                self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+                self.assertIn("no push request counted yet; no time left for the re-read (--timeout-min)", r.stdout)
+                self.assertIn(f"subscription {SUB}: PUSH_NO_TRAFFIC", r.stdout)
+                self.assertIn("RESULT: FAIL (PUSH_NO_TRAFFIC), health DEPLOYED", r.stdout)
+                self.assertEqual(len([c for c in self.push_reads() if SERIES_READ in c["url"]]), 1)
+                r = self.run_push_follower(push_routes(series=[200, series]), "--push-checks")
+                self.assertEqual(r.returncode, 6, r.stdout + r.stderr)     # not a gate run: exit unchanged
+                self.assertTrue(self.result_lines(r.stdout)[0].endswith(", PUSH_NO_TRAFFIC"))
+
+    def test_window_starts_one_minute_before_completed_at(self):
+        done = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=30)).replace(microsecond=0)
+        stages = dict(DONE, qa={"status": "SUCCESS"}, terraform={"status": "SUCCESS"})
+        run = run_doc("SUCCEEDED", "COMPLETE", stages, outputs={"service_url": SERVICE_URL},
+                      completed_at=done.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        r = self.run_push([("documents:runQuery", [[200, run]])] + push_routes(), "--expect-push")
+        self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
+        start = (done - datetime.timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.assertIn(f"window {start} .. now  (one minute before the run record's completed_at)", r.stdout)
+        [series] = [c["url"] for c in self.push_reads() if SERIES_READ in c["url"]]
+        self.assertRegex(series, r"aggregation\.alignmentPeriod=18[0-9]{2}s")
+        r = self.run_push([("documents:runQuery", [[200, run]])] + push_routes(), "--expect-push",
+                          "--push-window-min", "15")
+        self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
+        self.assertIn("(--push-window-min 15)", r.stdout)
+        [series] = [c["url"] for c in self.push_reads() if SERIES_READ in c["url"]]
+        self.assertIn("aggregation.alignmentPeriod=900s", series)
+
+    # -------------------------------------------------------------------------------- lines, rows, exits
+    def test_at_most_twenty_lines_then_a_count(self):
+        ids = [f"sub-{i:02d}" for i in range(23)]
+        subs = {"subscriptions": [fixture_subscription(sub_id=i) for i in ids]}
+        series = {"timeSeries": [ts for i in ids for ts in fixture_series(sub_id=i)["timeSeries"]]}
+        r = self.run_push(push_routes(subs=[200, subs], series=[200, series]), "--expect-push")
+        self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.count(": PUSH_REFUSED_IAP_LIMIT  remote_server_4xx"), 20)
+        self.assertRegex(r.stdout, r"Z  push +and 3 more\n")
+
+    def test_a_record_stage_named_push_cannot_fill_the_push_row(self):
+        stages = dict(DONE, push={"status": "PUSH_DELIVERED"}, qa={"status": "SUCCESS"})
+        run = run_doc("SUCCEEDED", "COMPLETE", stages, outputs={"service_url": SERVICE_URL})
+        r = self.run_push([("documents:runQuery", [[200, run]])] + push_routes(), "--expect-push")
+        self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
+        self.assertRegex(r.stdout, r"\n  stage:push +PUSH_DELIVERED\n")
+        self.assertRegex(r.stdout, r"\n  push +PUSH_REFUSED_IAP_LIMIT\n")
+
+    def test_a_push_result_never_lowers_a_worse_exit(self):
+        # health 4 (public app refused) + IAP limit 7 -> 4
+        r = self.run_push(push_routes(mode="PUBLIC_APP", health=[[403, "no"]]), "--expect-push")
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn("RESULT: FAIL (health probe), PUSH_REFUSED_IAP_LIMIT", r.stdout)
+        # health 4 + push error 5 -> 4
+        r = self.run_push(push_routes(mode="PUBLIC_APP", health=[[403, "no"]], subs=[403, "x"]), "--expect-push")
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn("RESULT: FAIL (health probe), ERROR (push: permission denied)", r.stdout)
+        # health 0 + IAP limit (service iapEnabled, public record) -> 7
+        r = self.run_push(push_routes(mode="PUBLIC_APP", health=[[200, "ok"]]), "--expect-push")
+        self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
+        self.assertIn("RESULT: DEPLOYED, PUSH_REFUSED_IAP_LIMIT, health PASS\n", r.stdout)
+
+    def test_the_default_run_makes_no_push_read(self):
+        r = self.run_push(push_routes())
+        self.assertEqual(r.returncode, 6, r.stdout + r.stderr)
+        self.assertFalse(self.push_reads())
+        self.assertNotIn("PUSH_", r.stdout)
+        self.assertNotRegex(r.stdout, r"\n  push ")
+        self.assertTrue(self.result_lines(r.stdout)[0].endswith(f": {SERVICE_URL}/health)"))
+
+    def test_nothing_runs_before_the_service_is_confirmed(self):
+        """The push reads come only after the ancestry and the complete listing: a child outside the folder or an
+        unlisted URL stops first, with no Pub/Sub or Monitoring read."""
+        for confirm in ({"anc": [200, ancestry(folder="999")]},
+                        {"listing": [200, {"services": [{"name": SVC_NAME, "uri": "https://x-1.a.run.app"}]}]},
+                        {"listing": [403, {"error": {}}]}):
+            with self.subTest(confirm=list(confirm)):
+                r = self.run_push(push_routes(**confirm), "--expect-push")
+                self.assertIn(r.returncode, (4, 5), r.stdout + r.stderr)
+                self.assertFalse(self.push_reads())
+
+    # ------------------------------------------------------------------------- review fixes (Fable 2026-12-17)
+    def test_a_series_without_its_project_or_subscription_label_is_unavailable(self):
+        """Finding 1: never skipped into PUSH_NO_TRAFFIC; the query asks for project_id."""
+        for drop in ("project_id", "subscription_id"):
+            for bad in (None, 7, "", "a\nb"):
+                with self.subTest(drop=drop, bad=bad):
+                    series = fixture_series()
+                    labels = series["timeSeries"][0]["resource"]["labels"]
+                    if bad is None:
+                        del labels[drop]
+                    else:
+                        labels[drop] = bad
+                    r = self.run_push_follower(push_routes(series=[200, series]), "--push-checks")
+                    self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+                    self.assertIn("MONITORING_API_UNAVAILABLE: the pubsub.googleapis.com/subscription/push_request_count"
+                                  " answer holds a series without a project or subscription label", r.stdout)
+                    self.assertIn("RESULT: ERROR (push: MONITORING_API_UNAVAILABLE), health DEPLOYED", r.stdout)
+                    for verdict in ("PUSH_DELIVERED", "PUSH_REFUSED", "PUSH_FAILING", "PUSH_NO_TRAFFIC"):
+                        self.assertNotIn(verdict, r.stdout)
+        series = fixture_series()
+        series["timeSeries"][0]["resource"] = "not a map"
+        r = self.run_push_follower(push_routes(series=[200, series]), "--push-checks")
+        self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+
+    def test_list_fields_of_another_shape_are_typed_errors_not_tracebacks(self):
+        """Finding 2: a `subscriptions`, `timeSeries` or `points` value that is not a list is *_API_UNAVAILABLE."""
+        cases = [("subs", [200, {"subscriptions": bad}], "PUBSUB_API_UNAVAILABLE") for bad in (5, "abc", {"a": 1}, True)]
+        cases += [("series", [200, {"timeSeries": bad}], "MONITORING_API_UNAVAILABLE") for bad in (5, "abc", {"a": 1})]
+        for bad in (5, "abc", {"a": 1}):
+            series = fixture_series()
+            series["timeSeries"][0]["points"] = bad
+            cases.append(("series", [200, series], "MONITORING_API_UNAVAILABLE"))
+        for which, answer, cls in cases:
+            with self.subTest(which=which, answer=answer[1]):
+                r = self.run_push(push_routes(**{which: answer}), "--push-checks")
+                self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+                self.assertNotIn("Traceback", r.stderr)
+                self.assertNotIn("internal error", r.stderr)
+                self.assertIn(f"RESULT: ERROR (push: {cls}), health DEPLOYED", r.stdout)
+                self.assertTrue(r.stdout.rstrip("\n").splitlines()[-1].startswith("RESULT: "))
+
+    def test_the_line_cap_never_hides_the_deciding_subscription(self):
+        """Finding 4: lines are worst first, so the failing one is printed even as the 23rd listed."""
+        ids = [f"sub-{i:02d}" for i in range(23)]
+        subs = {"subscriptions": [fixture_subscription(sub_id=i) for i in ids]}
+        series = {"timeSeries": [ts for i in ids[:-1] for ts in fixture_series(sub_id=i)["timeSeries"]]
+                  + fixture_series(sub_id=ids[-1], pairs=[("remote_server_5xx", "internal_server_error_500", "3")])[
+                      "timeSeries"]}
+        r = self.run_push(push_routes(subs=[200, subs], series=[200, series]), "--expect-push")
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn("canary-svc  subscription sub-22: PUSH_FAILING  remote_server_5xx/internal_server_error_500=3",
+                      r.stdout)
+        self.assertEqual(r.stdout.count(": PUSH_REFUSED_IAP_LIMIT  "), 19)
+        self.assertRegex(r.stdout, r"Z  push +and 3 more\n")
+        push_rows = [line for line in r.stdout.splitlines() if "  subscription sub-" in line]
+        self.assertIn("sub-22: PUSH_FAILING", push_rows[0])
+
+    def test_a_subscription_named_like_a_verdict_cannot_pass_for_one(self):
+        """Finding 5: the verdict follows `subscription <id>:`; an id is never in the verdict slot."""
+        subs = {"subscriptions": [fixture_subscription(sub_id="PUSH_DELIVERED")]}
+        series = fixture_series(sub_id="PUSH_DELIVERED", pairs=[("remote_server_5xx", "x", "1")])
+        r = self.run_push(push_routes(subs=[200, subs], series=[200, series]), "--push-checks")
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn("canary-svc  subscription PUSH_DELIVERED: PUSH_FAILING  remote_server_5xx/x=1", r.stdout)
+        self.assertIn("RESULT: FAIL (PUSH_FAILING)", r.stdout)
+
+    def test_label_pairs_on_a_line_are_capped(self):
+        """Finding 6: at most 8 pairs, then `and n more`."""
+        pairs = [("remote_server_4xx", f"code_{i:02d}", "1") for i in range(11)]
+        r = self.run_push(push_routes(series=[200, fixture_series(pairs=pairs)]), "--push-checks")
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        [line] = [x for x in r.stdout.splitlines() if f"subscription {SUB}:" in x]
+        self.assertEqual(line.count("remote_server_4xx/code_"), 8)
+        self.assertTrue(line.endswith("remote_server_4xx/code_07=1, and 3 more"), line)
+
+    def test_a_disabled_api_is_not_permission_denied(self):
+        """Finding 7: a 403 whose google.rpc.ErrorInfo reason is SERVICE_DISABLED is API_NOT_ENABLED (exit 5)."""
+        def disabled(reason="SERVICE_DISABLED", typ="type.googleapis.com/google.rpc.ErrorInfo"):
+            return [403, {"error": {"code": 403, "status": "PERMISSION_DENIED", "message": "API has not been used",
+                                    "details": [{"@type": typ, "reason": reason, "domain": "googleapis.com"}]}}]
+        for which, api in (("subs", "Pub/Sub"), ("series", "Cloud Monitoring")):
+            with self.subTest(which=which):
+                r = self.run_push(push_routes(**{which: disabled()}), "--expect-push")
+                self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+                self.assertIn(f"API_NOT_ENABLED: the {api} API is not enabled in {PID} (Google answered 403 "
+                              "SERVICE_DISABLED)", r.stdout)
+                self.assertIn("RESULT: ERROR (push: API_NOT_ENABLED), health DEPLOYED", r.stdout)
+                self.assertNotIn("roles/pubsub.viewer", r.stdout)
+        # another reason, another @type, or the word only in the message: permission denied
+        for answer in (disabled(reason="IAM_PERMISSION_DENIED"), disabled(typ="type.googleapis.com/other"),
+                       [403, {"error": {"code": 403, "message": "SERVICE_DISABLED"}}]):
+            with self.subTest(answer=answer):
+                r = self.run_push(push_routes(subs=answer), "--expect-push")
+                self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+                self.assertIn("RESULT: ERROR (push: permission denied)", r.stdout)
+
+    def test_more_exit_combinations_through_the_wrapper(self):
+        # health 6 + push error 5 -> 5
+        r = self.run_push(push_routes(subs=[403, "x"]), "--push-checks")
+        self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+        # health 5 (PRIVATE_IAM policy unreadable) + PUSH_FAILING -> 4
+        series = fixture_series(pairs=[("remote_server_5xx", "x", "1")])
+        r = self.run_push(push_routes(mode="PRIVATE_IAM", health=[[403, "no"]], iam=[403, {"error": {}}],
+                                      series=[200, series]), "--push-checks")
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn("RESULT: FAIL (PUSH_FAILING), health ERROR (permission denied)", r.stdout)
+
+    # ------------------------------------------------------------------------------------------ the wrapper
+    def test_wrapper_lists_and_passes_the_flags(self):
+        r = self.run_script("--help")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for flag in ("[--push-checks] [--expect-push] [--push-window-min N]", "--push-checks        opt-in",
+                     "--expect-push        gate runs", "roles/pubsub.viewer + roles/monitoring.viewer",
+                     "7 deployed, a documented limitation measured"):
+            self.assertIn(flag, r.stdout)
+        self.assertEqual(r.stdout.count("[--push-checks] [--expect-push] [--push-window-min N]"), 2)
+        r = self.run_push(push_routes(), "--push-checks", "--push-window-min", "0030")
+        self.assertEqual(r.returncode, 6, r.stdout + r.stderr)
+        self.assertIn("(--push-window-min 30)", r.stdout)
+
+    def test_wrapper_refuses_bad_push_flags_before_any_cloud_call(self):
+        for args in (("--push-window-min",), ("--push-window-min", "0"), ("--push-window-min", "abc"),
+                     ("--push-window-min", "10081"), ("--push-window-min", "-5"), ("--push-window-min", "123456"),
+                     ("--push-window-min", "30"), ("--push-checks=1",)):
+            with self.subTest(args=args):
+                open(self.log, "w").close()
+                r = self.run_script("--project", PROJ, "--watch-only", PID, *args)
+                self.assertEqual(r.returncode, 2, (args, r.stdout, r.stderr))
+                self.assertIn("Usage:", r.stderr)
+                self.assertEqual(self.calls(), [])
+
+    def test_follower_refuses_bad_push_window_itself(self):
+        for args in (("--push-window-min", "-1", "--push-checks"), ("--push-window-min", "10081", "--expect-push"),
+                     ("--push-window-min", "5")):
+            with self.subTest(args=args):
+                r = self.run_follower("follow", "--project", PROJ, "--product-id", PID, "--timeout-min", "0.001",
+                                      "--poll-sec", "0", *args)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("invalid --push-window-min", r.stderr)
+                self.assertFalse(self.curl_calls())
+
+
+class TestPushDecisionLogic(unittest.TestCase):
+    """FD-281 helpers, in process (no subprocess, no network)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.m = load_follower()
+
+    def test_new_hosts_and_exit_code(self):
+        m = self.m
+        self.assertEqual(m.GOOGLE_API_HOSTS, frozenset({
+            "firestore.googleapis.com", "workflowexecutions.googleapis.com", "run.googleapis.com",
+            "cloudbuild.googleapis.com", "logging.googleapis.com", "cloudresourcemanager.googleapis.com",
+            "pubsub.googleapis.com", "monitoring.googleapis.com"}))
+        self.assertEqual(m.EXIT_KNOWN_LIMITATION, 7)
+        self.assertNotIn(m.EXIT_KNOWN_LIMITATION, (m.EXIT_PASS, m.EXIT_FAILED, m.EXIT_USAGE, m.EXIT_TIMEOUT,
+                                                   m.EXIT_PROBE, m.EXIT_PREREQ, m.EXIT_NOT_PROBED))
+        self.assertEqual(m.stage_row("push"), "stage:push")
+        started = []
+        orig = m.subprocess.run
+
+        def fake_run(argv, **kw):
+            started.append(argv[-1])
+            return types.SimpleNamespace(stdout=b"{}\n\n200", returncode=0)
+        m.subprocess.run = fake_run
+        try:
+            for url in ("https://pubsub.googleapis.com/v1/projects/p/subscriptions",
+                        "https://monitoring.googleapis.com/v3/projects/p/timeSeries?filter=x"):
+                self.assertEqual(m.http_full(url, "tok")[0], 200)
+            for url in ("https://pubsub.googleapis.com.evil.test/v1", "https://u@monitoring.googleapis.com/v3",
+                        f"https://{PRIMARY_HOST}/api/v1/tasks/process"):
+                self.assertEqual(m.http_full(url, "tok"), (0, "", ""))
+        finally:
+            m.subprocess.run = orig
+        self.assertEqual(len(started), 2)
+
+    def test_exit_precedence_is_pinned(self):
+        m = self.m
+        order = [4, 5, 7, 6, 0]
+        self.assertEqual(list(m.EXIT_PRECEDENCE), order)
+        for i, worse in enumerate(order):
+            for better in order[i:]:
+                self.assertEqual(m.worse_exit(worse, better), worse)
+                self.assertEqual(m.worse_exit(better, worse), worse)
+        self.assertEqual(m.worse_exit(1, 4), 1)                         # a code outside the list is kept
+
+    def test_push_verdicts(self):
+        m = self.m
+        iap = ("remote_server_4xx", "auth_required_401")
+        for counts, iap_on, want in (
+                ({}, True, m.PUSH_NO_TRAFFIC),
+                ({iap: 0}, True, m.PUSH_NO_TRAFFIC),
+                ({iap: 3}, True, m.PUSH_REFUSED_IAP_LIMIT),
+                ({iap: 3}, False, m.PUSH_FAILING),
+                ({iap: 3}, None, m.PUSH_FAILING),
+                ({iap: 3, ("ack", "success"): 1}, True, m.PUSH_DELIVERED),
+                ({("ack", "success"): 0, iap: 2}, True, m.PUSH_REFUSED_IAP_LIMIT),
+                ({iap: 3, ("remote_server_4xx", "forbidden_403"): 1}, True, m.PUSH_FAILING),
+                ({("remote_server_4xx", "?"): 3}, True, m.PUSH_FAILING),
+                ({("?", "?"): 1}, True, m.PUSH_FAILING),
+                ({("ACK", "success"): 1}, True, m.PUSH_FAILING)):
+            with self.subTest(counts=counts, iap=iap_on):
+                self.assertEqual(m.push_verdict(counts, iap_on), want)
+
+    def test_push_exit_codes(self):
+        m = self.m
+        for verdict, plain, gate in ((m.PUSH_DELIVERED, 0, 0), (m.PUSH_REFUSED_IAP_LIMIT, 0, 7),
+                                     (m.PUSH_FAILING, 4, 4), (m.PUSH_NO_TRAFFIC, 0, 4), (m.PUSH_NOT_CHECKED, 0, 4)):
+            self.assertEqual(m.push_exit(verdict, False), plain, verdict)
+            self.assertEqual(m.push_exit(verdict, True), gate, verdict)
+
+    def test_combined_result(self):
+        m = self.m
+        self.assertEqual(m.combined_result("PASS", 0, "PUSH_DELIVERED", 0), "PASS, PUSH_DELIVERED")
+        self.assertEqual(m.combined_result("PASS", 0, "PUSH_FAILING", 4), "FAIL (PUSH_FAILING), health PASS")
+        self.assertEqual(m.combined_result("X", 6, "ERROR (push: Y)", 5), "ERROR (push: Y), health X")
+        self.assertEqual(m.combined_result("PASS", 0, "PUSH_REFUSED_IAP_LIMIT", 7),
+                         "DEPLOYED, PUSH_REFUSED_IAP_LIMIT, health PASS")
+        self.assertEqual(m.combined_result("DEPLOYED, H (r)", 6, "PUSH_REFUSED_IAP_LIMIT", 7),
+                         "DEPLOYED, PUSH_REFUSED_IAP_LIMIT, health DEPLOYED, H (r)")
+        self.assertEqual(m.combined_result("X", 5, "PUSH_REFUSED_IAP_LIMIT", 7), "X, PUSH_REFUSED_IAP_LIMIT")
+        self.assertEqual(m.combined_result("PASS", 0, "PUSH_REFUSED_IAP_LIMIT", 0), "PASS, PUSH_REFUSED_IAP_LIMIT")
+        for health_code in (0, 6):          # no RESULT that starts with PASS has a non-zero exit
+            for push, code in (("PUSH_FAILING", 4), ("ERROR (push: Y)", 5), ("PUSH_REFUSED_IAP_LIMIT", 7)):
+                text = m.combined_result("PASS", health_code, push, code)
+                self.assertFalse(text.startswith("PASS"), text)
+        self.assertEqual(m.combined_result("FAIL (health probe)", 4, "PUSH_FAILING", 4),
+                         "FAIL (health probe), PUSH_FAILING")
+
+    def test_https_host_and_the_host_set(self):
+        m = self.m
+        self.assertEqual(m.https_host(f"https://{PRIMARY_HOST}/x?y"), PRIMARY_HOST)
+        self.assertEqual(m.https_host(f"https://{PRIMARY_HOST.upper()}"), PRIMARY_HOST)
+        for bad in (f"https://u@{PRIMARY_HOST}", f"https://{PRIMARY_HOST}:443", f"https://{PRIMARY_HOST}:",
+                    f"http://{PRIMARY_HOST}", "https://[x", "https://", "", None, 5, f"https://{PRIMARY_HOST}\t/x",
+                    "https://[::1]/x"):
+            with self.subTest(bad=bad):
+                self.assertIsNone(m.https_host(bad))
+        self.assertEqual(m.https_host(f"https://{PRIMARY_HOST}./x"), PRIMARY_HOST + ".")   # never in the set
+        listing = cloud_run_service()["services"] + [
+            "not a dict", {"name": "n", "uri": "https://not-run-app.example.test", "urls": "not a list"},
+            {"name": "m", "uri": None, "urls": [f"https://{PRIMARY_HOST}.", 7, "https://ok-1.a.run.app"]}]
+        hosts = m.run_app_hosts(listing)
+        self.assertEqual(set(hosts), {PRIMARY_HOST, URLS_HOST, OTHER_HOST, "ok-1.a.run.app"})
+        self.assertEqual(hosts[URLS_HOST]["name"], SVC_NAME)
+        self.assertEqual(m.run_app_hosts(None), {})
+
+    def test_push_count(self):
+        m = self.m
+        for value, want in (("0", 0), ("2050", 2050), (7, 7), ("9223372036854775807", 2 ** 63 - 1)):
+            self.assertEqual(m.push_count(value), want)
+        for value in (True, False, -1, "-1", "1.5", 1.5, "", " 1", "1 ", "9" * 20, "9223372036854775808", 2 ** 63, None, {},
+                      "١"):
+            with self.subTest(value=value):
+                self.assertIsNone(m.push_count(value))
+
+    def test_error_info_reasons_and_pairs_text(self):
+        m = self.m
+        info = {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "SERVICE_DISABLED"}
+        self.assertEqual(m.error_info_reasons({"error": {"details": [info, {"reason": "X"}, "s", 3]}}),
+                         {"SERVICE_DISABLED"})
+        for data in (None, "x", [], {"error": "x"}, {"error": {"details": "x"}},
+                     {"error": {"details": [{"@type": info["@type"], "reason": 5}]}}):
+            self.assertEqual(m.error_info_reasons(data), set())
+        self.assertEqual(m.push_pairs_text({}), "no requests")
+        self.assertEqual(m.push_pairs_text({("b", "y"): 2, ("a", "x"): 1}), "a/x=1, b/y=2")
+        text = m.push_pairs_text({("c", str(i)): i for i in range(10)})
+        self.assertTrue(text.endswith(", and 2 more"), text)
+
+    def test_push_window_start(self):
+        m = self.m
+        now = datetime.datetime(2026, 12, 17, 19, 0, tzinfo=datetime.timezone.utc)
+        start, source = m.push_window_start("2026-12-17T18:30:00Z", 0, now)
+        self.assertEqual((start, source), (datetime.datetime(2026, 12, 17, 18, 29, tzinfo=datetime.timezone.utc),
+                                           "one minute before the run record's completed_at"))
+        start, source = m.push_window_start("2026-12-17T18:30:00Z", 15, now)
+        self.assertEqual((m.rfc3339(start), source), ("2026-12-17T18:45:00Z", "--push-window-min 15"))
+        for absent in (None, "", "not a time", 12345, "2026-12-17T19:30:00Z"):   # absent, unreadable, future
+            with self.subTest(absent=absent):
+                start, source = m.push_window_start(absent, 0, now)
+                self.assertEqual(m.rfc3339(start), "2026-12-17T18:00:00Z")
+                self.assertIn("the last 60 minutes", source)
+        start, source = m.push_window_start("2026-11-01T00:00:00Z", 0, now)
+        self.assertEqual(m.rfc3339(start), "2026-12-10T19:00:00Z")
+        self.assertIn("cut to the last 10080 minutes", source)
+
+    # ------------------------------------------------------------------------------------- the re-read
+    def follower(self, series_answers, expect_push=True):
+        m = self.m
+        reads = []
+
+        class FakeReader:
+            def subscriptions(self, child, spacing=10):
+                return 200, [fixture_subscription()]
+
+            def push_series(self, child, start, end, period, spacing=10):
+                reads.append((start, end, period))
+                status, data = series_answers[min(len(reads), len(series_answers)) - 1]
+                return status, (data.get("timeSeries", []) if isinstance(data, dict) else None)
+
+        args = types.SimpleNamespace(region="us-central1", since="", product_id=PID, expect_push=expect_push,
+                                     push_checks=True, push_window_min=0)
+        f = m.Follower(reader=FakeReader(), args=args, out=io.StringIO())
+        f.workload = {"project_id": PID}
+        f.services = cloud_run_service()["services"]
+        return f, reads
+
+    def test_one_re_read_five_minutes_later_inside_the_timeout(self):
+        m = self.m
+        f, reads = self.follower([(200, {"timeSeries": []}), (200, fixture_series())])
+        slept = []
+        orig = m.time.sleep
+        m.time.sleep = slept.append
+        try:
+            verdict, code = f.push_check(deadline=m.time.time() + 3600, spacing=0)
+        finally:
+            m.time.sleep = orig
+        self.assertEqual((verdict, code), (m.PUSH_REFUSED_IAP_LIMIT, m.EXIT_KNOWN_LIMITATION))
+        self.assertEqual(slept, [300.0])
+        self.assertEqual(len(reads), 2)
+        self.assertIn("one re-read in 300 s", f.out.getvalue())
+        # still nothing after the re-read: PUSH_NO_TRAFFIC; a re-read is cut to the time --timeout-min leaves
+        f, reads = self.follower([(200, {"timeSeries": []})])
+        m.time.sleep = slept.append
+        try:
+            verdict, code = f.push_check(deadline=m.time.time() + 100, spacing=0)
+        finally:
+            m.time.sleep = orig
+        self.assertEqual((verdict, code), (m.PUSH_NO_TRAFFIC, m.EXIT_PROBE))
+        self.assertLessEqual(slept[-1], 100)
+        self.assertEqual(len(reads), 2)
+
+    def test_the_re_read_can_fail_loudly(self):
+        m = self.m
+        f, reads = self.follower([(200, {"timeSeries": []}), (403, None)])
+        orig = m.time.sleep
+        m.time.sleep = lambda s: None
+        try:
+            verdict, code = f.push_check(deadline=m.time.time() + 3600, spacing=0)
+        finally:
+            m.time.sleep = orig
+        self.assertEqual((verdict, code), ("ERROR (push: permission denied)", m.EXIT_PREREQ))
 
 
 if __name__ == "__main__":

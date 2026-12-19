@@ -9,7 +9,7 @@ import logging
 import os
 import runtime_env  # G1: on_cloud_run() = service or stage-runner job (never K_SERVICE alone)
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 try:
     import httpx
@@ -114,6 +114,12 @@ def _compliance_unavailable(message: str, *, product_id: str, failure: str, **de
         reason="COMPLIANCE_UNAVAILABLE",
         details={"product_id": product_id, "failure": failure, **details},
     )
+
+
+def _fields_set(model: Any) -> Any:
+    """The fields a response was built with (pydantic's `model_fields_set`; the no-pydantic fallback: its attributes)."""
+    fields = getattr(model, "model_fields_set", None)
+    return fields if fields is not None else vars(model)
 
 
 class ComplianceAgentHandler:
@@ -693,11 +699,12 @@ class ComplianceAgentHandler:
                     trace_id, profile=profile, summary=stop.message, compliance_data=compliance_data))
                 raise stop
 
-        # ACCESS-INTERNAL-SERVICE-ADVISORY: typed facts only, no model call (the pre-build gate waits for plan approval
-        # when it is non-empty). Empty unless the workload is Public; malformed facts raise a typed error. Capped at
-        # the source (the rest counted), so the gate never refuses a list this stage wrote.
-        access_advisories, access_advisories_omitted = _access_advisory.capped(
-            self._access_advisories(req, allow_unauthenticated, enable_direct_iap))
+        # ACCESS-INTERNAL-SERVICE-ADVISORY + PUSH-IAP-ADVISORY: typed facts only, no model call (the pre-build gate
+        # waits for plan approval when it is non-empty). Empty unless the stored mode is Public (under a public
+        # decision) or Private (IAP); malformed facts raise a typed error. Capped at the source (the rest counted), so
+        # the gate never refuses a list this stage wrote. `access_basis` records the mode read (FD-281 §7.5).
+        raw_advisories, access_basis = self._access_advisories(req, allow_unauthenticated, enable_direct_iap)
+        access_advisories, access_advisories_omitted = _access_advisory.capped(raw_advisories)
 
         # Tier 3 Gate: Evaluate policy invariants against plan markdown and initial DAG
         working_dag = list(req.task_dag)
@@ -767,6 +774,7 @@ class ComplianceAgentHandler:
                 profile_advisories=profile_advisories,
                 access_advisories=access_advisories,
                 access_advisories_omitted=access_advisories_omitted,
+                **access_basis,
             )
             # FD-4R R-6: the complete decision is persisted before it is returned; a persist failure stops the gate.
             self._persist_audit_record(self._decision_record(
@@ -856,6 +864,7 @@ class ComplianceAgentHandler:
             profile_advisories=profile_advisories,
             access_advisories=access_advisories,
             access_advisories_omitted=access_advisories_omitted,
+            **access_basis,
         )
         # FD-4R R-6: the complete decision is persisted before it is returned; a persist failure stops the gate.
         self._persist_audit_record(self._decision_record(
@@ -923,26 +932,69 @@ class ComplianceAgentHandler:
             ) from e
 
     def _access_advisories(self, req: ComplianceAuditRequest, allow_unauthenticated: Any,
-                           enable_direct_iap: Any) -> List[Dict[str, Any]]:
-        """ACCESS-INTERNAL-SERVICE-ADVISORY (compliance_agent/access_advisory.py): `ACCESS.INTERNAL_SERVICE_PUBLIC` for
-        each Cloud Run push target of a Public workload that is neither its HTTP entrypoint nor an `http` callee.
+                           enable_direct_iap: Any) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+        """ACCESS-INTERNAL-SERVICE-ADVISORY + PUSH-IAP-ADVISORY (compliance_agent/access_advisory.py): the plan-time
+        access warnings, and the access mode they were computed on.
 
-        A private decision -> [] with no read. A public one: the stored access mode (`workload_access_reader`; no reader
-        or no record -> []), then, for PUBLIC_APP only, the architect's typed compute record of this trace (the one the
-        developer resolves). An off-pipeline caller with no store on purpose (eval harness, local runs) gets [] and a
-        WARNING. On the pipeline gate a missing store, trace or record, or a read failure, is GATE_UNAVAILABLE; a record
-        or topology that does not resolve is PLATFORM_DEFECT. "Could not check" is never "nothing to report"."""
-        product_id, trace_id = req.product_id, req.trace_id
-        if allow_unauthenticated is not True or enable_direct_iap is True or self.workload_access_reader is None:
-            return []
+        Returns (advisories, basis): `basis` is `{"access_mode_basis": <stored mode or None>}` when the advisories were
+        evaluated on the stored mode read, `{}` when they were not (no reader, or a rule that needs the compute record
+        with no store: off-pipeline callers such as the eval harness). The developer stops a
+        run whose mode became PRIVATE_IAP after this read (FD-281 §7.5, `ACCESS_MODE_CHANGED_DURING_RUN`).
+
+        The stored mode (`workload_access_reader`) is read on every run with a reader:
+        - PUBLIC_APP under a public decision -> `ACCESS.INTERNAL_SERVICE_PUBLIC` for each Cloud Run push target that is
+          neither the HTTP entrypoint nor an `http` callee (a private decision: none, the developer refuses the record);
+        - PRIVATE_IAP, whatever the decision says (the developer deploys the private record's mode) ->
+          `ACCESS.PUSH_UNDELIVERED_IAP` for every Cloud Run push target;
+        - PRIVATE_IAM or no record -> none, and no compute record is read.
+        Both rules read the architect's typed compute record of this trace (`_advisory_topology`). No reader -> [] on
+        an off-pipeline caller; on the pipeline gate (`require_remote_engine`) a missing reader is GATE_UNAVAILABLE.
+        "Could not check" is never "nothing to report"."""
+        product_id = req.product_id
+        if self.workload_access_reader is None:
+            if self.require_remote_engine:
+                raise GateUnavailableError(
+                    "the access advisory has no reader for the workload's stored access mode; the run stops instead of "
+                    "reporting no warning", reason=_access_advisory.REASON_FACTS_UNAVAILABLE,
+                    stage=_access_advisory.STAGE,
+                    details={"product_id": product_id, "trace_id": req.trace_id, "failure": "NO_READER"})
+            return [], {}
         mode = self.workload_access_reader(product_id)
-        if not _access_advisory.workload_is_public(mode, allow_unauthenticated=allow_unauthenticated,
-                                                   enable_direct_iap=enable_direct_iap):
-            return []
+        basis = {"access_mode_basis": mode}
+        if _access_advisory.workload_is_private_iap(mode):
+            rule = _access_advisory.push_undelivered_iap_advisories
+        elif _access_advisory.workload_is_public(mode, allow_unauthenticated=allow_unauthenticated,
+                                                 enable_direct_iap=enable_direct_iap):
+            rule = _access_advisory.internal_service_advisories
+        else:
+            return [], basis
+        found, topology = self._advisory_topology(req)
+        if not found:
+            # not evaluated (off-pipeline caller, no store): no basis is claimed (Fable review F4); the developer then
+            # skips the mode-basis stop, as for an absent basis
+            return [], {}
+        try:
+            advisories = rule(topology)
+        except Exception as e:  # noqa: BLE001 - a malformed typed fact is a platform defect, typed
+            raise PlatformDefectError(
+                f"the access advisory found a malformed compute record for trace '{req.trace_id}': "
+                f"{type(e).__name__}: {e}", reason=_access_advisory.REASON_FACTS_INVALID,
+                stage=_access_advisory.STAGE,
+                details={"product_id": product_id, "trace_id": req.trace_id, "failure": type(e).__name__}) from e
+        for adv in advisories:
+            logger.warning(f"{adv['code']} for '{product_id}' ({req.trace_id}): {adv['message']}")
+        return advisories, basis
+
+    def _advisory_topology(self, req: ComplianceAuditRequest) -> Tuple[bool, Any]:
+        """The architect's validated topology of this trace for the access advisories (the record the developer
+        resolves): (False, None) for an off-pipeline caller with no store on purpose (eval harness, local runs; a
+        WARNING), else (True, topology or None). On the pipeline gate a missing store, trace or record, or a read
+        failure, is GATE_UNAVAILABLE; a record that does not resolve is PLATFORM_DEFECT."""
+        product_id, trace_id = req.product_id, req.trace_id
         db = self.db if self.project_id else None
         if not db and not self.require_remote_engine:
             logger.warning(f"Access advisory for '{product_id}' not evaluated: no store (off-pipeline caller)")
-            return []
+            return False, None
         details = {"product_id": product_id, "trace_id": trace_id}
         if not db or not trace_id:
             failure = "NO_STORE" if not db else "NO_TRACE"
@@ -965,16 +1017,12 @@ class ComplianceAgentHandler:
                 details={**details, "failure": "NO_RECORD"})
         try:
             from developer_agent.compute_intent import resolve_compute_intent
-            intent = resolve_compute_intent(product_id, record, {}, None)
-            advisories = _access_advisory.internal_service_advisories(intent.topology)
+            return True, resolve_compute_intent(product_id, record, {}, None).topology
         except Exception as e:  # noqa: BLE001 - a malformed typed fact is a platform defect, typed
             raise PlatformDefectError(
                 f"the access advisory found a malformed compute record for trace '{trace_id}': "
                 f"{type(e).__name__}: {e}", reason=_access_advisory.REASON_FACTS_INVALID,
                 stage=_access_advisory.STAGE, details={**details, "failure": type(e).__name__}) from e
-        for adv in advisories:
-            logger.warning(f"{adv['code']} for '{product_id}' ({trace_id}): {adv['message']}")
-        return advisories
 
     def _private_ingress_stop(self, req: ComplianceAuditRequest, compliance_data: Dict[str, Any],
                               policy_matrix: Optional[Dict[str, Any]],
@@ -1080,6 +1128,11 @@ class ComplianceAgentHandler:
             # ACCESS-INTERNAL-SERVICE-ADVISORY (additive, no version bump)
             "access_advisories": list(getattr(response, "access_advisories", None) or []),
             "access_advisories_omitted": int(getattr(response, "access_advisories_omitted", 0) or 0),
+            # FD-281 §7.5 (additive, no version bump): the stored access mode the advisories were computed on, written
+            # only when it was read (absent: no reader, or a decision of an older gateway; the developer then skips
+            # the mode-basis stop).
+            **({"access_mode_basis": getattr(response, "access_mode_basis", None)}
+               if "access_mode_basis" in _fields_set(response) else {}),
             "decided_at": now,
             "timestamp": now,
         }

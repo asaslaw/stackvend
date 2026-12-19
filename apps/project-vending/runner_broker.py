@@ -68,8 +68,11 @@ IAM_RETRY_STATUSES = frozenset({400, 404, 409, 412, 429, 500, 502, 503, 504})
 TRANSIENT_STATUSES = frozenset({429, 500, 502, 503, 504})
 MINT_RETRY_STATUSES = frozenset({403, 404}) | TRANSIENT_STATUSES   # 403 / 404 right after a new grant (propagation)
 IAM_WRITE_ATTEMPTS = 5
-API_CHECK_ATTEMPTS = 6
 RETRY_DELAY_S = 3.0
+API_CHECK_SYNC_WAIT_S = 15.0
+API_ENABLE_ASYNC_WAIT_S = 300.0
+API_CHECK_INTERVAL_S = 5.0
+API_CHECK_ERROR_READS = 6
 # RT F3: the deployer-token mint waits for IAM propagation only while the record is young (its grant was made less
 # than PROPAGATION_YOUNG_S ago), and then at most IMPERSONATION_PROPAGATION_S. Otherwise a 403 / 404 answers at once
 # (a removed grant must not pin a vending worker); transient statuses get MINT_TRANSIENT_ATTEMPTS; the probe makes one
@@ -492,7 +495,8 @@ class RunnerIdentityProvisioner:
 
     # -- the vend-order steps -------------------------------------------------------------------------------
     def ensure(self, *, product_id: str, project_id: str, project_number: str, region: Optional[str],
-               verify_only: bool = False, claimed_bucket: Optional[str] = None) -> Dict[str, Any]:
+               verify_only: bool = False, claimed_bucket: Optional[str] = None,
+               api_wait_s: float = API_CHECK_SYNC_WAIT_S) -> Dict[str, Any]:
         """Runs steps 0-5 and returns the signed READY record. Raises RunnerIdentityError with a VENDING.* class
         (after recording a signed FAILED record when possible). verify_only (backfill-result) creates nothing in
         the child and only checks what a backfill execution reports."""
@@ -524,7 +528,7 @@ class RunnerIdentityProvisioner:
             raise _err("VENDING.STATE_BUCKET_FAILED", f"{product_id}: {recorded_bucket!r} is not this project's bucket")
         deployer = ri.deployer_email(project_id)
         try:
-            self.ensure_apis(number)
+            self.ensure_apis(number, max_wait_s=api_wait_s)
             self.ensure_sa(project_id, deployer, create=not verify_only)
             self.ensure_owner(project_id, deployer, add=not verify_only)
             self.ensure_broker_grant(project_id, deployer, broker, add=not verify_only)
@@ -556,23 +560,47 @@ class RunnerIdentityProvisioner:
         logger.info(f"Runner identity READY for {product_id}: {deployer}, gs://{bucket}")
         return signed
 
-    def ensure_apis(self, number: str) -> None:
+    def ensure_apis(self, number: str, max_wait_s: float = API_CHECK_SYNC_WAIT_S) -> None:
         names = [f"projects/{number}/services/{a}" for a in REQUIRED_CHILD_APIS]
+        interval = RETRY_DELAY_S if max_wait_s <= API_CHECK_SYNC_WAIT_S else API_CHECK_INTERVAL_S
+        max_reads = int(max_wait_s // interval) + 1
+        started = self.d.clock()
         missing: List[str] = list(REQUIRED_CHILD_APIS)
         status = 0
-        for attempt in range(1, API_CHECK_ATTEMPTS + 1):
+        reads = 0
+        error_reads = 0
+        while True:
+            reads += 1
             status, body = self.d.rest.call("get", f"{_SERVICEUSAGE}projects/{number}/services:batchGet",
                                             params={"names": names})
             if status == 200:
-                enabled = {str(s.get("name", "")).rsplit("/", 1)[-1] for s in (body.get("services") or [])
+                services = (body.get("services") or []) if isinstance(body, dict) else []
+                enabled = {str(s.get("name", "")).rsplit("/", 1)[-1] for s in services
                            if isinstance(s, dict) and s.get("state") == "ENABLED"}
                 missing = [a for a in REQUIRED_CHILD_APIS if a not in enabled]
                 if not missing:
+                    if reads > 1:
+                        elapsed = max(0.0, (self.d.clock() - started).total_seconds())
+                        logger.info(f"Runner identity APIs enabled after {elapsed:.0f} s on projects/{number}")
                     return
-            if attempt < API_CHECK_ATTEMPTS:
-                self.d.sleep(RETRY_DELAY_S)
-        raise _StepFailed("VENDING.RUNNER_IDENTITY_APIS_MISSING",
-                          f"projects/{number}: not enabled: {', '.join(missing)} (last HTTP {status})")
+                error_reads = 0
+            elif status == 0 or status in TRANSIENT_STATUSES:
+                error_reads = 0
+            else:
+                error_reads += 1
+                if error_reads >= API_CHECK_ERROR_READS:
+                    break
+            # The sync wait is bounded by its read count only (6 reads, 5 sleeps, whatever each read takes, as
+            # before P9-FD216); the wall-clock bound applies to the long async wait alone.
+            elapsed = (self.d.clock() - started).total_seconds()
+            if reads >= max_reads or (max_wait_s > API_CHECK_SYNC_WAIT_S and elapsed + interval > max_wait_s):
+                break
+            self.d.sleep(interval)
+        elapsed = max(0.0, (self.d.clock() - started).total_seconds())
+        raise _StepFailed(
+            "VENDING.RUNNER_IDENTITY_APIS_MISSING",
+            f"projects/{number}: not enabled after {elapsed:.0f} s: {', '.join(missing)} (last HTTP {status})",
+        )
 
     def _sa_url(self, project_id: str, email: str) -> str:
         return f"{_IAM}projects/{project_id}/serviceAccounts/{email}"

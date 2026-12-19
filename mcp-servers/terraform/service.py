@@ -226,8 +226,8 @@ TOFU_TIME_LIMITS_SERVICE = TofuTimeLimits(apply_destroy_s=20 * 60.0, other_s=20 
 TOFU_PIPE_DRAIN_S = 30.0
 # DEPLOY-SYNC-BUDGET (owner 10-25; Fable RT F1): one overall time budget for a whole synchronous `/deploy` (main.py),
 # not only per command. Cloud Run cuts that request at SYNC_REQUEST_LIMIT_S however many commands ran (the
-# mcp-terraform-server template `timeout = "1800s"` in infra/platform/main.tf; both sync callers, the Control Center's
-# EXPRESS_DEPLOY_TIMEOUT_SECONDS and vending's REDEPLOY_REQUEST_BUDGET_S, wait the same 1800 s; parity test
+# mcp-terraform-server template `timeout = "1800s"` in infra/platform/main.tf; vending's REDEPLOY_REQUEST_BUDGET_S
+# waits the same 1800 s, the Control Center's EXPRESS_DEPLOY_TIMEOUT_SECONDS waits 60 s past it; parity test
 # tests/test_deploy_sync_budget.py). The budget leaves room, after the deadline, for the SIGINT grace, the pipe drain
 # and a response margin (post-processing + the response; vending keeps 60 s too): SIGINT <= 1470 s, SIGKILL <= 1710 s,
 # drain <= 1740 s, 60 s left. Each OpenTofu command of the deploy runs for at most min(its own limit, deadline - now),
@@ -2386,7 +2386,9 @@ def content_policy_refusal(product_id: str, trace_id: str,
 #    (`reserved_import_reason`; PLATFORM logs POLICY_WOULD_REFUSE and imports as before).
 #  * P1 (plan section 6, SAT-29 RT F2-1): `force_unlock` reads the lock object first and refuses the migration
 #    tombstone and the migration lock (STATE_MOVED_DO_NOT_UNLOCK); a lock it cannot read is refused too
-#    (STATE_LOCK_UNREADABLE). The STATE_LOCKED message names no force-unlock for those two locks. Every mode.
+#    (STATE_LOCK_UNREADABLE), as is an absent lock (STATE_NOT_LOCKED) or a request lock_id that differs from
+#    the lock read (STATE_LOCK_ID_MISMATCH). The STATE_LOCKED message names no force-unlock for the tombstone
+#    and the migration lock. Every mode.
 # ------------------------------------------------------------------------------
 POLICY_PLATFORM_IDENTITY_TOUCHED = "POLICY.PLATFORM_IDENTITY_TOUCHED"
 POLICY_WOULD_REFUSE = "POLICY_WOULD_REFUSE"                    # log code (PLATFORM mode measurement, OQ-32)
@@ -2397,6 +2399,8 @@ RUNNER_STORE_UNAVAILABLE = "RUNNER_STORE_UNAVAILABLE"
 STATE_BACKEND_MISMATCH = "STATE_BACKEND_MISMATCH"
 STATE_MOVED_DO_NOT_UNLOCK = "STATE_MOVED_DO_NOT_UNLOCK"
 STATE_LOCK_UNREADABLE = "STATE_LOCK_UNREADABLE"
+STATE_NOT_LOCKED = "STATE_NOT_LOCKED"
+STATE_LOCK_ID_MISMATCH = "STATE_LOCK_ID_MISMATCH"
 STATE_IN_CHILD_BUCKET = "STATE_IN_CHILD_BUCKET"            # SAT-41 HIGH-3 (Shared path)
 STATE_LOCATION_UNREADABLE = "STATE_LOCATION_UNREADABLE"    # SAT-41 HIGH-3 (Shared path)
 STATE_LOCATION_UNCHECKED = "STATE_LOCATION_UNCHECKED"      # SAT-41 HIGH-3 (log code)
@@ -6116,6 +6120,43 @@ class TerraformService:
             }
         return None
 
+    @staticmethod
+    def _check_unlock_target(
+        found: Optional[Tuple[Dict[str, Any], Dict[str, Any]]],
+        product_id: str,
+        bucket: str,
+        lock_id: Any,
+    ) -> Optional[Tuple[str, str, Dict[str, Any]]]:
+        """Refuse force-unlock when no lock object exists or the request lock_id differs from the lock read."""
+        cut_id = lock_id[:40] if isinstance(lock_id, str) else lock_id
+        if found is None:
+            return (
+                STATE_NOT_LOCKED,
+                f"no lock object exists at gs://{bucket}/workloads/{product_id}/default.tflock",
+                {"lock_id": cut_id},
+            )
+        lock_info, _body = found
+        current = lock_info.get("lock_id")
+        if not isinstance(current, str) or not current:
+            return (
+                STATE_LOCK_UNREADABLE,
+                f"the state lock of '{product_id}' has no readable lock ID",
+                {"lock_id": cut_id},
+            )
+        if isinstance(lock_id, str) and lock_id == current:
+            return None
+        shown = repr(cut_id) if isinstance(lock_id, str) else f"<{type(lock_id).__name__}>"
+        who = str(lock_info.get("who") or "unknown")[:80]
+        created = str(lock_info.get("created") or "unknown")[:80]
+        operation = str(lock_info.get("operation") or "unknown")[:80]
+        return (
+            STATE_LOCK_ID_MISMATCH,
+            f"the request names lock ID {shown} but the state of '{product_id}' is held by lock ID {current} "
+            f"(held by {who!r} since {created!r}, operation {operation!r}). This lock may belong to an apply that "
+            "is still running: check that none is running before calling again with the current lock ID",
+            {"lock_id": cut_id, "lock_info": lock_info},
+        )
+
     def _force_unlock_impl(
         self,
         product_id: str,
@@ -6134,7 +6175,9 @@ class TerraformService:
         `_runner_state_context` (PLATFORM: the platform bucket, as before), and the lock object is read FIRST. The
         migration tombstone and the migration lock are refused (STATE_MOVED_DO_NOT_UNLOCK); a lock object that cannot
         be read, or whose body cannot be read, is refused too (STATE_LOCK_UNREADABLE): nothing is unlocked on doubt.
-        No lock object: OpenTofu decides, as before.
+        When no lock object exists, it refuses with STATE_NOT_LOCKED without invoking OpenTofu; when the request's
+        lock_id does not exactly match the read lock's ID, it refuses with STATE_LOCK_ID_MISMATCH without invoking
+        OpenTofu.
         """
         target_dir = workspace_dir
         new_workspace = not target_dir or not os.path.exists(target_dir)
@@ -6176,6 +6219,11 @@ class TerraformService:
                 return _refuse(STATE_MOVED_DO_NOT_UNLOCK,
                                f"the state lock of '{product_id}' ({lock_info.get('path')}) is StackVend's: {what}; "
                                "it is never force-unlocked", state_move_lock=move_kind, lock_info=lock_info)
+
+        mismatch = self._check_unlock_target(found, product_id, state_ctx.bucket, lock_id)
+        if mismatch is not None:
+            err_class, err_msg, err_extra = mismatch
+            return _refuse(err_class, err_msg, **err_extra)
 
         if new_workspace:
             prepared = self._prepare_unlock_workspace(target_dir, state_ctx, product_id, trace_id, iac_engine, lock_id)

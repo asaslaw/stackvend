@@ -11,6 +11,7 @@ the typed GIT_SERVER_UNREACHABLE (Cloud Run's front end refusing a caller, a wro
 The other git-server readers go through ServerlessGitProvider (tf-applier tree read, gateway), whose own copies carry
 the rule. Negatives: a marked 404 keeps today's meaning, any other status is unchanged, GitHub is untouched."""
 import hermetic_guard  # noqa: F401,E402  (must stay the first import: tests/hermetic_guard.py)
+from platform_settings_defaults import default_platform_settings  # noqa: F401,E402  (autouse)
 
 import ast
 import importlib.util

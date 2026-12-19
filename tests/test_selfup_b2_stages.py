@@ -15,11 +15,13 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+import urllib.parse
 
 import pytest
 
@@ -96,9 +98,19 @@ PACK_STUB = r'''#!/bin/bash
 echo "pack $*" >> "$STUB_LOG"
 img="$2"; path=""; report=""; prev=""
 for x in "$@"; do [ "$prev" = "--path" ] && path="$x"; [ "$prev" = "--report-output-dir" ] && report="$x"; prev="$x"; done
+echo "packhome $img ${PACK_HOME:-unset}" >> "$STUB_LOG"
 [ -f "$path/release.json" ] || { echo "no release.json in $path" >&2; exit 1; }
 [ -f "$DOCKER_CONFIG/config.json" ] || { echo "no docker config" >&2; exit 1; }
-case ",${STUB_FAIL_BUILD:-}," in *",$(basename "${img%%:*}"),"*) exit 1 ;; esac
+# like pack's volume-key path: read-modify-write of volume-keys.toml in the pack home (PACK_HOME, else $HOME/.pack)
+home="${PACK_HOME:-$HOME/.pack}"
+if [ -n "${STUB_PACK_IGNORE_HOME:-}" ]; then
+    home="$HOME/.pack"
+elif [ -e "$home/volume-keys.toml" ] || [ -e "$home/config.toml" ]; then
+    echo "pack home not fresh" >&2; exit 1
+fi
+mkdir -p "$home"
+printf '"%s" = "k"\n' "$img" >> "$home/volume-keys.toml"
+case ",${STUB_FAIL_BUILD:-}," in *",$(basename "${img%%:*}"),"*) echo "MARKER-STDERR-PACK" >&2; exit 1 ;; esac
 mkdir -p "$STUB_API_DIR/pushed"
 sha="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "$img")"
 touch "$STUB_API_DIR/pushed/${sha}"
@@ -327,6 +339,7 @@ def test_upgrade_builds_everything_then_deploys_image_only_cc_last(env):
     assert len(rec["components"]) == 25 and rec["history"][0]["full_run"] is True   # STAGE-JOB-RUNNER: + stage-runner
     # /validate/ready: the upgrader has no invoker right -> NOT_CHECKED, reported, never a pass
     assert p["terraform_ready"].startswith("NOT_CHECKED")
+    assert p["preflight"]["skipped"] == [] and "castor-git-server" in p["preflight"]["ready"]
     # no release.json left in a place the next build would not expect, and the tree's commit was not changed
     assert _git(env.src, "rev-parse", "HEAD").stdout.strip() == env.commit
 
@@ -337,7 +350,9 @@ def test_terraform_server_not_ready_fails_the_check(env):
     env.write_state(st)
     rc, out = env.run(UP_READY_ATTEMPTS="1")
     assert rc != 0
-    assert env.progress()["status"] in ("FAILED_CHECKING",)
+    p = env.progress()
+    assert p["status"] == "FAILED_CHECKING"
+    assert p["terraform_ready"] == "CHECK_FAILED: /validate/ready never answered ready (HTTP 200, ready=False)"
 
 
 def test_internal_only_terraform_server_is_not_checked_without_a_probe(env):
@@ -351,7 +366,11 @@ def test_internal_only_terraform_server_is_not_checked_without_a_probe(env):
     assert rc == 0, out
     p = env.progress()
     assert p["status"] == "SUCCEEDED", p
-    assert p["terraform_ready"].startswith("NOT_CHECKED: INGRESS_INTERNAL"), p["terraform_ready"]
+    assert p["terraform_ready"] == (
+        "NOT_CHECKED: INGRESS_INTERNAL: the terraform server's ingress is INGRESS_TRAFFIC_INTERNAL_ONLY, "
+        "which the upgrader cannot reach; the Control Center checks /validate/ready with its own identity when "
+        "Settings ▸ Upgrades shows this finished upgrade"
+    )
     api = open(env.api_log).read()
     assert "/validate/ready" not in api
     assert "https://run.googleapis.com/v2/projects/proj-aaaa1/locations/us-central1/services/mcp-terraform-server" in api
@@ -377,6 +396,8 @@ def test_terraform_server_without_a_typed_ingress_fails_loudly(env):
     assert rc != 0
     assert "API_FAILED mcp-terraform-server" in out
     assert "/validate/ready" not in open(env.api_log).read()
+    p = env.progress()
+    assert p["status"] == "FAILED_CHECKING" and p["terraform_ready"] == ""
 
 
 def test_missing_component_is_platform_not_ready_before_any_build(env):
@@ -387,6 +408,7 @@ def test_missing_component_is_platform_not_ready_before_any_build(env):
     assert rc == stage.FAIL_CODES["PLATFORM_NOT_READY"], out
     assert "FAILED PLATFORM_NOT_READY sre-telemetry-digest-job" in out
     assert env.progress()["status"] == "REFUSED_PLATFORM_NOT_READY"
+    assert "preflight" not in env.progress()
     assert env.calls("pack ") == [] and _updates(env) == []
 
 
@@ -407,6 +429,19 @@ def test_absent_git_server_is_skipped(env):
     assert rc == 0, out
     assert not [b for b in env.calls("pack build") if "castor-git-server" in b]
     assert not [u for u in _updates(env) if "castor-git-server" in u]
+    p = env.progress()
+    assert p["status"] == "SUCCEEDED" and p["preflight"]["skipped"] == ["castor-git-server"]
+    assert "castor-git-server" not in p["preflight"]["ready"]
+
+
+def test_failed_building_still_holds_preflight(env):
+    st = env.read_state()
+    del st["services"]["castor-git-server"]
+    env.write_state(st)
+    rc, out = env.run(STUB_FAIL_BUILD="mcp-compliance-server")
+    assert rc == stage.FAIL_CODES["BUILD_FAILED"], out
+    p = env.progress()
+    assert p["status"] == "FAILED_BUILDING" and p["preflight"]["skipped"] == ["castor-git-server"]
 
 
 def test_git_server_without_its_volume_is_not_ready(env):
@@ -423,6 +458,9 @@ def test_empty_builder_pins_build_and_deploy_nothing(env):
     assert rc == stage.FAIL_CODES["BUILDER_PIN_MISSING"], out
     assert env.progress()["status"] == "FAILED_BUILDING"
     assert env.calls("pack ") == [] and _updates(env) == []
+    # the typed reason reaches the record (whether stage.py pins or build.sh's own check refuses first)
+    p = env.progress()
+    assert p["code"] == "BUILDER_PIN_MISSING" and p["build_failed"] == [] and p["message"], p
 
 
 def test_committed_builder_pins_are_filled_and_valid():
@@ -552,6 +590,10 @@ def test_fd148_preexisting_tag_builds_and_deploys_nothing(env):
     assert rc == stage.FAIL_CODES["IMAGE_TAG_EXISTS"], out
     assert "IMAGE_TAG_EXISTS" in out and env.progress()["status"] == "FAILED_BUILDING"
     assert env.calls("pack ") == [] and _updates(env) == []
+    # no failure record was written on this path: the code comes from the exit status, without the "unreadable" note
+    p = env.progress()
+    assert p["code"] == "IMAGE_TAG_EXISTS" and p["build_failed"] == []
+    assert p["message"] == "the build stage stopped with IMAGE_TAG_EXISTS (exit status 90); see the build log"
 
 
 def test_fd148_a_report_without_digest_deploys_nothing(env):
@@ -635,12 +677,39 @@ def test_pack_tarball_with_the_wrong_hash_is_refused(env):
     rc, out = env.run()
     assert rc == stage.FAIL_CODES["BUILD_FAILED"] and "does not match the pin" in out
     assert env.calls("pack ") == [] and _updates(env) == []
+    p = env.progress()
+    assert p["status"] == "FAILED_BUILDING" and p["code"] == "BUILD_FAILED" and p["build_failed"] == []
+    assert "does not match the pin" in p["message"]
 
 
 def test_one_failed_build_deploys_nothing(env):
     rc, out = env.run(STUB_FAIL_BUILD="mcp-compliance-server")
     assert rc == stage.FAIL_CODES["BUILD_FAILED"], out
-    assert env.progress()["status"] == "FAILED_BUILDING" and _updates(env) == []
+    p = env.progress()
+    assert p["status"] == "FAILED_BUILDING" and _updates(env) == []
+    # the typed reason: composed by stage.py from the failed names, never from build output
+    n = len(env.calls("pack build"))
+    assert p["code"] == "BUILD_FAILED", p
+    assert p["message"].startswith(f"1 of {n} component builds failed: mcp-compliance-server."), p["message"]
+    assert "Nothing was deployed" in p["message"]
+    assert p["build_failed"] == ["mcp-compliance-server"]
+    assert "MARKER-STDERR-PACK" not in json.dumps(p)
+    with open(os.path.join(env.work, "build", "mcp-compliance-server.log"), encoding="utf-8") as fh:
+        assert "MARKER-STDERR-PACK" in fh.read()
+    # tailed component output is marked, so it can never pass for an upgrader line; the upgrader's own line is unchanged
+    assert [ln for ln in out.splitlines() if "MARKER-STDERR-PACK" in ln] == ["    | MARKER-STDERR-PACK"]
+    assert "stackvend-upgrade: FAILED BUILD_FAILED mcp-compliance-server: nothing was deployed" in out.splitlines()
+
+
+def test_two_failed_builds_are_named_sorted(env):
+    rc, out = env.run(STUB_FAIL_BUILD="mcp-compliance-server,castor-git-server")
+    assert rc == stage.FAIL_CODES["BUILD_FAILED"], out
+    p = env.progress()
+    n = len(env.calls("pack build"))
+    assert p["code"] == "BUILD_FAILED" and p["build_failed"] == ["castor-git-server", "mcp-compliance-server"]
+    assert p["message"] == (f"2 of {n} component builds failed: castor-git-server, mcp-compliance-server. Nothing was "
+                            "deployed; each component's output is in the build log.")
+    assert _updates(env) == []
 
 
 def test_failed_deploy_is_partial_and_tf_applier_follows_its_server(env):
@@ -684,7 +753,9 @@ def test_rollback_restores_previous_revisions_and_reports_unavailable_components
     rc, out = env.run(kind="ROLLBACK", request_id=RID2, rollback_of=RID)
     assert rc != 0  # one component cannot be rolled back
     assert f"FAILED ROLLBACK_UNAVAILABLE {TAG_JOB}" in out
-    assert env.progress(RID2)["status"] == "PARTIAL"
+    rb_prog = env.progress(RID2)
+    assert rb_prog["status"] == "PARTIAL"
+    assert set(rb_prog["rolled_back"]) <= set(rb_prog["check"])
     after = env.read_state()
     svc = after["services"]["mcp-gcloud-server"]["revision"]
     assert after["revisions"][svc]["image"] == f"{AR}/mcp-gcloud-server@sha256:{_h('old-mcp-gcloud-server')}"
@@ -807,6 +878,8 @@ def test_terraform_server_with_an_unknown_ingress_fails_the_check(env):
     assert rc != 0
     assert "API_FAILED mcp-terraform-server" in out and "unknown ingress" in out
     assert "/validate/ready" not in open(env.api_log).read()
+    p = env.progress()
+    assert p["status"] == "FAILED_CHECKING" and p["terraform_ready"] == ""
 
 
 def test_service_ingress_is_the_typed_field():
@@ -938,3 +1011,293 @@ def test_metadata_token_is_typed():
         with pytest.raises(rr.RecordError):
             rr.metadata_token(lambda req, timeout, b=body: R(b))
     assert rr.BUILDERS[1] == "upgrader"
+
+
+# ================================================================================ pack homes, typed build failure
+FIXED_82 = "the build stage stopped with BUILD_FAILED (exit status 82); see the build log"
+UNREADABLE = " (its failure record was missing or unreadable)"
+TAIL = "Nothing was deployed; each component's output is in the build log."
+KNOWN = ["a", "b", "c"]
+WARNINGS = ("failure.json unreadable", "the failure reason was not recorded", "the failure record was not written")
+
+
+def _pack_homes(env):
+    """{component: PACK_HOME} from the pack stub's `packhome <image> <home>` lines."""
+    homes = {}
+    for line in env.calls("packhome "):
+        _, image, home = line.split(" ", 2)
+        homes[image.rsplit("/", 1)[1].split(":", 1)[0]] = home
+    return homes
+
+
+def _proof_lines(out):
+    return [ln for ln in out.splitlines() if ln.startswith("stackvend-upgrade: pack homes:")]
+
+
+def test_each_build_has_its_own_fresh_pack_home(env):
+    rc, out = env.run()
+    assert rc == 0, out
+    assert env.progress()["status"] == "SUCCEEDED"
+    n = len(env.calls("pack build"))
+    homes = _pack_homes(env)
+    assert n > 0 and len(homes) == n and len(env.calls("packhome ")) == n
+    root = os.path.realpath(os.path.join(env.work, "pack-home"))
+    for name, home in homes.items():
+        assert os.path.realpath(home) == os.path.join(root, name), (name, home)
+        with open(os.path.join(home, "volume-keys.toml"), encoding="utf-8") as fh:
+            keys = fh.read().splitlines()
+        assert len(keys) == 1 and f"/{name}:" in keys[0], (name, keys)
+    assert len(set(homes.values())) == n
+    assert not os.path.exists(os.path.join(env.tmp, ".pack"))   # $HOME/.pack: no shared pack state at all
+    assert _proof_lines(out) == [f"stackvend-upgrade: pack homes: shared=absent per-component={n}/{n}"]
+
+
+def test_pack_homes_line_shows_a_shared_home(env):
+    """The proof line is a real signal: a pack that ignores PACK_HOME reads PRESENT (information only)."""
+    rc, out = env.run(STUB_PACK_IGNORE_HOME="1")
+    assert rc == 0, out
+    assert env.progress()["status"] == "SUCCEEDED"
+    n = len(env.calls("pack build"))
+    assert _proof_lines(out) == [f"stackvend-upgrade: pack homes: shared=PRESENT per-component=0/{n}"]
+
+
+def test_an_existing_pack_home_fails_that_component(env):
+    os.makedirs(os.path.join(env.work, "pack-home", "mcp-compliance-server"))
+    rc, out = env.run()
+    assert rc == stage.FAIL_CODES["BUILD_FAILED"], out
+    p = env.progress()
+    assert p["status"] == "FAILED_BUILDING" and p["code"] == "BUILD_FAILED"
+    assert p["build_failed"] == ["mcp-compliance-server"]
+    assert not [b for b in env.calls("pack build") if "/mcp-compliance-server:" in b]
+    assert _updates(env) == []
+
+
+def test_failure_record_codes_messages_and_names():
+    assert stage.failure_record("NOPE", "m", None, None) == {"code": "INTERNAL", "message": "m", "build_failed": []}
+    assert stage.failure_record("DEPLOY_FAILED", "m", None, None)["code"] == "INTERNAL"
+    for c in stage.BUILD_STAGE_CODES:
+        assert stage.failure_record(c, "m", None, None) == {"code": c, "message": "m", "build_failed": []}
+    at_bound = "x" * 1500
+    assert stage.failure_record("BUILD_FAILED", at_bound, None, None)["message"] == at_bound
+    for bad in ("x" * 1501, "a\nb", "a\x1bb", "a\u202eb", "a\u2028b", "a\u2029b", "a\ud800b"):
+        assert stage.failure_record("BUILD_FAILED", bad, None, None)["message"] == FIXED_82, repr(bad[:4])
+    r = stage.failure_record("BUILD_FAILED", None, ["b", "a", "c", "a"], ["b", "x ", "X", "y" * 10000, "a", "b"])
+    assert r == {"code": "BUILD_FAILED", "build_failed": ["a", "b"],
+                 "message": f"2 of 3 component builds failed: a, b. {TAIL}"}
+    r = stage.failure_record("BUILD_FAILED", None, ["a"], ["A", "a "])
+    assert r == {"code": "BUILD_FAILED", "build_failed": [],
+                 "message": f"component builds failed (their names could not be recorded). {TAIL}"}
+    assert stage.failure_record("DEPLOY_FAILED", None, ["a"], ["a"])["code"] == "INTERNAL"
+    for args in (("BUILD_FAILED", "m", ["a"], ["a"]), ("BUILD_FAILED", None, None, None)):
+        with pytest.raises(stage.StageError) as e:
+            stage.failure_record(*args)
+        assert e.value.code == "USAGE"
+
+
+def test_failure_cli_writes_three_keys_atomically(tmp_path, monkeypatch):
+    out = tmp_path / "build-failure.json"
+    out.write_text("old " * 1000)
+    assert stage.main(["failure", "--code", "BUILD_FAILED", "--out", str(out), "--builds", "a", "b",
+                       "--failed", "b"]) == 0
+    doc = json.loads(out.read_text())
+    assert set(doc) == {"code", "message", "build_failed"} and doc["build_failed"] == ["b"]
+    assert sorted(os.listdir(tmp_path)) == ["build-failure.json"]
+    before = out.read_text()
+    # --message together with --builds is a usage error and writes nothing
+    assert stage.main(["failure", "--code", "BUILD_FAILED", "--out", str(out), "--message", "m", "--builds",
+                       "a"]) == stage.FAIL_CODES["USAGE"]
+    assert out.read_text() == before
+
+    def boom(src, dst):
+        raise OSError("disk full")
+    # a failing write leaves the old file whole and no temp file behind
+    monkeypatch.setattr(stage.os, "replace", boom)
+    assert stage.main(["failure", "--code", "BUILD_FAILED", "--out", str(out), "--message", "new"]) == \
+        stage.FAIL_CODES["INTERNAL"]
+    assert out.read_text() == before
+    assert sorted(os.listdir(tmp_path)) == ["build-failure.json"]
+
+
+def test_failure_of_derives_the_code_from_the_status(tmp_path):
+    missing = str(tmp_path / "absent.json")
+    for c in stage.BUILD_STAGE_CODES:
+        n = stage.FAIL_CODES[c]
+        assert stage.failure_of(n, missing, KNOWN) == {
+            "code": c, "build_failed": [],
+            "message": f"the build stage stopped with {c} (exit status {n}); see the build log"}
+    for n in (1, 2, 80, 84, 85, 86, 127, 255):
+        assert stage.failure_of(n, missing, KNOWN) == {
+            "code": "INTERNAL", "build_failed": [],
+            "message": f"the build stage stopped with INTERNAL (exit status {n}); see the build log"}
+
+
+def test_failure_of_copies_only_an_exact_record(tmp_path):
+    good = {"code": "BUILD_FAILED", "message": f"2 of 3 component builds failed: a, b. {TAIL}",
+            "build_failed": ["a", "b"]}
+    path = tmp_path / "build-failure.json"
+    path.write_text(json.dumps(good))
+    assert stage.failure_of(82, str(path), KNOWN) == good   # Do No Harm: an exact record is copied unchanged
+    derived = {"code": "BUILD_FAILED", "build_failed": [], "message": FIXED_82 + UNREADABLE}
+    bad_docs = [
+        {**good, "code": "BUILDER_PIN_MISSING"},   # its code does not match the exit status
+        {**good, "code": "DEPLOY_FAILED"},         # not a build-stage code
+        [good],                                    # not an object
+        {**good, "status": "SUCCEEDED"},           # an extra key
+        {"code": "BUILD_FAILED", "build_failed": []},
+        {**good, "code": 82},
+        {**good, "message": ["m"]},
+        {**good, "build_failed": "a"},
+        {**good, "build_failed": ["b", "a"]},      # unsorted
+        {**good, "build_failed": ["a", "a"]},      # not unique
+        {**good, "build_failed": ["zz"]},          # not a known name
+        {**good, "build_failed": [1]},
+        {**good, "message": "a\nb"},
+        {**good, "message": "x" * 1501},
+    ]
+    for doc in bad_docs:
+        path.write_text(json.dumps(doc))
+        assert stage.failure_of(82, str(path), KNOWN) == derived, doc
+    for raw in ("{not json", "", "[" * 100000):
+        path.write_text(raw)
+        assert stage.failure_of(82, str(path), KNOWN) == derived, raw[:10]
+    path.unlink()
+    path.mkdir()   # a directory in its place
+    assert stage.failure_of(82, str(path), KNOWN) == derived
+
+
+def _progress_patch_fields(env):
+    fields = set()
+    for line in open(env.api_log).read().splitlines():
+        method, _, url = line.partition(" ")
+        if method == "PATCH" and "/platform_upgrades_progress/" in url:
+            fields |= set(urllib.parse.parse_qs(urllib.parse.urlsplit(url).query).get("updateMask.fieldPaths", []))
+    return fields
+
+
+ENDINGS = {"succeeded": "SUCCEEDED", "refused": "REFUSED_PLATFORM_NOT_READY", "failed_deploying": "FAILED_DEPLOYING",
+           "partial": "PARTIAL", "failed_checking": "FAILED_CHECKING", "rollback": "PARTIAL"}
+
+
+@pytest.mark.parametrize("case", sorted(ENDINGS))
+def test_negative_other_endings_record_no_reason(env, case):
+    """Do No Harm: only a failed BUILDING stage writes code / message / build_failed; no warning anywhere else."""
+    st = env.read_state()
+    run_env = {}
+    if case == "refused":
+        del st["jobs"]["sre-telemetry-digest-job"]
+    elif case == "failed_deploying":
+        run_env = {"STUB_FAIL_UPDATE": "castor-git-server"}
+    elif case == "partial":
+        run_env = {"STUB_FAIL_UPDATE": "mcp-terraform-server"}
+    elif case == "failed_checking":
+        st.update(ready_status=200, ready=False)
+        run_env = {"UP_READY_ATTEMPTS": "1"}
+    env.write_state(st)
+    rc, out = env.run(**run_env)
+    rid = RID
+    if case == "rollback":
+        assert rc == 0, out
+        st = env.read_state()
+        st["firestore"][f"platform_upgrades_progress/{RID2}"] = {"fields": {"status": {"stringValue": "RUNNING"}}}
+        env.write_state(st)
+        rc, out2 = env.run(kind="ROLLBACK", request_id=RID2, rollback_of=RID)
+        out, rid = out + out2, RID2
+    p = env.progress(rid)
+    assert p["status"] == ENDINGS[case], (p, out)
+    assert not {"code", "message", "build_failed"} & _progress_patch_fields(env)
+    assert "build_failed" not in p and p.get("code", "") == "" and p.get("message", "") == ""
+    assert not [w for w in WARNINGS if w in out], out
+
+
+def _replace_build_sh(env, body):
+    with open(os.path.join(env.src, "scripts", "upgrade", "build.sh"), "w", encoding="utf-8") as fh:
+        fh.write("#!/bin/bash\n" + body)
+
+
+def test_invalid_build_failure_record_still_ends_typed(env):
+    _replace_build_sh(env, 'printf "{not json" > "${SV_UP_WORK}/build-failure.json"\nexit 82\n')
+    rc, out = env.run()
+    assert rc == stage.FAIL_CODES["BUILD_FAILED"], out
+    p = env.progress()
+    assert p["status"] == "FAILED_BUILDING" and p["stage"] == "BUILDING"
+    assert p["code"] == "BUILD_FAILED" and p["build_failed"] == [] and p["message"] == FIXED_82 + UNREADABLE
+
+
+def test_unreadable_failure_json_never_blocks_the_terminal_write(env):
+    _replace_build_sh(env, 'mkdir "${SV_UP_WORK}/failure.json"\nexit 82\n')
+    rc, out = env.run()
+    assert rc == stage.FAIL_CODES["BUILD_FAILED"], out
+    p = env.progress()
+    assert p["status"] == "FAILED_BUILDING" and p["stage"] == "BUILDING"
+    assert "build_failed" not in p and p.get("code", "") == "" and p.get("message", "") == ""
+    assert "stackvend-upgrade: warning: the failure reason was not recorded" in out
+    assert "stackvend-upgrade: warning: failure.json unreadable; the record keeps no reason" in out
+
+
+def test_build_failure_record_with_extra_keys_is_rejected(env):
+    doc = {"code": "BUILD_FAILED", "message": "m", "build_failed": [], "status": "SUCCEEDED",
+           "deployed": {"mcp-gcloud-server": {"kind": "service", "image": "x"}}, "previous": {"a": {"kind": "job"}},
+           "started_at": "2026-01-01T00:00:00Z"}
+    body = "cat > \"${SV_UP_WORK}/build-failure.json\" <<'EOF'\n" + json.dumps(doc) + "\nEOF\nexit 82\n"
+    _replace_build_sh(env, body)
+    rc, out = env.run()
+    assert rc == stage.FAIL_CODES["BUILD_FAILED"], out
+    p = env.progress()
+    assert p["status"] == "FAILED_BUILDING" and p["message"] == FIXED_82 + UNREADABLE
+    for k in ("deployed", "previous", "started_at"):
+        assert k not in p, k
+
+
+def _summary_body():
+    text = open(os.path.join(UPGRADE, "run.sh"), encoding="utf-8").read()
+    start = text.index("<<'PY'\n", text.index("summary() {")) + len("<<'PY'\n")
+    return text[start:text.index("\nPY\n", start) + 1]
+
+
+def _run_summary(work, *stems):
+    r = subprocess.run([sys.executable, "-c", _summary_body(), str(work), *stems], capture_output=True, text=True,
+                       env=hermetic_guard.child_env(), timeout=60)
+    return r.returncode, json.loads(r.stdout), r.stderr
+
+
+def test_summary_copies_only_a_valid_failure_and_never_fails(tmp_path):
+    stems = {"built": {"a": "img"}, "check": {"a": {"ok": True}}}
+    for stem, value in stems.items():
+        (tmp_path / f"{stem}.json").write_text(json.dumps(value))
+    warning = "stackvend-upgrade: warning: failure.json unreadable; the record keeps no reason"
+    rc, out, err = _run_summary(tmp_path, "built", "check")   # absent: nothing added, no warning
+    assert rc == 0 and out == stems and warning not in err
+    valid = {"code": "BUILD_FAILED", "message": "m", "build_failed": ["a"]}
+    fj = tmp_path / "failure.json"
+    fj.write_text(json.dumps({**valid, "status": "SUCCEEDED", "deployed": {"x": {}}, "previous": {"x": {}},
+                              "started_at": "t"}))
+    rc, out, err = _run_summary(tmp_path, "built", "check")   # only the three keys, never the others
+    assert rc == 0 and out == {**stems, **valid} and warning not in err
+    for raw in ("{not json", "[1]", json.dumps({**valid, "code": 1}), json.dumps({**valid, "build_failed": [1]}),
+                json.dumps({**valid, "build_failed": "a"}), json.dumps({"code": "BUILD_FAILED"})):
+        fj.write_text(raw)
+        rc, out, err = _run_summary(tmp_path, "built", "check")
+        assert rc == 0 and out == stems and warning in err, raw
+    fj.unlink()
+    fj.mkdir()
+    rc, out, err = _run_summary(tmp_path, "built", "check")
+    assert rc == 0 and out == stems and warning in err
+
+
+def test_build_sh_fail_calls_are_typed():
+    """Every `fail CODE MESSAGE N` in build.sh: CODE is a build-stage code, N its exit status, and the message's only
+    variables are the pinned pack version and the computed hash; the aggregate goes through fail_builds once."""
+    calls, aggregate = [], 0
+    for line in open(os.path.join(UPGRADE, "build.sh"), encoding="utf-8").read().splitlines():
+        if line.strip().startswith("#") or not ("fail " in line or "fail_builds" in line):
+            continue
+        tokens = shlex.split(line, comments=True)
+        aggregate += tokens.count("fail_builds")
+        if "fail" in tokens:
+            i = tokens.index("fail")
+            calls.append(tuple(tokens[i + 1:i + 4]))
+    assert len(calls) == 5, calls
+    for code, message, status in calls:
+        assert code in stage.BUILD_STAGE_CODES and int(status) == stage.FAIL_CODES[code], (code, status)
+        assert set(re.findall(r"\$\{(\w+)\}", message)) <= {"PACK_VERSION", "actual"}, message
+    assert aggregate == 1

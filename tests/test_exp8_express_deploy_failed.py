@@ -1,8 +1,9 @@
 """EXP-8: every Express `/deploy` outcome other than HTTP 200 makes the terraform stage, the pipeline and the workload
 FAILED with a typed reason: the response's `detail.error_class` when it has one (the terraform service now sends the
 deploy result's own error_class for Express deploys: DESTROY_BLOCKED, COMPLIANCE_*, STATE_LOCKED, ...), else
-EXPRESS_DEPLOY_FAILED with the HTTP status (None when there was no response). Message text is never read. A 200 is
-unchanged (ACTIVE). EXP-7's DESTROY_REQUIRES_APPROVAL refusal goes through the same recorder.
+EXPRESS_DEPLOY_FAILED with the HTTP status (None when there was no response); an untyped 504 or an answer-less call
+after sending is EXPRESS_DEPLOY_OUTCOME_UNKNOWN. Message text is never read. A 200 is unchanged (ACTIVE). EXP-7's
+DESTROY_REQUIRES_APPROVAL refusal goes through the same recorder.
 
 Hermetic: dict-backed Firestore, terraform/vending calls mocked (harness shared with the EXP-7 tests).
 """
@@ -73,7 +74,7 @@ def test_a_non_json_error_body_is_express_deploy_failed_with_the_status(monkeypa
     assert "503" in store.docs[PE]["error_message"]
 
 
-@pytest.mark.parametrize("exc", [httpx.ConnectError("refused"), httpx.RemoteProtocolError("eof"), RuntimeError("x")])
+@pytest.mark.parametrize("exc", [httpx.ConnectError("refused"), RuntimeError("x")])
 def test_a_raised_call_is_failed_with_no_status(monkeypatch, exc):
     wl, store, tfm = _route(monkeypatch)
     tfm.side_effect = exc
@@ -82,10 +83,21 @@ def test_a_raised_call_is_failed_with_no_status(monkeypatch, exc):
     assert type(exc).__name__ in store.docs[PE]["error_message"]
 
 
-@pytest.mark.parametrize("exc", [httpx.ReadTimeout("t"), httpx.ConnectTimeout("t"), httpx.WriteTimeout("t"),
-                                 httpx.PoolTimeout("t")])
+@pytest.mark.parametrize("exc", [httpx.ConnectTimeout("t"), httpx.PoolTimeout("t")])
+def test_an_unsent_timed_out_call_is_failed_with_no_status(monkeypatch, exc):
+    """The request never left the client: nothing was deployed, decided by exception type."""
+    wl, store, tfm = _route(monkeypatch)
+    tfm.side_effect = exc
+    _run(wl)
+    _assert_failed(store, "EXPRESS_DEPLOY_FAILED", None)
+    assert type(exc).__name__ in store.docs[PE]["error_message"]
+    assert "nothing was deployed" in store.docs[PE]["error_message"]
+
+
+@pytest.mark.parametrize("exc", [httpx.ReadTimeout("t"), httpx.WriteTimeout("t"), httpx.RemoteProtocolError("eof")])
 def test_rt_m1_a_timed_out_call_is_outcome_unknown(monkeypatch, exc):
-    """The apply may still finish server-side: a typed class of its own, decided by exception type."""
+    """The apply may still finish server-side: a typed class of its own, decided by exception type (a transport
+    error after the request was sent)."""
     wl, store, tfm = _route(monkeypatch)
     tfm.side_effect = exc
     _run(wl)
@@ -101,12 +113,15 @@ def test_rt_m1_a_timeout_message_alone_is_not_a_timeout(monkeypatch):
     _assert_failed(store, "EXPRESS_DEPLOY_FAILED", None)
 
 
-def test_rt_m1_the_client_waits_the_terraform_services_own_limit(monkeypatch):
+def test_rt_m1_the_client_waits_past_the_terraform_services_limit(monkeypatch):
     import re as _re
 
     wl, store, tfm = _route(monkeypatch)
     _run(wl)
-    assert tfm.call_args.kwargs["timeout"] == wl.EXPRESS_DEPLOY_TIMEOUT_SECONDS == 1800.0
+    timeout = tfm.call_args.kwargs["timeout"]
+    assert isinstance(timeout, httpx.Timeout)
+    assert timeout.read == wl.EXPRESS_DEPLOY_TIMEOUT_SECONDS == 1860.0
+    assert timeout.connect == wl.EXPRESS_DEPLOY_CONNECT_TIMEOUT_SECONDS == 30.0
     tf_main_tf = open(os.path.join(os.path.dirname(__file__), "..", "infra", "platform", "main.tf")).read()
     # the platform's Cloud Run request timeout (shared by the services, incl. mcp-terraform-server)
     assert _re.search(r'timeout\s*=\s*"1800s"', tf_main_tf)
@@ -204,8 +219,10 @@ def _assert_no_text_matching(fn):
 
 def test_classification_reads_typed_fields_only(monkeypatch):
     wl, _, _ = _route(monkeypatch)
-    for fn in (wl._express_deploy_failure, wl._destroy_approval_refusal, wl._record_express_deploy_failure,
-               wl._record_express_terraform_failed, wl._record_express_destroy_refusal):
+    for fn in (wl._express_deploy_failure, wl._express_deploy_no_response_failure,
+               wl._destroy_approval_refusal, wl._record_express_deploy_failure,
+               wl._record_express_terraform_failed, wl._record_express_destroy_refusal,
+               wl._express_vending_failure, wl._is_unsent_transport_error, wl._is_sent_transport_error):
         _assert_no_text_matching(fn)
 
 

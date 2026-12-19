@@ -6,6 +6,7 @@
 * **Estimated Monthly Spend**: < $1.00 (100% Free Tier Eligible)
 * **Lifespan**: 30-Day Sandbox Workload (`is_sandbox: true`, `sandbox_ttl_days: 30`)
 * **Primary Objective**: Test the base StackVend pipeline: single Cloud Run deployment, Pub/Sub topic and subscription vending, Cloud Storage bucket provisioning, and Firestore document writes.
+* **Access**: under the default **Private: Google sign-in (IAP)**, the run waits at plan approval with the warning `ACCESS.PUSH_UNDELIVERED_IAP` (**Messages will not be delivered**): IAP refuses the Pub/Sub push, so `POST /api/v1/tasks/process` is not called yet (the asynchronous half is not delivered; see [known limitations](../known-limitations.md)). Under **Private: IAM callers only** the push is delivered.
 
 ### 📝 Workload Form Submission Prompt (Copy & Paste)
 > Please deploy a lightweight, serverless webhook ingestion and asynchronous event routing service on Google Cloud Run. The system must expose a public `POST /api/v1/events` endpoint that validates incoming JSON payloads containing `event_type`, `source_system`, `payload`, and `timestamp`, and publishes valid messages to a Cloud Pub/Sub topic named `test-events-inbound`. Include a `GET /health` endpoint reporting system health, service name, and IaC engine.

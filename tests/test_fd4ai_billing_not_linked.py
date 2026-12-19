@@ -250,17 +250,31 @@ def test_express_typed_vending_failure_stops_the_run(monkeypatch):
     tfm.assert_not_called()
 
 
-@pytest.mark.parametrize("v_status,v_json", [
-    (200, {"project_id": "castor-exp-1", "github_repo": "org/exp-repo"}),   # vended
-    (500, {"detail": "some untyped vending error"}),                         # untyped: today's behaviour kept
-    (502, {"detail": {"error_class": "not an identifier"}}),
-])
-def test_negative_express_without_a_typed_vending_failure_is_unchanged(monkeypatch, v_status, v_json):
+def test_negative_express_without_a_typed_vending_failure_is_unchanged(monkeypatch):
     from test_exp7_express_destroy_approval import _run
-    wl, store, tfm = _express(monkeypatch, v_status, v_json)
+    wl, store, tfm = _express(monkeypatch, 200, {"project_id": "castor-exp-1", "github_repo": "org/exp-repo"})
     _run(wl)
     vending_writes = [d["stages"]["vending"] for path, d, _m in store.writes
                       if path == "pipeline_executions/tr-exp7" and "vending" in d.get("stages", {})]
     assert vending_writes[-1]["status"] == "SUCCESS"
     assert store.docs["workloads/exp-app"]["status"] == "ACTIVE"
     assert tfm.call_args.kwargs["path"] == "/deploy"
+
+
+@pytest.mark.parametrize("v_status,v_json", [
+    (500, {"detail": "some untyped vending error"}),
+    (502, {"detail": {"error_class": "not an identifier"}}),
+])
+def test_express_untyped_vending_failure_stops_the_run(monkeypatch, v_status, v_json):
+    from test_exp7_express_destroy_approval import _run
+    wl, store, tfm = _express(monkeypatch, v_status, v_json)
+    _run(wl)
+    pe, wdoc = store.docs["pipeline_executions/tr-exp7"], store.docs["workloads/exp-app"]
+    assert pe["status"] == "FAILED" and pe["error_class"] == "EXPRESS_VENDING_FAILED"
+    vending_stage = pe["stages"]["vending"]
+    assert vending_stage["status"] == "FAILED"
+    assert vending_stage["error_class"] == "EXPRESS_VENDING_FAILED"
+    assert vending_stage["http_status"] == v_status
+    assert all(pe["stages"][s]["status"] == "SKIPPED" for s in ("hcl_synthesis", "vcs_seed", "terraform"))
+    assert wdoc["status"] == "FAILED" and wdoc["failure_reason"].startswith("EXPRESS_VENDING_FAILED: ")
+    tfm.assert_not_called()

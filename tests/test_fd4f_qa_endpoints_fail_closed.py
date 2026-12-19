@@ -1,6 +1,7 @@
 """FD-4F QA-1..6 + red-team F1/F3/F6/F8/F9: the QA routes fail closed and persist commit-bound evidence."""
 
 import hermetic_guard  # noqa: F401,E402  (must stay the first import: tests/hermetic_guard.py)
+from platform_settings_defaults import default_platform_settings  # noqa: F401,E402  (autouse)
 
 from fastapi.testclient import TestClient
 

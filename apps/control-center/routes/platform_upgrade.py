@@ -33,7 +33,8 @@ POST /api/settings/platform-upgrade/{request_id}/maintenance/restore
 
 Refusals (HTTP 409 unless noted; `detail.code`): UPGRADER_NOT_INSTALLED (env unset/blank/not a topic name: the button
 is hidden), UPDATE_CHECK_OFF, RELEASE_SOURCE_INVALID, SOURCE_SETTING_CHANGED, UPGRADE_IN_PROGRESS (a lease is held),
-NO_TARGET (with `reason`: the last check is not OK + update_available + guard ALLOW), TARGET_CHANGED,
+NO_TARGET (with `reason`, incl. `OLDER_THAN_INSTALL`: the last check is not OK + update_available + not older than
+install + guard ALLOW), TARGET_CHANGED,
 WORKLOAD_RUNS_ACTIVE, REQUEST_ID_IN_USE, NOT_RETRYABLE, ROLLBACK_NOT_OFFERED, LEASE_ACTIVE, NO_LEASE,
 CONFIRMATION_MISMATCH (422), EXECUTIONS_UNKNOWN / MAINTENANCE_UNAVAILABLE / GUARD_DATABASE_UNAVAILABLE (503),
 TAG_UNRESOLVED / GITHUB_RATE_LIMITED / PUBLISH_FAILED (502).
@@ -56,7 +57,7 @@ import time
 import urllib.parse
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, StrictBool, StrictStr
@@ -105,6 +106,7 @@ REQ_STARTED = "STARTED"
 # REFUSED_<CODE> | FAILED_<STAGE>.
 SUCCESS_STATUSES = ("SUCCEEDED", "ROLLED_BACK")
 ROLLBACK_OFFERED_STATUSES = ("PARTIAL", "FAILED_CHECKING", "FAILED_DEPLOYING")
+STOP_STAGES = ("VERIFYING", "PREFLIGHT", "BUILDING", "DEPLOYING")
 
 # Button reasons (one line each; the dashboard shows the text, never builds its own).
 READY = "READY"
@@ -118,6 +120,9 @@ REASONS: Dict[str, str] = {
     "NO_RELEASES": "The release repository has no release yet, so there is nothing to install.",
     "COULD_NOT_CHECK": "The update check did not finish, so there is nothing to install yet. Check again.",
     "UP_TO_DATE": "This install runs the newest release.",
+    "OLDER_THAN_INSTALL": ("Part of this install (a service or job, or the platform Terraform) already runs a "
+                           "release newer than the newest release (see Platform version above), so installing it "
+                           "would be a downgrade. Wait for a newer release."),
     "MANIFEST_UNAVAILABLE": ("The newest release's release-manifest.json could not be read or is invalid, so it "
                              "cannot be installed from here."),
     "PLATFORM_STAMP_UNKNOWN": "The platform release of this install is unknown, so the button refuses (fail closed).",
@@ -200,7 +205,7 @@ def cc_terraform_ready() -> Dict[str, Any]:
 
 def cc_terraform_ready_for(view: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """For a finished request whose upgrader check is NOT_CHECKED: the CC's own check (cached per request); else None."""
-    if not view or not view.get("terminal") or not str(view.get("terraform_ready") or "").startswith("NOT_CHECKED"):
+    if not view or not view.get("terminal") or view.get("terraform_ready_state") != "NOT_CHECKED":
         return None
     rid = str(view.get("request_id") or "")
     now = clock()
@@ -535,7 +540,8 @@ def _confirm(typed: str) -> None:
 def button_state(installed: bool, source_view: Dict[str, Any], updates: Optional[Dict[str, Any]],
                  lease: Optional[str]) -> Dict[str, Any]:
     """Pure: the button's visibility, enabled state, reason code and one-line text, plus the target when there is one.
-    Shown only when the last check is OK with update_available and the guard says ALLOW (review §4)."""
+    Shown only when the last check is OK with update_available, no part of the install already runs a newer release,
+    and the guard says ALLOW (review §4)."""
     def out(reason: str, target: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         return {"visible": reason not in HIDDEN_REASONS, "enabled": reason == READY, "reason": reason,
                 "text": REASONS[reason], "target": target,
@@ -561,6 +567,8 @@ def button_state(installed: bool, source_view: Dict[str, Any], updates: Optional
     latest = updates.get("latest") or {}
     if not updates.get("update_available") or not latest.get("tag"):
         return out("UP_TO_DATE")
+    if pr.newest_older_than_floor(updates):
+        return out("OLDER_THAN_INSTALL")
     if not updates.get("manifest"):
         return out("MANIFEST_UNAVAILABLE")
     decision = (updates.get("guard") or {}).get("decision")
@@ -612,30 +620,195 @@ def _request_build_url(request_id: Any) -> str:
     return f"{_history_url()}&query={urllib.parse.quote(filt, safe='')}"
 
 
-def _components(progress: Dict[str, Any]) -> List[Dict[str, Any]]:
+def _log_progress_ignored(what: str, value: Any) -> None:
+    logger.warning("platform upgrade progress %s ignored: type=%s length=%s", what, type(value).__name__,
+                   len(value) if isinstance(value, (str, list, dict)) else "-")
+
+
+def _known_component_names(what: str, container: Any) -> Set[str]:
+    """The items (list) or keys (dict) of `container` that name a component. The rest are ignored with ONE warning
+    per field (container type and count of ignored items, never a value): the record is untrusted and the view is
+    rebuilt for every history entry on every poll."""
+    names: Set[str] = set()
+    ignored = 0
+    for item in container:
+        if isinstance(item, str) and item in rm.COMPONENT_KINDS:
+            names.add(item)
+        else:
+            ignored += 1
+    if ignored:
+        logger.warning("platform upgrade progress %s ignored: type=%s count=%d", what, type(container).__name__,
+                       ignored)
+    return names
+
+
+def _skipped_names(progress: Dict[str, Any]) -> Set[str]:
+    preflight = progress.get("preflight")
+    if preflight is None:
+        return set()
+    if not isinstance(preflight, dict):
+        _log_progress_ignored("preflight", preflight)
+        return set()
+    skipped = preflight.get("skipped")
+    if not isinstance(skipped, list):
+        _log_progress_ignored("preflight.skipped", skipped)
+        return set()
+    return _known_component_names("preflight.skipped items", skipped)
+
+
+def _unavailable_names(progress: Dict[str, Any]) -> Set[str]:
+    plan = progress.get("rollback_plan")
+    if plan is None:
+        return set()
+    if not isinstance(plan, dict):
+        _log_progress_ignored("rollback_plan", plan)
+        return set()
+    unavail = plan.get("unavailable")
+    if unavail is None:
+        return set()
+    if not isinstance(unavail, dict):
+        _log_progress_ignored("rollback_plan.unavailable", unavail)
+        return set()
+    return _known_component_names("rollback_plan.unavailable keys", unavail)
+
+
+def _not_updated_reason(progress: Dict[str, Any], name: str, kind: Any, status: Any, stage: Any,
+                        unavailable: Set[str]) -> str:
+    if kind == KIND_ROLLBACK:
+        if name in unavailable:
+            return "no valid rollback target"
+        plan = progress.get("rollback_plan")
+        targets = plan.get("targets") if isinstance(plan, dict) else None
+        if isinstance(targets, dict) and name not in targets:
+            return "not part of the update it rolls back"
+        return "not rolled back by this request"
+    if changed_nothing(progress) and isinstance(stage, str) and stage in STOP_STAGES:
+        return f"not updated by this request (it stopped at {stage})"
+    if status not in SUCCESS_STATUSES:
+        return "not updated by this request (see the build log)"
+    return "not updated by this request"
+
+
+def _rolled_back_row(name: str, check: Any) -> Tuple[str, str]:
+    entry = check.get(name) if isinstance(check, dict) else None
+    if not isinstance(entry, dict):
+        return "ROLLED_BACK_NOT_CHECKED", "rolled back; its health was not checked (see the build log)"
+    if entry.get("ok") is True:
+        return "ROLLED_BACK", ""
+    raw = entry.get("reason")
+    if isinstance(raw, str) and raw:
+        return "CHECK_FAILED", "rolled back, but " + raw[:300]
+    return "CHECK_FAILED", "rolled back, but its health check failed"
+
+
+def _upgrader_readiness(progress: Dict[str, Any]) -> Tuple[str, str]:
+    if "terraform_ready" not in progress:
+        return "ABSENT", ""
+    raw = progress["terraform_ready"]
+    if not isinstance(raw, str):
+        return "UNKNOWN", ""
+    if raw == "":
+        return "FAILED_TO_RUN", ""
+    head, sep, rest = raw.partition(": ")
+    if head == "READY" and not sep:
+        return "READY", ""
+    if head in ("NOT_CHECKED", "CHECK_FAILED") and (not sep or bool(rest)):
+        return head, rest[:300]
+    return "UNKNOWN", ""
+
+
+def _readiness_row(row: Dict[str, Any], state: str, reason: str, kind: Any) -> Dict[str, Any]:
+    if row.get("name") != "mcp-terraform-server" or state in ("READY", "ABSENT"):
+        return row
+    result = row.get("result")
+    prefix = "rolled back, but " if kind == KIND_ROLLBACK else ""
+    if result in ("OK", "ROLLED_BACK", "DEPLOYED", "ROLLED_BACK_NOT_CHECKED"):
+        if state == "CHECK_FAILED":
+            msg = f"readiness check failed: {reason}" if reason else "readiness check failed"
+            return {**row, "result": "CHECK_FAILED", "reason": prefix + msg}
+        if state == "FAILED_TO_RUN":
+            return {**row, "result": "CHECK_FAILED",
+                    "reason": prefix + "the readiness check could not run (see the build log)"}
+    if result in ("OK", "ROLLED_BACK"):
+        if state == "NOT_CHECKED":
+            return {**row, "result": "READINESS_NOT_CHECKED",
+                    "reason": "its readiness was not checked (the Control Center checks the newest request only)"}
+        if state == "UNKNOWN":
+            return {**row, "result": "READINESS_NOT_CHECKED", "reason": "its readiness result could not be read"}
+    return row
+
+
+def _cc_readiness_row(row: Dict[str, Any], kind: Any, cc: Dict[str, Any]) -> Dict[str, Any]:
+    if row.get("name") != "mcp-terraform-server" or row.get("result") != "READINESS_NOT_CHECKED":
+        return row
+    cc_state = cc.get("state")
+    if cc_state == CC_READY:
+        return {**row, "result": "ROLLED_BACK" if kind == KIND_ROLLBACK else "OK", "reason": ""}
+    if cc_state == CC_NOT_READY:
+        prefix = "rolled back, but " if kind == KIND_ROLLBACK else ""
+        cc_reason = str(cc.get("reason") or "")[:300]
+        checked_at = str(cc.get("checked_at") or "")
+        msg = f"readiness check failed (checked by the Control Center at {checked_at})"
+        if cc_reason:
+            msg = f"{msg}: {cc_reason}"
+        return {**row, "result": "CHECK_FAILED", "reason": prefix + msg}
+    return {**row, "result": "READINESS_NOT_CHECKED", "reason": "its readiness was not checked"}
+
+
+def _with_cc_readiness(view: Dict[str, Any], cc: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if cc is None or not view.get("components"):
+        return view
+    kind = view.get("kind")
+    return {**view, "components": [_cc_readiness_row(r, kind, cc) for r in view["components"]]}
+
+
+def _apply_cc_readiness(current: Dict[str, Any],
+                        history: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    cc = cc_terraform_ready_for(current)
+    updated_current = _with_cc_readiness({**current, "terraform_ready_cc": cc}, cc)
+    rid = current.get("request_id")
+    updated_history = [_with_cc_readiness(h, cc) if h.get("request_id") == rid else h for h in history]
+    return updated_current, updated_history
+
+
+def _components(progress: Dict[str, Any], *, terminal: bool = False, kind: Any = None, status: Any = None,
+                stage: Any = None, readiness: Optional[Tuple[str, str]] = None) -> List[Dict[str, Any]]:
     built = progress.get("built") if isinstance(progress.get("built"), dict) else {}
     deployed = progress.get("deployed") if isinstance(progress.get("deployed"), dict) else {}
-    check = progress.get("check") if isinstance(progress.get("check"), dict) else {}
+    raw_check = progress.get("check")
+    check = raw_check if isinstance(raw_check, dict) else {}
     previous = progress.get("previous") if isinstance(progress.get("previous"), dict) else {}
     rolled = progress.get("rolled_back") if isinstance(progress.get("rolled_back"), dict) else {}
+    skipped = _skipped_names(progress)
+    unavailable = _unavailable_names(progress) if terminal and kind == KIND_ROLLBACK else set()
+    readiness_state, readiness_reason = readiness if readiness is not None else _upgrader_readiness(progress)
     rows = []
-    for name, kind, _ in rm.COMPONENTS:
+    for name, comp_kind, _ in rm.COMPONENTS:
         c = check.get(name) if isinstance(check.get(name), dict) else None
+        reason = str(c.get("reason") or "")[:300] if c is not None else ""
         if name in rolled:
-            result = "ROLLED_BACK"
+            result, reason = _rolled_back_row(name, raw_check)
         elif c is not None:
             result = "OK" if c.get("ok") is True else "CHECK_FAILED"
         elif name in deployed:
             result = "DEPLOYED"
         elif name in built:
             result = "BUILT"
+        elif name in skipped:
+            result = "SKIPPED"
+            reason = "not on this install"
+        elif terminal:
+            result = "NOT_UPDATED"
+            reason = _not_updated_reason(progress, name, kind, status, stage, unavailable)
         else:
             result = "PENDING"
         prev = previous.get(name) if isinstance(previous.get(name), dict) else {}
-        rows.append({"name": name, "kind": kind, "result": result, "built": name in built,
-                     "deployed": name in deployed,
-                     "reason": str(c.get("reason") or "")[:300] if c is not None else "",
-                     "previous_revision": prev.get("revision") if isinstance(prev.get("revision"), str) else ""})
+        row = {"name": name, "kind": comp_kind, "result": result, "built": name in built,
+               "deployed": name in deployed, "reason": reason,
+               "previous_revision": prev.get("revision") if isinstance(prev.get("revision"), str) else ""}
+        if terminal and name == "mcp-terraform-server":
+            row = _readiness_row(row, readiness_state, readiness_reason, kind)
+        rows.append(row)
     return rows
 
 
@@ -659,6 +832,7 @@ def request_view(rid: str, req: Dict[str, Any], progress: Optional[Dict[str, Any
     rollback_offered = (kind == KIND_UPGRADE and status in ROLLBACK_OFFERED_STATUSES and _nonempty_map(previous))
     retry_offered = terminal and status not in SUCCESS_STATUSES
     maint = req.get("maintenance") if isinstance(req.get("maintenance"), dict) else {}
+    readiness_state, readiness_reason = _upgrader_readiness(p)
     return {
         "request_id": rid, "kind": kind, "target_tag": req.get("target_tag"), "release": req.get("release"),
         "expected_commit": req.get("expected_commit"), "requested_by": req.get("requested_by"),
@@ -669,8 +843,11 @@ def request_view(rid: str, req: Dict[str, Any], progress: Optional[Dict[str, Any
         "build_id": build_id, "build_url": _build_url(build_id),
         "cloud_build_pending_url": _request_build_url(rid) if status == "WAITING_FOR_BUILD" and upgrade_topic()[0] else "",
         "started_at": p.get("started_at"), "updated_at": p.get("updated_at"),
-        "terraform_ready": p.get("terraform_ready") if isinstance(p.get("terraform_ready"), str) else "",
-        "components": _components(p) if progress is not None else [],
+        "terraform_ready": p["terraform_ready"][:2000] if isinstance(p.get("terraform_ready"), str) else "",
+        "terraform_ready_state": readiness_state,
+        "components": (_components(p, terminal=terminal, kind=kind, status=status, stage=p.get("stage"),
+                                   readiness=(readiness_state, readiness_reason))
+                       if progress is not None else []),
         "waiting_text": waiting_text() if status == "WAITING_FOR_BUILD" else "",
         "rollback_offered": rollback_offered, "retry_offered": retry_offered,
         "maintenance": {"before": maint.get("before"), "set_by_upgrade": maint.get("set") is True,
@@ -821,7 +998,7 @@ def get_platform_upgrade(request: Request):
     if current is None and history:
         current = history[0]
     if current is not None:
-        current = {**current, "terraform_ready_cc": cc_terraform_ready_for(current)}
+        current, history = _apply_cc_readiness(current, history)
     # the newest finished request that managed maintenance decides the banner (a later success supersedes a failure)
     last = None if lease else next((h for h in history if h["maintenance"]["set_by_upgrade"] and h["terminal"]), None)
     if last and last["maintenance"]["restore_error"] and not last["maintenance"]["restored_at"]:

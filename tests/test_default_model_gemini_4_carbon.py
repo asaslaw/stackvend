@@ -356,22 +356,92 @@ def _env_blocks(node):
             yield from _env_blocks(x)
 
 
+def _load_platform_tf(hcl2_mod, rel_path):
+    with open(os.path.join(REPO, "infra", "platform", rel_path), encoding="utf-8") as f:
+        return hcl2_mod.load(f)
+
+
+def _locals_map(doc):
+    return {k: v for block in doc.get("locals", []) for k, v in block.items()}
+
+
+def _contains_hcl_key(node, key):
+    if isinstance(node, dict):
+        return (any(str(k).strip('"') == key for k in node)
+                or any(_contains_hcl_key(v, key) for v in node.values()))
+    if isinstance(node, list):
+        return any(_contains_hcl_key(x, key) for x in node)
+    if isinstance(node, str):
+        return key in node
+    return False
+
+
+def _stage_runner_job_env_for_each(sr_doc):
+    for res in sr_doc.get("resource", []):
+        job = (res.get("google_cloud_run_v2_job") or {}).get("stage_runner")
+        if job:
+            container = job["template"][0]["template"][0]["containers"][0]
+            return [d["env"]["for_each"] for d in container.get("dynamic", []) if isinstance(d, dict) and "env" in d]
+    raise AssertionError("google_cloud_run_v2_job.stage_runner not found")
+
+
 def test_platform_terraform_sets_global_gemini_location_wherever_it_sets_the_model():
     """The agents' clients use GEMINI_LOCATION (code default "global"); the platform Terraform sets it to "global"
     on every service and job that gets GEMINI_MODEL, whatever the install region."""
     import hcl2
-    with open(os.path.join(REPO, "infra", "platform", "main.tf")) as f:
-        doc = hcl2.load(f)
+    reason = ("changing GEMINI_LOCATION from \"global\" needs per-call Vertex location support in every model "
+              "client first")
+    doc = _load_platform_tf(hcl2, "main.tf")
     envs = [e for e in _env_blocks(doc) if isinstance(e, dict)]
     names = [str(e.get("name", "")).strip('"') for e in envs]
     locs = [str(e.get("value", "")).strip('"') for e in envs if str(e.get("name", "")).strip('"') == "GEMINI_LOCATION"]
-    assert names.count("GEMINI_MODEL") >= 1 and names.count("GEMINI_LOCATION") == names.count("GEMINI_MODEL")
+    assert names.count("GEMINI_MODEL") >= 1 and names.count("GEMINI_LOCATION") == names.count("GEMINI_MODEL"), reason
     # STAGE-JOB-RUNNER: the services read the value from infra/platform/stage_runner.tf local.platform_service_env
     # (also the stage-runner job's env); follow that one reference.
-    with open(os.path.join(REPO, "infra", "platform", "stage_runner.tf")) as f:
-        common = hcl2.load(f)["locals"][0]["platform_service_env"]
+    sr_doc = _load_platform_tf(hcl2, "stage_runner.tf")
+    sr_locals = _locals_map(sr_doc)
+    common = sr_locals["platform_service_env"]
     locs = [common["GEMINI_LOCATION"] if loc == '${local.platform_service_env["GEMINI_LOCATION"]}' else loc for loc in locs]
-    assert set(locs) == {"global"}
+    assert set(locs) == {"global"}, reason
+
+    # 1. stage-runner job's env is the merge of local.platform_service_env, carrying GEMINI_LOCATION = "global".
+    assert _stage_runner_job_env_for_each(sr_doc) == ["${local.stage_runner_env}"], reason
+    sr_env = str(sr_locals["stage_runner_env"])
+    assert "merge(" in sr_env and "local.platform_service_env" in sr_env, reason
+    assert not _contains_hcl_key(sr_env, "GEMINI_LOCATION"), reason
+
+    # 2. No dynamic "env" content block or per-service / per-job env map feeding main.tf defines GEMINI_LOCATION.
+    dyn_content_names = [
+        str(c.get("name", "")).strip('"')
+        for e in envs
+        for c in e.get("content", [])
+        if isinstance(c, dict)
+    ]
+    assert "GEMINI_LOCATION" not in dyn_content_names, reason
+
+    tf_locals = {
+        "main.tf": _locals_map(doc),
+        "stage_runner.tf": sr_locals,
+        "destructive_guard.tf": _locals_map(_load_platform_tf(hcl2, "destructive_guard.tf")),
+        "tf_runner_identity.tf": _locals_map(_load_platform_tf(hcl2, "tf_runner_identity.tf")),
+        "platform_upgrader.tf": _locals_map(_load_platform_tf(hcl2, "platform_upgrader.tf")),
+    }
+    per_target_env_maps = (
+        ("main.tf", "c10_job_env"),
+        ("stage_runner.tf", "gateway_service_env"),
+        ("destructive_guard.tf", "guard_service_env"),
+        ("destructive_guard.tf", "guard_job_env"),
+        ("tf_runner_identity.tf", "tf_runner_service_env"),
+        ("tf_runner_identity.tf", "tf_runner_job_env"),
+        ("tf_runner_identity.tf", "tf_applier_runner_env"),
+        ("tf_runner_identity.tf", "git_server_runner_env"),
+        ("platform_upgrader.tf", "platform_upgrader_service_env"),
+    )
+    for rel_file, local_name in per_target_env_maps:
+        assert local_name in tf_locals[rel_file], f"{rel_file}: missing local.{local_name}"
+        assert not _contains_hcl_key(tf_locals[rel_file][local_name], "GEMINI_LOCATION"), (
+            f"{rel_file}: local.{local_name} defines GEMINI_LOCATION; {reason}"
+        )
 
 
 def test_agent_clients_default_to_the_global_location(monkeypatch):
@@ -382,6 +452,19 @@ def test_agent_clients_default_to_the_global_location(monkeypatch):
     with patch.dict(os.environ, {"PROJECT_ID": "", "GOOGLE_CLOUD_PROJECT": "", "GEMINI_API_KEY": ""}):
         assert ArchitectAgent(project_id="").location == "global"
         assert DeveloperAgent(project_id="").location == "global"
+
+
+def test_compliance_agent_defaults_to_the_global_location(monkeypatch):
+    monkeypatch.delenv("GEMINI_LOCATION", raising=False)
+    monkeypatch.delenv("VERTEX_LOCATION", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("PROJECT_ID", "mock-stackvend-project")
+    made = []
+    with patch("google.genai.Client", lambda **kw: made.append(kw) or SimpleNamespace()):
+        from compliance_agent.handler import ComplianceAgentHandler
+        agent = ComplianceAgentHandler()
+    assert agent.location == "global"
+    assert made == [{"vertexai": True, "project": "mock-stackvend-project", "location": "global"}]
 
 
 @pytest.mark.parametrize("model,expected", [(PRIMARY, "global"), (HYDROGEN, "global"), (CARBON, "global"),

@@ -14,6 +14,8 @@ from typing import Any, Dict, List, Mapping, Optional
 
 from pydantic import BaseModel, Field
 
+import stage_deadline
+
 from shared.agent_evaluator import get_evaluation_model
 from shared.artifact_ownership import WORKLOAD_ROOT
 from shared.iac_intent import INTENT_PATH   # JUDGE-NAMED-INTENT-REMOVAL: the entries a directive can name
@@ -375,7 +377,8 @@ def evaluate_adherence_lens(
         # JUDGE-LEVEL-FAMILY-CONFIG (RT low #1): an answer that fails the full strict validation below is asked again
         # once (judge.call)
         raw_response = judge.call(prompt, target_model, response_schema=adherence_response_schema(bool(handled), iam_policy),
-                                  validate=_strict_reply,
+                                  validate=_strict_reply, lens="adherence",
+                                  trace_id=getattr(stage_deadline.current(), "trace_id", None),
                                   **({"deadline": deadline} if deadline is not None else {}))
     except judge.JudgeUnavailableError as e:
         raise LensUnavailableError(f"adherence lens: {e}") from e

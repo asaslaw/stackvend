@@ -62,6 +62,36 @@ revision, and the anonymous GET is redirected to Google sign-in: PASS (exit 0). 
 (permission denied)" (exit 5), never a pass. With no access record it also reads the service's iapEnabled.
 The `access` line also names the workload's region (`workloads/{pid}.region`; a legacy record without one follows
 --region).
+--push-checks (opt-in, default off; FD-281; needs roles/pubsub.viewer + roles/monitoring.viewer in the child project,
+or roles/viewer there) asks whether Pub/Sub delivered to the workload, from Google's own metric, never from anything
+the workload wrote. It runs after the health check, and only once the child is confirmed inside the managed folder and
+its complete Cloud Run listing was read. Read-only GETs: the child's subscriptions (every page) and the
+pubsub.googleapis.com/subscription/push_request_count series, summed per subscription and (response_class,
+response_code) over a window that starts one minute before the run record's completed_at (else the last 60 minutes;
+--push-window-min N overrides; never more than 7 days back). A push subscription is checked when its endpoint's host is
+exactly the host of the `uri` or a `urls` entry of a service in that listing (both run.app forms, any service, not
+only the probed one); its name must then be projects/<child>/subscriptions/<id> exactly (else RECORD_VALUE_REFUSED).
+Other push subscriptions are counted (PUSH_ENDPOINT_OUTSIDE_WORKLOAD: n), never named, never checked; the listing is
+the workload's region only, so a push to a service in another region counts there. Nothing is ever sent to a push
+endpoint. One `push` line per checked subscription (`<service>  subscription <id>: <verdict>  <counts>`, worst
+verdict first, at most 20 lines and 8 label pairs a line), and one verdict for the run: the worst of the checked
+subscriptions (PUSH_FAILING, then PUSH_NO_TRAFFIC, PUSH_REFUSED_IAP_LIMIT, PUSH_DELIVERED); the counted outside
+subscriptions are not part of it. The verdicts:
+  PUSH_DELIVERED          a non-zero count with response_class "ack"
+  PUSH_REFUSED_IAP_LIMIT  every non-zero count is exactly (remote_server_4xx, auth_required_401) and the service has
+                          iapEnabled true: Pub/Sub's push token is refused by IAP (the documented PUSH-IAP-LIMIT)
+  PUSH_FAILING            any other non-ack answer (an unknown class counts as non-ack)
+  PUSH_NO_TRAFFIC         no non-zero count, also after one re-read 5 minutes later (inside --timeout-min)
+  PUSH_NOT_CHECKED        the listing is complete and no push subscription delivers to a confirmed service
+A refused read is ERROR (permission denied), a 403 whose google.rpc.ErrorInfo reason is SERVICE_DISABLED is
+API_NOT_ENABLED, and any read that cannot decide (no answer, 429 or a 5xx three times, another 4xx, an answer of
+another shape, a series without its project or subscription label, more than 20 pages) is PUBSUB_API_UNAVAILABLE or
+MONITORING_API_UNAVAILABLE: exit 5, the RESULT token `ERROR (push: <class>)`, never a verdict. The RESULT line carries
+the verdict; when the push result sets the exit code it leads (`FAIL (PUSH_FAILING), health ...`,
+`DEPLOYED, PUSH_REFUSED_IAP_LIMIT, health ...`), otherwise it ends the line (`PASS, PUSH_DELIVERED`).
+PUSH_FAILING exits 4. --expect-push (gate runs; implies --push-checks) also makes PUSH_NO_TRAFFIC and PUSH_NOT_CHECKED
+exit 4 and PUSH_REFUSED_IAP_LIMIT exit 7.
+A push result never lowers a worse exit: 4 > 5 > 7 > 6 > 0.
 
 Printing: everything goes through one writer that drops non-printable characters except newline, and every field
 taken from a record or a response is also put on one line, so no answer can forge a line such as `RESULT: PASS`. A
@@ -80,6 +110,8 @@ Sources (all read-only):
   Cloud Run  child project services (every page)      the service URL is confirmed; PRIVATE_IAM: the IAM policy
   Cloud Run  child project revision                   (--child-checks, IAP) ready revision, startup probe
   Logging    child project run.googleapis.com/varlog/system   (--child-checks, IAP) the startup probe result
+  Pub/Sub    child project subscriptions (every page) (--push-checks) push endpoints and names
+  Monitoring child project push_request_count         (--push-checks) push answers per subscription and label pair
   HTTPS      <confirmed service_url>/health          final check (per access mode, above)
 
 Exit codes: 0 pass; 1 the pipeline failed; 2 usage; 3 timed out; 4 deployed but /health failed, the service URL was
@@ -87,6 +119,10 @@ refused or not confirmed, or ACCESS_RECORD_MISMATCH; 5 prerequisite missing (gcl
 records, the managed folder or the child project), RECORD_VALUE_REFUSED, CLOUD_RUN_API_UNAVAILABLE,
 ANCESTRY_UNAVAILABLE or API_ANSWER_TOO_LARGE; 6 deployed, health not probed
 (PRIVATE_IAP with IAP shown in front, PRIVATE_IAM with a user login, or no access record and a private answer).
+With --push-checks: 4 also for PUSH_FAILING (and, with --expect-push, PUSH_NO_TRAFFIC and PUSH_NOT_CHECKED); 5 also for
+a refused or failed push read (roles/pubsub.viewer + roles/monitoring.viewer in the child project); 7 deployed, a
+documented limitation measured (PUSH_REFUSED_IAP_LIMIT with --expect-push, until the internal push receiver ships).
+Precedence 4 > 5 > 7 > 6 > 0.
 """
 import argparse
 import base64
@@ -102,6 +138,9 @@ import urllib.parse
 
 EXIT_PASS, EXIT_FAILED, EXIT_USAGE, EXIT_TIMEOUT, EXIT_PROBE, EXIT_PREREQ, EXIT_NOT_PROBED = (
     0, 1, 2, 3, 4, 5, 6)
+EXIT_KNOWN_LIMITATION = 7   # FD-281: deployed, a documented limitation measured (PUSH_REFUSED_IAP_LIMIT, --expect-push)
+# FD-281: the exit codes a deployed run can end with, worst first; a later check never lowers an earlier, worse one
+EXIT_PRECEDENCE = (EXIT_PROBE, EXIT_PREREQ, EXIT_KNOWN_LIMITATION, EXIT_NOT_PROBED, EXIT_PASS)
 
 FIRESTORE = "https://firestore.googleapis.com/v1"
 WORKFLOWS = "https://workflowexecutions.googleapis.com/v1"
@@ -109,6 +148,8 @@ RUN_API = "https://run.googleapis.com/v2"
 CLOUDBUILD = "https://cloudbuild.googleapis.com/v1"
 LOGGING = "https://logging.googleapis.com/v2"
 CRM_V1 = "https://cloudresourcemanager.googleapis.com/v1"
+PUBSUB = "https://pubsub.googleapis.com/v1"             # FD-281 --push-checks: the child's subscriptions
+MONITORING = "https://monitoring.googleapis.com/v3"     # FD-281 --push-checks: the push_request_count metric
 
 # workloads/{pid}.access.mode: the exact AccessMode enum of the Control Center (shared/access_policy.py)
 PUBLIC_APP, PRIVATE_IAM, PRIVATE_IAP = "PUBLIC_APP", "PRIVATE_IAM", "PRIVATE_IAP"
@@ -173,7 +214,8 @@ PUBLIC_MEMBERS = ("allUsers", "allAuthenticatedUsers")
 AUTH_HEADER = "Authorization"                          # Google API reads only (the access token)
 # FD-102 R5: the only hosts an `Authorization` header (the operator's access token) is ever sent to
 GOOGLE_API_HOSTS = frozenset(urllib.parse.urlsplit(base).hostname
-                             for base in (FIRESTORE, WORKFLOWS, RUN_API, CLOUDBUILD, LOGGING, CRM_V1))
+                             for base in (FIRESTORE, WORKFLOWS, RUN_API, CLOUDBUILD, LOGGING, CRM_V1, PUBSUB,
+                                          MONITORING))
 MAX_BODY_BYTES = 1024 * 1024   # FD-102 A3: a workload's answer: curl --max-filesize, and the body is cut to it
 GOOGLE_API_MAX_BYTES = 16 * 1024 * 1024   # a Google API answer: curl --max-filesize; larger is API_ANSWER_TOO_LARGE
 CURL_FILESIZE_EXCEEDED = 63               # curl's exit code when --max-filesize stops a transfer
@@ -199,8 +241,36 @@ DETAIL_LIMIT = 2048
 # `stage:<name>` so a record can never fill (or spoof) one of them
 CANARY_ROWS = frozenset({"health", "qa_job", "qa_result", "tf_applier", "cloud_build", "submit", "access", "confirmed",
                          "refused", "service_url", "record", "run", "pipeline", "workflow", "WAITING", "timeout",
-                         "iap_browser"})
+                         "iap_browser", "push"})
 TOKEN_TTL_S = 30 * 60
+
+# FD-281 (--push-checks / --expect-push): did Pub/Sub deliver to the workload? Google's own metric is the evidence,
+# never anything the workload wrote. The verdicts, per matched push subscription and overall:
+PUSH_DELIVERED = "PUSH_DELIVERED"                   # a non-zero count with response_class "ack"
+PUSH_REFUSED_IAP_LIMIT = "PUSH_REFUSED_IAP_LIMIT"   # only (remote_server_4xx, auth_required_401), service iapEnabled
+PUSH_FAILING = "PUSH_FAILING"                       # any other non-ack answer (an unknown class counts as non-ack)
+PUSH_NO_TRAFFIC = "PUSH_NO_TRAFFIC"                 # no non-zero count in the window, after one re-read
+PUSH_NOT_CHECKED = "PUSH_NOT_CHECKED"               # complete listing, no push subscription to a confirmed service
+PUSH_ENDPOINT_OUTSIDE_WORKLOAD = "PUSH_ENDPOINT_OUTSIDE_WORKLOAD"   # push subscriptions to any other host (counted)
+PUBSUB_API_UNAVAILABLE = "PUBSUB_API_UNAVAILABLE"
+MONITORING_API_UNAVAILABLE = "MONITORING_API_UNAVAILABLE"
+PUSH_RANK = (PUSH_FAILING, PUSH_NO_TRAFFIC, PUSH_NOT_CHECKED, PUSH_REFUSED_IAP_LIMIT, PUSH_DELIVERED)   # worst first
+PUSH_METRIC = "pubsub.googleapis.com/subscription/push_request_count"
+PUSH_ACK = "ack"
+PUSH_IAP_PAIR = ("remote_server_4xx", "auth_required_401")   # pinned from the live ex01-p9b answer (fixture)
+PUSH_LINES_MAX = 20
+PUSH_REREAD_S = 300                  # points can be invisible for up to 120 s: one re-read 5 minutes later
+PUSH_WINDOW_DEFAULT_MIN = 60         # no completed_at on the run record: the last hour
+PUSH_WINDOW_MAX_MIN = 7 * 24 * 60    # the window never reaches back further than a week
+PUSH_READ_DENIED = ("permission denied (the push check needs roles/pubsub.viewer and roles/monitoring.viewer in the "
+                    "child project, or roles/viewer; or the API is not enabled in the child project)")
+PUSH_API_NOT_ENABLED = "API_NOT_ENABLED"            # 403 whose google.rpc.ErrorInfo reason is SERVICE_DISABLED
+ERROR_INFO_TYPE = "type.googleapis.com/google.rpc.ErrorInfo"
+SERVICE_DISABLED = "SERVICE_DISABLED"               # google.rpc.ErrorInfo.reason of a disabled API (exact value)
+PUSH_PAIRS_MAX = 8                                  # label pairs shown on one push line
+INT64_MAX = 2 ** 63 - 1
+INT64_COUNT_RE = re.compile(r"[0-9]{1,19}")
+SUB_ID_PATTERN = r"[A-Za-z][A-Za-z0-9._~+-]{2,254}"   # Pub/Sub's own id grammar; `%` is refused, never decoded
 
 
 class Refused(Exception):
@@ -337,6 +407,126 @@ def matching_service(url, services):
                     and without_one_trailing_slash(candidate) == wanted):
                 return svc, candidate
     return None, None
+
+
+# ---------------------------------------------------------------------------------------------------- FD-281 push
+def https_host(url):
+    """FD-281: the hostname of a printable https URL whose authority is the host alone (no userinfo, no port, not
+    even an empty one; uppercase is lowercased by urlsplit), else None. Never raises (ValueError caught, as
+    redirect_host)."""
+    if not isinstance(url, str) or not url or not url.isprintable():
+        return None
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname
+    except ValueError:
+        return None
+    if parts.scheme != "https" or not host or parts.netloc.lower() != host:
+        return None
+    return host
+
+
+def run_app_hosts(services):
+    """FD-281: {host: service} for every service of the confirmed Cloud Run listing: the host of its `uri` and of
+    every `urls` entry (both run.app forms) that is a Cloud Run run.app host (RUN_APP_HOST_RE, fullmatch)."""
+    hosts = {}
+    for svc in services or []:
+        if not isinstance(svc, dict):
+            continue
+        urls = svc.get("urls")
+        for candidate in [svc.get("uri")] + (list(urls) if isinstance(urls, list) else []):
+            host = https_host(candidate)
+            if host and RUN_APP_HOST_RE.fullmatch(host):
+                hosts.setdefault(host, svc)
+    return hosts
+
+
+def push_count(value):
+    """FD-281: a Monitoring int64Value (a decimal string; an int is taken too), else None: never a bool, a negative,
+    a float or text."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if 0 <= value <= INT64_MAX else None
+    if isinstance(value, str) and INT64_COUNT_RE.fullmatch(value) and int(value) <= INT64_MAX:
+        return int(value)
+    return None
+
+
+def error_info_reasons(data):
+    """FD-281: the `reason` of every google.rpc.ErrorInfo in a Google API error answer (`error.details[]`, matched by
+    its exact `@type`; a structured field, not the message text). An empty set for anything else."""
+    err = data.get("error") if isinstance(data, dict) else None
+    details = err.get("details") if isinstance(err, dict) else None
+    if not isinstance(details, list):
+        return set()
+    return {d.get("reason") for d in details
+            if isinstance(d, dict) and d.get("@type") == ERROR_INFO_TYPE and isinstance(d.get("reason"), str)}
+
+
+def push_verdict(counts, iap_enabled):
+    """FD-281: one subscription's verdict from its counts {(response_class, response_code): n}. Exact label pairs only;
+    PUSH_REFUSED_IAP_LIMIT also needs the matched service's iapEnabled exactly true (a workload's own 401 with IAP off
+    is PUSH_FAILING)."""
+    nonzero = {pair for pair, n in counts.items() if n > 0}
+    if not nonzero:
+        return PUSH_NO_TRAFFIC
+    if any(cls == PUSH_ACK for cls, _code in nonzero):
+        return PUSH_DELIVERED
+    if iap_enabled is True and nonzero == {PUSH_IAP_PAIR}:
+        return PUSH_REFUSED_IAP_LIMIT
+    return PUSH_FAILING
+
+
+def push_pairs_text(pairs):
+    """FD-281: a subscription's counts as `class/code=n, ...` (sorted, at most PUSH_PAIRS_MAX, then `and n more`)."""
+    shown = [f"{one_line(cls, 40)}/{one_line(code, 40)}={n}" for (cls, code), n in sorted(pairs.items())]
+    if len(shown) > PUSH_PAIRS_MAX:
+        shown = shown[:PUSH_PAIRS_MAX] + [f"and {len(shown) - PUSH_PAIRS_MAX} more"]
+    return ", ".join(shown) or "no requests"
+
+
+def push_exit(verdict, expect_push):
+    """FD-281: the exit code a push verdict asks for. PUSH_FAILING is a failure (4) either way; only --expect-push
+    (a gate run) makes no traffic or no checked subscription a failure, and the IAP limit exit 7."""
+    if verdict == PUSH_FAILING:
+        return EXIT_PROBE
+    if not expect_push:
+        return EXIT_PASS
+    if verdict in (PUSH_NO_TRAFFIC, PUSH_NOT_CHECKED):
+        return EXIT_PROBE
+    if verdict == PUSH_REFUSED_IAP_LIMIT:
+        return EXIT_KNOWN_LIMITATION
+    return EXIT_PASS
+
+
+def worse_exit(a, b):
+    """FD-281: the worse of two exit codes by EXIT_PRECEDENCE (4 > 5 > 7 > 6 > 0); a code outside it is kept."""
+    def rank(code):
+        return EXIT_PRECEDENCE.index(code) if code in EXIT_PRECEDENCE else -1
+    return a if rank(a) <= rank(b) else b
+
+
+def push_window_start(completed_at, window_min, now):
+    """FD-281: (window start, where it came from). An operator's --push-window-min, else one minute before the run
+    record's completed_at (platform-written), else the last PUSH_WINDOW_DEFAULT_MIN minutes; never further back than
+    PUSH_WINDOW_MAX_MIN."""
+    done = parse_time(completed_at)
+    if window_min:
+        start, source = now - datetime.timedelta(minutes=window_min), f"--push-window-min {window_min}"
+    elif done is not None and done < now:
+        start, source = done - datetime.timedelta(minutes=1), "one minute before the run record's completed_at"
+    else:
+        start = now - datetime.timedelta(minutes=PUSH_WINDOW_DEFAULT_MIN)
+        source = f"no completed_at on the run record: the last {PUSH_WINDOW_DEFAULT_MIN} minutes"
+    earliest = now - datetime.timedelta(minutes=PUSH_WINDOW_MAX_MIN)
+    if start < earliest:
+        start, source = earliest, f"{source}, cut to the last {PUSH_WINDOW_MAX_MIN} minutes"
+    return start, source
+
+
+def rfc3339(t):
+    return t.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def folder_id(value):
@@ -728,6 +918,62 @@ class Reader:
                 return status, services
         return status, None
 
+    def _read_pages(self, url_for, key):
+        """FD-281: (status, items) of a paged GET listing (every page), or (status, None) when a page could not be
+        read, its `key` is not a list, a page token is not a printable str, or the listing is longer than
+        LIST_MAX_PAGES pages. The google.rpc.ErrorInfo reasons of a failed page are kept in last_error_reasons."""
+        items, token, status = [], "", 0
+        self.last_error_reasons = set()
+        for _ in range(LIST_MAX_PAGES):
+            status, data = http_json(url_for(token), self.auth)
+            if status != 200 or not isinstance(data, dict):
+                self.last_error_reasons = error_info_reasons(data)
+                return status, None
+            page = data.get(key)
+            if page is not None and not isinstance(page, list):   # an answer of another shape: never a verdict
+                return status, None
+            items.extend(x for x in (page or []) if isinstance(x, dict))
+            token = data.get("nextPageToken")
+            if not isinstance(token, str) or not token:
+                return status, items
+            if not token.isprintable():
+                return status, None
+        return status, None
+
+    def read_all_pages(self, url_for, key, attempts=READ_ATTEMPTS, spacing=10):
+        """FD-281: _read_pages; only no answer, 429 or a 5xx is retried (`attempts`), as list_services."""
+        status, items = 0, None
+        for i in range(attempts):
+            status, items = self._read_pages(url_for, key)
+            if items is not None or not retryable(status):
+                break
+            if i + 1 < attempts:
+                time.sleep(spacing)
+        return status, items
+
+    def subscriptions(self, child_project, spacing=10):
+        """FD-281: (status, subscriptions) of the child project (Pub/Sub projects.subscriptions.list, every page)."""
+        base = f"{PUBSUB}/projects/{seg(child_project)}/subscriptions?pageSize=100"
+        return self.read_all_pages(lambda token: base + (f"&pageToken={seg(token)}" if token else ""),
+                                   "subscriptions", spacing=spacing)
+
+    def push_series(self, child_project, start, end, period_s, spacing=10):
+        """FD-281: (status, timeSeries) of push_request_count in the child project over [start, end], summed by
+        Monitoring per subscription and label pair (one aligned point per series)."""
+        params = [("filter", f'metric.type="{PUSH_METRIC}" AND resource.type="pubsub_subscription"'),
+                  ("interval.startTime", start), ("interval.endTime", end),
+                  ("aggregation.alignmentPeriod", f"{period_s}s"), ("aggregation.perSeriesAligner", "ALIGN_DELTA"),
+                  ("aggregation.crossSeriesReducer", "REDUCE_SUM"),
+                  ("aggregation.groupByFields", "resource.label.project_id"),
+                  ("aggregation.groupByFields", "resource.label.subscription_id"),
+                  ("aggregation.groupByFields", "metric.label.response_class"),
+                  ("aggregation.groupByFields", "metric.label.response_code")]
+        base = f"{MONITORING}/projects/{seg(child_project)}/timeSeries?"
+        return self.read_all_pages(
+            lambda token: base + urllib.parse.urlencode(params + ([("pageToken", token)] if token else []),
+                                                        quote_via=urllib.parse.quote),
+            "timeSeries", spacing=spacing)
+
     def iam_policy(self, service_name):
         status, data = http_json(f"{RUN_API}/{service_name}:getIamPolicy", self.auth)
         return status, (data if status == 200 and isinstance(data, dict) else None)
@@ -784,6 +1030,7 @@ class Follower:
         self.qa = None
         self.service_url = ""      # the record's URL (checked); after confirm(), the Cloud Run API's own string
         self.service = None        # the confirmed Cloud Run service (confirm())
+        self.services = None       # FD-281: the complete confirmed listing confirm() read (never listed twice)
         self.since = parse_time(args.since) if getattr(args, "since", None) else None
         self.waits_reported = set()
 
@@ -987,6 +1234,7 @@ class Follower:
         if services is None:
             raise Refused(CLOUD_RUN_API_UNAVAILABLE, f"the Cloud Run services of {child} ({region}) could not be "
                                                      f"listed completely (HTTP {status or 'no answer'})", EXIT_PREREQ)
+        self.services = services
         svc, api_url = matching_service(self.service_url, services)
         if svc is None:
             raise Refused(SERVICE_URL_NOT_CONFIRMED, f"no Cloud Run service in {child} ({region}) serves the "
@@ -1291,12 +1539,141 @@ class Follower:
                                    f"{' to ' + where if where else ''} ({iap_flag}); expected a 302 redirect to "
                                    f"Google sign-in ({GOOGLE_SIGN_IN_HOST})")
 
+    # -- FD-281: the push check (--push-checks / --expect-push)
+    def push_check(self, deadline, spacing=10):
+        """(push verdict, exit code). Runs only after confirm(): the child is inside the managed folder and its
+        complete Cloud Run listing was read. GET reads only; nothing is ever sent to a push endpoint. A read that
+        cannot decide is never a verdict: `ERROR (push: <class>)`, exit 5."""
+        try:
+            return self._push_check(deadline, spacing)
+        except Refused as refused:
+            self.line("push", f"{refused.error_class}: {refused.message}")
+            what = "permission denied" if refused.error_class == PERMISSION_DENIED else refused.error_class
+            return f"ERROR (push: {what})", EXIT_PREREQ
+
+    def _push_check(self, deadline, spacing):
+        expect = bool(getattr(self.a, "expect_push", False))
+        child = self.child_project()
+        region, _source = self.workload_region()
+        status, subs = self.r.subscriptions(child, spacing=spacing)
+        self.push_read_refused(status, "Pub/Sub", child)
+        if subs is None:
+            raise Refused(PUBSUB_API_UNAVAILABLE, f"the Pub/Sub subscriptions of {child} could not be listed "
+                                                  f"completely (HTTP {status or 'no answer'})", EXIT_PREREQ)
+        matched, outside = self.matched_push_subscriptions(child, subs)
+        if outside:
+            self.line("push", f"{PUSH_ENDPOINT_OUTSIDE_WORKLOAD}: {outside}  (push subscriptions to a host that is "
+                              f"not a confirmed Cloud Run service of {child} in {region}; not checked, nothing sent)")
+        if not matched:
+            self.line("push", f"{PUSH_NOT_CHECKED}  no push subscription in {child} delivers to a Cloud Run service "
+                              f"of the confirmed listing ({region})")
+            return PUSH_NOT_CHECKED, push_exit(PUSH_NOT_CHECKED, expect)
+        now = now_utc()
+        start, source = push_window_start((self.run or {}).get("completed_at"),
+                                          getattr(self.a, "push_window_min", 0), now)
+        self.line("push", f"window {rfc3339(start)} .. now  ({source})")
+        counts = self.push_counts(child, start, spacing)
+        verdicts = [push_verdict(counts.get(sub_id, {}), iap) for _svc, sub_id, iap in matched]
+        if PUSH_NO_TRAFFIC in verdicts:
+            wait = min(float(PUSH_REREAD_S), max(0.0, deadline - time.time()))
+            if wait > 0:
+                self.line("push", f"no push request counted yet for {verdicts.count(PUSH_NO_TRAFFIC)} "
+                                  f"subscription(s); one re-read in {int(wait)} s")
+                time.sleep(wait)
+                counts = self.push_counts(child, start, spacing)
+                verdicts = [push_verdict(counts.get(sub_id, {}), iap) for _svc, sub_id, iap in matched]
+            else:
+                self.line("push", "no push request counted yet; no time left for the re-read (--timeout-min)")
+        # worst first (stable), so the cut never hides the subscription that decides the verdict
+        rows = sorted(zip(matched, verdicts), key=lambda row: PUSH_RANK.index(row[1]))
+        for (svc, sub_id, _iap), verdict in rows[:PUSH_LINES_MAX]:
+            self.line("push", f"{one_line(svc, 63)}  subscription {one_line(sub_id, 80)}: {verdict}  "
+                              f"{push_pairs_text(counts.get(sub_id, {}))}")
+        if len(matched) > PUSH_LINES_MAX:
+            self.line("push", f"and {len(matched) - PUSH_LINES_MAX} more")
+        overall = min(verdicts, key=PUSH_RANK.index)
+        return overall, push_exit(overall, expect)
+
+    def push_read_refused(self, status, api, child):
+        """Raise for a refused push read: a 403 whose ErrorInfo reason is SERVICE_DISABLED is API_NOT_ENABLED (the
+        API is off in the child; no role would help), any other 401/403 is permission denied. Both exit 5."""
+        if status == 403 and SERVICE_DISABLED in getattr(self.r, "last_error_reasons", set()):
+            raise Refused(PUSH_API_NOT_ENABLED, f"the {api} API is not enabled in {child} (Google answered 403 "
+                                                f"{SERVICE_DISABLED}); there is no push delivery to measure",
+                          EXIT_PREREQ)
+        if status in (401, 403):
+            raise Refused(PERMISSION_DENIED, PUSH_READ_DENIED, EXIT_PREREQ)
+
+    def matched_push_subscriptions(self, child, subs):
+        """([(service name, subscription id, service iapEnabled is True)], number outside). A push subscription
+        counts when its endpoint's host is exactly a host of the confirmed listing (run_app_hosts); match first, then
+        its name must be projects/<child>/subscriptions/<id> exactly (else RECORD_VALUE_REFUSED, exit 5). Other push
+        subscriptions are only counted (their names are never printed); pull and export subscriptions are skipped."""
+        hosts = run_app_hosts(self.services)
+        sub_re = re.compile(rf"projects/{re.escape(child)}/subscriptions/{SUB_ID_PATTERN}")
+        matched, outside = [], 0
+        for sub in subs:
+            push = sub.get("pushConfig")
+            endpoint = push.get("pushEndpoint") if isinstance(push, dict) else None
+            if endpoint is None or endpoint == "":
+                continue
+            svc = hosts.get(https_host(endpoint))
+            if svc is None:
+                outside += 1
+                continue
+            name = record_value("subscription name", sub.get("name"), sub_re)
+            matched.append((short(svc.get("name")) or "?", short(name), svc.get("iapEnabled") is True))
+        return matched, outside
+
+    def push_counts(self, child, start, spacing):
+        """{subscription id: {(response_class, response_code): count}} of the child's push_request_count series over
+        [start, now] (one Monitoring read, every page). A metric label that is not a printable str is "?" (non-ack);
+        a series without a readable project or subscription label, or whose points are not a list, is
+        MONITORING_API_UNAVAILABLE (never skipped: "no traffic" comes only from a complete, readable answer)."""
+        end = now_utc()
+        period = max(60, int((end - start).total_seconds()))
+        status, series = self.r.push_series(child, rfc3339(end - datetime.timedelta(seconds=period)), rfc3339(end),
+                                            period, spacing=spacing)
+        self.push_read_refused(status, "Cloud Monitoring", child)
+        if series is None:
+            raise Refused(MONITORING_API_UNAVAILABLE, f"the {PUSH_METRIC} series of {child} could not be read "
+                                                      f"completely (HTTP {status or 'no answer'})", EXIT_PREREQ)
+
+        def label(labels, key):
+            value = labels.get(key) if isinstance(labels, dict) else None
+            return value if isinstance(value, str) and value and value.isprintable() else "?"
+
+        def unreadable(what):
+            return Refused(MONITORING_API_UNAVAILABLE, f"the {PUSH_METRIC} answer holds {what}", EXIT_PREREQ)
+
+        counts = {}
+        for ts in series:
+            res_labels = (ts.get("resource") or {}).get("labels") if isinstance(ts.get("resource"), dict) else None
+            project, sub_id = label(res_labels, "project_id"), label(res_labels, "subscription_id")
+            if "?" in (project, sub_id):
+                raise unreadable("a series without a project or subscription label")
+            if project != child:
+                continue
+            points = ts.get("points")
+            if points is not None and not isinstance(points, list):
+                raise unreadable("a series whose points are not a list")
+            metric_labels = (ts.get("metric") or {}).get("labels") if isinstance(ts.get("metric"), dict) else None
+            pair = (label(metric_labels, "response_class"), label(metric_labels, "response_code"))
+            per_sub = counts.setdefault(sub_id, {})
+            for point in points or []:
+                value = point.get("value") if isinstance(point, dict) else None
+                n = push_count(value.get("int64Value") if isinstance(value, dict) else None)
+                if n is None:
+                    raise unreadable("a count that is not a non-negative int64")
+                per_sub[pair] = per_sub.get(pair, 0) + n
+        return counts
+
     def print_summary(self, verdict):
         self.say("")
         self.say(f"Per-stage summary ({flat(self.a.product_id)}, run "
                  f"{flat((self.run or {}).get('trace_id') or '-')}):")
         order = list(STAGE_ORDER[:10]) + ["qa_job", "release", "cloud_build", "terraform", "terraform_remediation",
-                                          "tf_applier", "health"]
+                                          "tf_applier", "health", "push"]
         names = [n for n in order if n in self.summary] + sorted(str(n) for n in self.summary if n not in order)
         for n in names:
             self.say(f"  {flat(n):<22} {flat(self.summary[n])}")
@@ -1324,6 +1701,12 @@ def follow(args):
             return EXIT_USAGE
     if args.trace_id and (not ID_RE.fullmatch(args.trace_id) or args.trace_id in (".", "..")):
         say("invalid --trace-id", sys.stderr)
+        return EXIT_USAGE
+    window = getattr(args, "push_window_min", 0)
+    if window and (not 1 <= window <= PUSH_WINDOW_MAX_MIN
+                   or not (getattr(args, "push_checks", False) or getattr(args, "expect_push", False))):
+        say(f"invalid --push-window-min (1 to {PUSH_WINDOW_MAX_MIN} minutes, with --push-checks or --expect-push)",
+            sys.stderr)
         return EXIT_USAGE
     auth = Auth()
     if not auth.access_token():
@@ -1399,22 +1782,45 @@ def _follow(args, auth, reader, f):
     f.confirm(spacing=min(10.0, poll))   # FD-102: nothing is sent to the URL before it is Run-API-confirmed
     state, code = f.health(auth, spacing=min(10.0, poll))
     f.summary["health"] = state
-    if state == HEALTH_PASS:
-        f.print_summary("PASS")
-    elif state == HEALTH_NOT_PROBED_PRIVATE_IAP:
-        # deployed with IAP in front: neither a pass nor an error; /health cannot be probed from the command line
-        f.print_summary(f"DEPLOYED, {HEALTH_NOT_PROBED_PRIVATE_IAP} ({NOT_PROBED_IAP_REASON}: {f.health_url()})")
-    elif state == HEALTH_NOT_PROBED_PRIVATE_IAM:
-        f.print_summary(f"DEPLOYED, {HEALTH_NOT_PROBED_PRIVATE_IAM} ({NOT_PROBED_IAM_REASON})")
-    elif state == HEALTH_NOT_PROBED_NO_ACCESS_RECORD:
-        f.print_summary(f"DEPLOYED, {HEALTH_NOT_PROBED_NO_ACCESS_RECORD} ({NOT_PROBED_NO_RECORD_REASON})")
-    elif state == HEALTH_ERROR_PERMISSION:
-        f.print_summary(HEALTH_ERROR_PERMISSION)
-    elif state == ACCESS_RECORD_MISMATCH:
-        f.print_summary(f"FAIL ({ACCESS_RECORD_MISMATCH})")
-    else:
-        f.print_summary("FAIL (health probe)")
+    result = health_result(f, state)
+    if args.push_checks or args.expect_push:
+        # FD-281: after health, before the summary (RESULT stays the last line); never lowers a worse exit
+        push, push_code = f.push_check(deadline, spacing=min(10.0, poll))
+        f.summary["push"] = push
+        result = combined_result(result, code, push, push_code)
+        code = worse_exit(code, push_code)
+    f.print_summary(result)
     return code
+
+
+def health_result(f, state):
+    """The RESULT text of a health state."""
+    if state == HEALTH_PASS:
+        return "PASS"
+    if state == HEALTH_NOT_PROBED_PRIVATE_IAP:
+        # deployed with IAP in front: neither a pass nor an error; /health cannot be probed from the command line
+        return f"DEPLOYED, {HEALTH_NOT_PROBED_PRIVATE_IAP} ({NOT_PROBED_IAP_REASON}: {f.health_url()})"
+    if state == HEALTH_NOT_PROBED_PRIVATE_IAM:
+        return f"DEPLOYED, {HEALTH_NOT_PROBED_PRIVATE_IAM} ({NOT_PROBED_IAM_REASON})"
+    if state == HEALTH_NOT_PROBED_NO_ACCESS_RECORD:
+        return f"DEPLOYED, {HEALTH_NOT_PROBED_NO_ACCESS_RECORD} ({NOT_PROBED_NO_RECORD_REASON})"
+    if state == HEALTH_ERROR_PERMISSION:
+        return HEALTH_ERROR_PERMISSION
+    if state == ACCESS_RECORD_MISMATCH:
+        return f"FAIL ({ACCESS_RECORD_MISMATCH})"
+    return "FAIL (health probe)"
+
+
+def combined_result(health_text, health_code, push, push_code):
+    """FD-281: the RESULT text with the push verdict. When the push result sets the exit code (it is worse than
+    health's), it leads: `FAIL (<push verdict>), health <health result>` (4), `ERROR (push: <class>), health ...` (5)
+    or `DEPLOYED, PUSH_REFUSED_IAP_LIMIT, health ...` (7), so no RESULT starting with PASS has a non-zero exit.
+    Otherwise `<health result>, <push verdict>`."""
+    leads = push_code in (EXIT_PROBE, EXIT_PREREQ, EXIT_KNOWN_LIMITATION)
+    if leads and worse_exit(health_code, push_code) != health_code:
+        lead = {EXIT_PROBE: f"FAIL ({push})", EXIT_PREREQ: push, EXIT_KNOWN_LIMITATION: f"DEPLOYED, {push}"}[push_code]
+        return f"{lead}, health {health_text}"
+    return f"{health_text}, {push}"
 
 
 class _Parser(argparse.ArgumentParser):
@@ -1442,6 +1848,9 @@ def main(argv=None):
     fo.add_argument("--require-new", action="store_true")
     fo.add_argument("--iap-browser-check", action="store_true")
     fo.add_argument("--child-checks", action="store_true")
+    fo.add_argument("--push-checks", action="store_true")
+    fo.add_argument("--expect-push", action="store_true")
+    fo.add_argument("--push-window-min", type=int, default=0)
     args = p.parse_args(argv)
     if args.cmd == "spec":
         try:

@@ -202,14 +202,28 @@ def test_only_a_public_record_under_a_public_decision_is_public(mode, allow, iap
 
 
 def test_the_rule_reads_no_specification_text():
-    """Invariant 2: no keyword matching. The phrase the spec used ("internal ingress") is deliberately not detected."""
+    """Invariant 2: no keyword matching. The phrase the spec used ("internal ingress") is deliberately not detected.
+    FD-281: the Private (IAP) message tells the operator to "ask for a pull subscription in the specification", so the
+    check is on the code's names (no identifier, argument or attribute names the spec) and on its non-docstring
+    strings other than the two operator messages."""
+    import ast
     import inspect
 
     from compliance_agent import access_advisory
 
-    src = inspect.getsource(access_advisory)
-    code = src.split('"""', 2)[2]  # skip the module docstring, which explains the decision
-    assert "spec" not in code.replace("_spec", "") and "internal ingress" not in code
+    tree = ast.parse(inspect.getsource(access_advisory))
+    names = set()
+    for node in ast.walk(tree):
+        names.update(n for n in (getattr(node, "id", None), getattr(node, "attr", None), getattr(node, "arg", None),
+                                 getattr(node, "name", None)) if isinstance(n, str))
+    assert not [n for n in names if "spec" in n.lower()]
+    messages = {f for f in tree.body if isinstance(f, ast.FunctionDef) and f.name in ("message", "push_iap_message")}
+    in_messages = {id(n) for f in messages for n in ast.walk(f)}
+    docstrings = {id(b[0].value) for b in [getattr(n, "body", None) for n in ast.walk(tree)]
+                  if isinstance(b, list) and b and isinstance(b[0], ast.Expr) and isinstance(b[0].value, ast.Constant)}
+    strings = [n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)
+               and id(n) not in in_messages and id(n) not in docstrings]
+    assert not [x for x in strings if "spec" in x.lower() or "internal ingress" in x.lower()]
 
 
 # ============================================================================ 2. the compliance stage
@@ -271,17 +285,31 @@ def test_stage_reports_none_for_examples_01_02_09(monkeypatch, raw):
     assert res.access_advisories == [] and persisted[0]["args"][0]["access_advisories"] == []
 
 
-@pytest.mark.parametrize("mode", ["PRIVATE_IAM", "PRIVATE_IAP", None])
-def test_private_modes_and_no_record_read_nothing_and_report_none(monkeypatch, mode):
+@pytest.mark.parametrize("mode", ["PRIVATE_IAM", None])
+def test_private_iam_and_no_record_read_nothing_and_report_none(monkeypatch, mode):
     res, persisted, db = _audit(monkeypatch, mode=mode)
     assert res.access_advisories == [] and persisted[0]["args"][0]["access_advisories"] == [] and db.reads == 0
+    assert persisted[0]["args"][0]["access_mode_basis"] == mode   # FD-281 §7.5: the mode read is recorded
 
 
-def test_private_decision_reports_none_and_reads_no_access_record(monkeypatch):
-    """A Public record under a private compliance decision deploys nothing public (the developer refuses it)."""
+def test_private_iap_reports_every_push_target(monkeypatch):
+    """FD-281 step 1 (flipped from r1's miss): a PRIVATE_IAP record under a public decision deploys behind IAP, so
+    example 06's push worker is named with the push-into-IAP code; one compute-record read."""
+    res, persisted, db = _audit(monkeypatch, mode="PRIVATE_IAP")
+    assert [(a["code"], a["service"]) for a in res.access_advisories] == [
+        ("ACCESS.PUSH_UNDELIVERED_IAP", "warehouse-fulfillment")]
+    assert db.reads == 1 and persisted[0]["args"][0]["access_advisories"] == res.access_advisories
+    assert persisted[0]["args"][0]["access_mode_basis"] == "PRIVATE_IAP"
+
+
+def test_private_decision_reads_the_access_record_and_a_public_record_reports_none(monkeypatch):
+    """FD-281 step 1: the stored mode is read under every decision now (rewritten from "reads no access record"). A
+    Public record under a private compliance decision still gives no warning and no compute read (the developer
+    refuses that record, ACCESS_COMPLIANCE_CONFLICT)."""
     calls = []
-    res, _, db = _audit(monkeypatch, answer=_v2(allow_unauthenticated=False, is_regulated=True), calls=calls)
-    assert res.access_advisories == [] and db.reads == 0 and calls == []
+    res, persisted, db = _audit(monkeypatch, answer=_v2(allow_unauthenticated=False, is_regulated=True), calls=calls)
+    assert res.access_advisories == [] and db.reads == 0 and calls == [PID]
+    assert persisted[0]["args"][0]["access_mode_basis"] == "PUBLIC_APP"
 
 
 def test_no_reader_reports_none(monkeypatch):
@@ -384,9 +412,10 @@ def test_route_reads_the_stored_mode_and_returns_the_advisory(gw, monkeypatch):
     assert persisted[0]["access_advisories"] == r.json()["access_advisories"]
 
 
-@pytest.mark.parametrize("doc", [None, {"status": "ACTIVE"}, {"access": {"mode": "PRIVATE_IAP"}}],
-                         ids=["no workload document", "no access record", "private record"])
-def test_route_without_a_public_record_returns_none_and_reads_no_plan(gw, monkeypatch, doc):
+@pytest.mark.parametrize("doc", [None, {"status": "ACTIVE"}, {"access": {"mode": "PRIVATE_IAM"}}],
+                         ids=["no workload document", "no access record", "private IAM record"])
+def test_route_without_a_public_or_iap_record_returns_none_and_reads_no_plan(gw, monkeypatch, doc):
+    """(FD-281: a PRIVATE_IAP record now gives `ACCESS.PUSH_UNDELIVERED_IAP`, tests/test_access_push_iap_advisory.py.)"""
     r, _, pipeline = _route(gw, monkeypatch, doc, record(EX06))
     assert r.status_code == 200, r.text
     assert r.json()["access_advisories"] == [] and pipeline.reads == 0
@@ -548,7 +577,8 @@ def test_gateway_and_cc_codes_equal_the_advisory_code(gw):
     from compliance_agent import access_advisory
 
     from_cc = _cc_approvals()
-    assert workflow_gates.ACCESS_ADVISORY_CODES == from_cc.ACCESS_ADVISORY_CODES == (access_advisory.CODE,)
+    assert workflow_gates.ACCESS_ADVISORY_CODES == from_cc.ACCESS_ADVISORY_CODES == access_advisory.CODES == (
+        access_advisory.CODE, access_advisory.CODE_PUSH_IAP)   # FD-281: the push-into-IAP code
 
 
 # ============================================================================ 5. the Control Center card
@@ -618,29 +648,39 @@ def test_cc_other_card_types_show_nothing(monkeypatch):
     assert item.access_advisories == [] and item.access_advisories_unreadable is False
 
 
-def _template_block():
+def _template_block(testid="approval-access-advisories"):
     html = open(os.path.join(CC_DIR, "templates", "dashboard.html"), encoding="utf-8").read()
-    start = html.index('data-testid="approval-access-advisories"')
+    start = html.index(f'data-testid="{testid}"')
     tpl = html.rindex("<template", 0, start)
     return html[tpl:html.index("</div>\n                                </template>", start)]
 
 
+PUBLIC_FILTER = "(item.access_advisories || []).filter(a => a.code === 'ACCESS.INTERNAL_SERVICE_PUBLIC')"
+
+
 def test_cc_template_renders_the_advisory_messages_as_text():
+    """FD-281: the Public block shows only the Public code's items (its heading and footer unchanged)."""
     block = _template_block()
-    assert ("x-if=\"item.approval_type === 'ARCHITECTURAL_PLAN' && ((item.access_advisories && "
-            "item.access_advisories.length > 0) || item.access_advisories_unreadable)\"") in block
-    assert 'x-for="adv in (item.access_advisories || [])"' in block and 'x-text="adv.message"' in block
+    assert f"x-if=\"item.approval_type === 'ARCHITECTURAL_PLAN' && {PUBLIC_FILTER}.length > 0\"" in block
+    assert f'x-for="adv in {PUBLIC_FILTER}"' in block and 'x-text="adv.message"' in block
+    assert ':key="adv.code + \':\' + adv.service"' in block
     assert "x-html" not in block   # plain text only
-    assert 'x-show="item.access_advisories_unreadable"' in block
+    assert ">Reachable from the internet</span>" in block
+    assert ("A warning only: approving does not change it. To make every service private, reject this plan, choose a "
+            "Private mode under Who may use this app, and run a full build again.") in block
 
 
 def test_cc_template_renders_nothing_new_without_advisories():
-    """The block is the only new markup and it is guarded by a non-empty list (or an unreadable copy)."""
+    """The three access blocks (Public, push into IAP, unreadable) are the only markup reading the advisories, each
+    guarded by a non-empty filtered list or the unreadable flag."""
     html = open(os.path.join(CC_DIR, "templates", "dashboard.html"), encoding="utf-8").read()
-    block = _template_block()
-    assert html.count('data-testid="approval-access-advisories"') == 1
-    assert html.count("access_advisories") == block.count("access_advisories") > 0   # nothing outside the guard
-    assert "length > 0" in block
+    blocks = [_template_block(t) for t in ("approval-access-advisories", "approval-push-iap-advisories",
+                                           "approval-access-advisories-unreadable-block")]
+    for t in ("approval-access-advisories", "approval-push-iap-advisories", "approval-access-advisories-unreadable"):
+        assert html.count(f'data-testid="{t}"') == 1
+    assert html.count("access_advisories") == sum(b.count("access_advisories") for b in blocks) > 0
+    assert blocks[0].count("length > 0") == blocks[1].count("length > 0") == 1
+    assert "x-if=\"item.approval_type === 'ARCHITECTURAL_PLAN' && item.access_advisories_unreadable\"" in blocks[2]
 
 
 # ============================================================================ 6. the cap (review finding 6)

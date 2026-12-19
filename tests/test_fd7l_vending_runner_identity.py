@@ -8,10 +8,13 @@ FD-7L Phase 1, vending side (apps/project-vending/runner_broker.py + vending.py 
 """
 import hermetic_guard  # noqa: F401  (must stay the first import: tests/hermetic_guard.py)
 
+import ast
 import copy
+import json
 import logging
 import os
 import re
+import sys
 from datetime import timedelta
 
 import pytest
@@ -103,6 +106,16 @@ def w():
 
 def _code(excinfo):
     return excinfo.value.code if hasattr(excinfo.value, "code") else excinfo.value.error_class
+
+
+def _advancing_sleep(world, on_sleep=None):
+    def _sleep(seconds):
+        world.slept.append(seconds)
+        world.clock_now[0] = world.clock_now[0] + timedelta(seconds=seconds)
+        if on_sleep is not None:
+            on_sleep(len(world.slept))
+    world.deps.sleep = _sleep
+    return world
 
 
 # ---------------------------------------------------------------------------------------------- persona ids
@@ -244,11 +257,165 @@ def test_transient_errors_are_retried_with_a_bound(w):
 
 
 def test_missing_api_is_typed_after_bounded_polls(w):
+    _advancing_sleep(w)
     w.google.enabled[NUMBER] = {"iam.googleapis.com", "iamcredentials.googleapis.com"}
     with pytest.raises(ri.RunnerIdentityError) as e:
         w.ensure()
-    assert _code(e) == "VENDING.RUNNER_IDENTITY_APIS_MISSING" and "storage.googleapis.com" in e.value.detail
-    assert len(w.slept) == rb.API_CHECK_ATTEMPTS - 1
+    assert _code(e) == "VENDING.RUNNER_IDENTITY_APIS_MISSING"
+    assert "storage.googleapis.com" in e.value.detail and "after 15 s" in e.value.detail
+    batch_gets = [c for c in w.google.calls if c[1].endswith("/services:batchGet")]
+    assert len(batch_gets) == 6
+    assert w.slept == [3.0] * 5
+    assert w.google.mutating() == []
+
+
+@pytest.mark.parametrize("api_wait_s", [rb.API_CHECK_SYNC_WAIT_S, rb.API_ENABLE_ASYNC_WAIT_S])
+def test_enabled_apis_are_not_delayed(w, api_wait_s):
+    """Negative (Do No Harm): all three APIs already enabled on first read -> no sleep and one batchGet."""
+    rec = w.ensure(api_wait_s=api_wait_s)
+    assert rec["status"] == "READY"
+    assert w.slept == []
+    batch_gets = [c for c in w.google.calls if c[1].endswith("/services:batchGet")]
+    assert len(batch_gets) == 1
+
+
+def test_async_wait_missing_apis_bounded_at_300s(w):
+    _advancing_sleep(w)
+    w.google.enabled[NUMBER] = {"iam.googleapis.com"}
+    with pytest.raises(ri.RunnerIdentityError) as e:
+        w.ensure(api_wait_s=rb.API_ENABLE_ASYNC_WAIT_S)
+    assert _code(e) == "VENDING.RUNNER_IDENTITY_APIS_MISSING"
+    assert "iamcredentials.googleapis.com" in e.value.detail and "storage.googleapis.com" in e.value.detail
+    assert "after 300 s" in e.value.detail
+    batch_gets = [c for c in w.google.calls if c[1].endswith("/services:batchGet")]
+    assert len(batch_gets) == 61
+    assert w.slept == [5.0] * 60 and sum(w.slept) == 300.0
+    assert w.google.mutating() == []
+
+
+def test_async_wait_succeeds_when_apis_enable_after_k_reads(w, caplog):
+    k_reads = 8
+    w.google.enabled[NUMBER] = {"iam.googleapis.com"}
+
+    def _enable_on_last_sleep(sleep_count):
+        if sleep_count == k_reads - 1:
+            w.google.enabled[NUMBER] = set(rb.REQUIRED_CHILD_APIS)
+
+    _advancing_sleep(w, on_sleep=_enable_on_last_sleep)
+    with caplog.at_level(logging.INFO, logger="project-vending-runner-broker"):
+        rec = w.ensure(api_wait_s=rb.API_ENABLE_ASYNC_WAIT_S)
+    assert rec["status"] == "READY"
+    batch_gets = [c for c in w.google.calls if c[1].endswith("/services:batchGet")]
+    assert len(batch_gets) == k_reads
+    assert w.slept == [5.0] * (k_reads - 1)
+    expected_s = (k_reads - 1) * 5
+    assert any(
+        r.levelno == logging.INFO
+        and f"Runner identity APIs enabled after {expected_s} s on projects/{NUMBER}" in r.message
+        for r in caplog.records
+    )
+
+
+def test_async_wait_with_frozen_clock_stops_at_max_reads(w):
+    w.google.enabled[NUMBER] = {"iam.googleapis.com", "iamcredentials.googleapis.com"}
+    with pytest.raises(ri.RunnerIdentityError) as e:
+        w.ensure(api_wait_s=rb.API_ENABLE_ASYNC_WAIT_S)
+    assert _code(e) == "VENDING.RUNNER_IDENTITY_APIS_MISSING"
+    batch_gets = [c for c in w.google.calls if c[1].endswith("/services:batchGet")]
+    assert len(batch_gets) == 61
+    assert w.slept == [5.0] * 60
+
+
+def test_async_wait_permanent_refusal_stops_after_error_reads(w):
+    _advancing_sleep(w)
+    w.google.fail["apis"] = [403] * 6
+    with pytest.raises(ri.RunnerIdentityError) as e:
+        w.ensure(api_wait_s=rb.API_ENABLE_ASYNC_WAIT_S)
+    assert _code(e) == "VENDING.RUNNER_IDENTITY_APIS_MISSING"
+    assert "last HTTP 403" in e.value.detail
+    batch_gets = [c for c in w.google.calls if c[1].endswith("/services:batchGet")]
+    assert len(batch_gets) == 6
+    assert len(w.slept) == 5
+
+
+def test_async_wait_403_recovery_before_error_limit(w):
+    _advancing_sleep(w)
+    w.google.fail["apis"] = [403] * 5
+    rec = w.ensure(api_wait_s=rb.API_ENABLE_ASYNC_WAIT_S)
+    assert rec["status"] == "READY"
+    batch_gets = [c for c in w.google.calls if c[1].endswith("/services:batchGet")]
+    assert len(batch_gets) == 6
+    assert len(w.slept) == 5
+
+
+class _SlowReads:
+    """REST stand-in whose services:batchGet read itself advances the world's clock (read latency)."""
+
+    def __init__(self, world, read_seconds, on_read=None):
+        self.world, self.read_seconds, self.on_read, self.reads = world, read_seconds, on_read, 0
+        self.inner = world.deps.rest
+
+    def call(self, method, url, **kw):
+        if url.endswith("/services:batchGet"):
+            self.reads += 1
+            self.world.clock_now[0] = self.world.clock_now[0] + timedelta(seconds=self.read_seconds(self.reads))
+            if self.on_read is not None:
+                self.on_read(self.reads)
+        return self.inner.call(method, url, **kw)
+
+
+def _slow_reads(world, read_seconds, on_read=None):
+    world.deps.rest = _SlowReads(world, read_seconds, on_read)
+    return world
+
+
+def test_sync_wait_with_slow_reads_still_makes_six_reads(w):
+    """Review fix (both code reviews, Medium): the sync path reads exactly as before P9-FD216, whatever each read
+    takes: 1 s per read still gives 6 reads and 5 sleeps of 3 s (the wall clock reaches 21 s)."""
+    _advancing_sleep(w)
+    _slow_reads(w, lambda n: 1.0)
+    w.google.enabled[NUMBER] = {"iam.googleapis.com", "iamcredentials.googleapis.com"}
+    with pytest.raises(ri.RunnerIdentityError) as e:
+        w.ensure()
+    assert _code(e) == "VENDING.RUNNER_IDENTITY_APIS_MISSING"
+    batch_gets = [c for c in w.google.calls if c[1].endswith("/services:batchGet")]
+    assert len(batch_gets) == 6
+    assert w.slept == [3.0] * 5
+    assert "after 21 s" in e.value.detail
+
+
+def test_sync_wait_retries_after_one_15s_read(w):
+    """Review fix: one read that takes a whole transport timeout (15 s) does not end the sync check; the next
+    read finds the APIs enabled."""
+    _advancing_sleep(w)
+    w.google.enabled[NUMBER] = {"iam.googleapis.com"}
+
+    def _enable_after_first(n):
+        if n == 1:
+            return
+        w.google.enabled[NUMBER] = set(rb.REQUIRED_CHILD_APIS)
+
+    _slow_reads(w, lambda n: 15.0 if n == 1 else 0.0, on_read=_enable_after_first)
+    rec = w.ensure()
+    assert rec["status"] == "READY"
+    batch_gets = [c for c in w.google.calls if c[1].endswith("/services:batchGet")]
+    assert len(batch_gets) == 2
+    assert w.slept == [3.0]
+
+
+def test_async_wait_with_slow_reads_ends_by_time(w):
+    """Review fix: the 300 s async wait still ends by the wall clock when each read takes time: 5 s per read
+    plus 5 s sleeps: after the 30th read 295 s have passed, so it sleeps once more; after the 31st (305 s) it stops."""
+    _advancing_sleep(w)
+    _slow_reads(w, lambda n: 5.0)
+    w.google.enabled[NUMBER] = {"iam.googleapis.com"}
+    with pytest.raises(ri.RunnerIdentityError) as e:
+        w.ensure(api_wait_s=rb.API_ENABLE_ASYNC_WAIT_S)
+    assert _code(e) == "VENDING.RUNNER_IDENTITY_APIS_MISSING"
+    batch_gets = [c for c in w.google.calls if c[1].endswith("/services:batchGet")]
+    assert len(batch_gets) == 31
+    assert w.slept == [5.0] * 30
+    assert "after 305 s" in e.value.detail
     assert w.google.mutating() == []
 
 
@@ -483,6 +650,112 @@ def test_vend_all_platform_mode_pins_nothing(vmain, vend_env, w):
     eng.vend_github_repo = lambda product_id, **kw: {"full_name": "acme/castor-shop-api", "repo_name": "castor-shop-api"}
     assert eng.vend_all(PID, "tr-3", vcs_provider="GITHUB")["status"] == "WORKLOAD_VENDED"
     assert "runner_identity" not in w.prov()
+
+
+@pytest.mark.parametrize("runner_api_wait_s,expected", [
+    (None, rb.API_CHECK_SYNC_WAIT_S),
+    (rb.API_ENABLE_ASYNC_WAIT_S, rb.API_ENABLE_ASYNC_WAIT_S),
+])
+def test_vend_all_forwards_api_wait_to_ensure(vmain, vend_env, monkeypatch, runner_api_wait_s, expected):
+    vend_env.setenv(ri.MODE_ENV, "PER_WORKLOAD")
+    world = World()
+    crm = _vend_crm(project_id=PROJECT)
+    eng = _engine(vmain, world, crm=crm)
+    world.db.docs.pop(f"workload_provenance/{PID}")
+    world.db.docs.pop(f"workloads/{PID}")
+    eng.enable_child_apis = lambda pid: {"status": "ENABLED"}
+    eng._iam_client = world.iam
+    eng.vend_github_repo = lambda product_id, **kw: {"full_name": "acme/castor-shop-api", "repo_name": "castor-shop-api",
+                                                     "repository_id": 4242, "reused_existing": False}
+    seen_waits = []
+    real_ensure = rb.RunnerIdentityProvisioner.ensure
+
+    def _recording_ensure(self, **kw):
+        seen_waits.append(kw.get("api_wait_s"))
+        return real_ensure(self, **kw)
+
+    monkeypatch.setattr(rb.RunnerIdentityProvisioner, "ensure", _recording_ensure)
+    kwargs = {"folder_id": f.ROOT, "force_new_project_id": PROJECT, "vcs_provider": "GITHUB"}
+    if runner_api_wait_s is not None:
+        kwargs["runner_api_wait_s"] = runner_api_wait_s
+    res = eng.vend_all(PID, "tr-wait", **kwargs)
+    assert res["status"] == "WORKLOAD_VENDED"
+    assert seen_waits == [expected]
+
+
+def test_run_vending_in_background_passes_async_api_wait(vmain, monkeypatch):
+    cbmod = sys.modules[vmain.guaranteed_callback_scope.__module__]
+    sent = []
+
+    def _send(callback_url, payload, timeout=15, max_attempts=5):
+        json.dumps(payload)
+        sent.append(copy.deepcopy(payload))
+        return {}
+
+    monkeypatch.setattr(cbmod.CallbackDeliveryClient, "send_callback", staticmethod(_send))
+    calls = []
+
+    class _FakeEngine:
+        db = None
+
+        def vend_all(self, **kw):
+            calls.append(kw)
+            return {"status": "WORKLOAD_VENDED", "project_id": PROJECT}
+
+    monkeypatch.setattr(vmain, "vending_engine", _FakeEngine())
+    vmain.run_vending_in_background(vmain.AsyncVendingRequest(
+        product_id=PID, trace_id="tr-async", callback_url="http://127.0.0.1:9/cb"))
+    assert len(calls) == 1
+    assert calls[0]["runner_api_wait_s"] == rb.API_ENABLE_ASYNC_WAIT_S
+    assert len(sent) == 1 and sent[0]["status"] == "SUCCESS"
+
+    calls.clear()
+    vmain.vend_all(vmain.VendAllRequest(product_id=PID, trace_id="tr-sync"))
+    assert len(calls) == 1
+    assert "runner_api_wait_s" not in calls[0]
+
+
+def test_backfill_result_keeps_sync_api_wait(w):
+    _advancing_sleep(w)
+    w.google.enabled[NUMBER] = {"iam.googleapis.com"}
+    key = _backfill_session(w, [PID])
+    out = w.broker().backfill_result(k.RUNNER_SA, key, [{"product_id": PID, "state_bucket": BUCKET}])
+    assert out["results"][0]["status"] == "FAILED"
+    assert out["results"][0]["error_class"] == "VENDING.RUNNER_IDENTITY_APIS_MISSING"
+    batch_gets = [c for c in w.google.calls if c[1].endswith("/services:batchGet")]
+    assert len(batch_gets) == 6
+    assert w.slept == [3.0] * 5 and sum(w.slept) == 15.0
+
+
+def _assert_calls_omit_wait_args(tree, fn_name, method_names, forbidden_kws):
+    scope = tree if fn_name is None else next(
+        n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == fn_name
+    )
+    calls = [
+        n for n in ast.walk(scope)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in method_names
+    ]
+    assert calls, f"expected calls to {method_names} in {fn_name or 'module'}"
+    for call in calls:
+        assert not (forbidden_kws & {kw.arg for kw in call.keywords})
+        if call.func.attr == "ensure_apis":
+            assert len(call.args) <= 1
+
+
+def test_sync_callers_pass_no_api_wait_override():
+    vending_dir = os.path.join(f.REPO_ROOT, "apps", "project-vending")
+    trees = {
+        name: ast.parse(open(os.path.join(vending_dir, name), encoding="utf-8").read())
+        for name in ("runner_identity_backfill.py", "runner_broker.py", "vending.py", "main.py")
+    }
+    _assert_calls_omit_wait_args(trees["runner_identity_backfill.py"], None, {"ensure", "ensure_apis"},
+                                 {"api_wait_s", "max_wait_s"})
+    _assert_calls_omit_wait_args(trees["runner_broker.py"], "backfill_result", {"ensure", "ensure_apis"},
+                                 {"api_wait_s", "max_wait_s"})
+    _assert_calls_omit_wait_args(trees["vending.py"], "redeploy_workload", {"vend_gcp_project"},
+                                 {"runner_api_wait_s"})
+    _assert_calls_omit_wait_args(trees["main.py"], "vend_all", {"vend_all"}, {"runner_api_wait_s"})
+    _assert_calls_omit_wait_args(trees["main.py"], "vend_project", {"vend_gcp_project"}, {"runner_api_wait_s"})
 
 
 # ---------------------------------------------------------------------------------------------- broker (direct)

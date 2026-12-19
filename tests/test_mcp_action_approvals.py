@@ -253,12 +253,19 @@ def test_consume_twice_is_refused(world):
     assert (r.status_code, code_of(r)) == (409, "APPROVAL_CONSUMED")
 
 
+# The three time cases, resolved against the route clock at run time (P9-FD175). The +7 minute test below runs the
+# same list, so an edit to one case is checked under both clocks.
+TIME_CASES = [
+    lambda t: {"expires_at": (t - timedelta(seconds=1)).isoformat()},
+    lambda t: {"approved_at": (t - timedelta(minutes=30)).isoformat(),
+               "expires_at": (t + timedelta(minutes=5)).isoformat()},
+    lambda t: {"approved_at": (t + timedelta(minutes=5)).isoformat(),
+               "expires_at": (t + timedelta(minutes=10)).isoformat()},
+]
+
+
 @pytest.mark.parametrize("over,status,code", [
-    ({"expires_at": (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()}, 403, "APPROVAL_EXPIRED"),
-    ({"approved_at": (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat(),
-      "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()}, 403, "APPROVAL_EXPIRED"),
-    ({"approved_at": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
-      "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()}, 403, "APPROVAL_EXPIRED"),
+    *[(case, 403, "APPROVAL_EXPIRED") for case in TIME_CASES],
     ({"status": "PENDING"}, 409, "APPROVAL_NOT_APPROVED"),
     ({"status": "VOID"}, 409, "APPROVAL_NOT_APPROVED"),
     ({"status": "EXECUTED"}, 409, "APPROVAL_CONSUMED"),
@@ -275,11 +282,27 @@ def test_consume_twice_is_refused(world):
     ({"action": "PROJECT_DECOMMISSION"}, 403, "APPROVAL_ACTION_NOT_CONSUMABLE"),
 ])
 def test_consume_refusals_change_nothing(world, over, status, code):
-    world.guard.docs["destructive_approvals/ap-1"] = approval(**over)
+    t0 = now()
+    world.ctx.clock = lambda: t0
+    fields = over(t0) if callable(over) else over
+    world.guard.docs["destructive_approvals/ap-1"] = approval(**fields)
     before = copy.deepcopy(world.guard.docs)
     r = consume(world)
     assert (r.status_code, code_of(r)) == (status, code), r.text
     assert world.guard.docs == before
+
+
+def test_consume_refusals_with_seven_minute_clock_shift(world):
+    real = now()
+    world.ctx.clock = lambda: real + timedelta(minutes=7)
+    t0 = world.ctx.clock()
+    for case in TIME_CASES:
+        fields = case(t0)
+        world.guard.docs["destructive_approvals/ap-1"] = approval(**fields)
+        before = copy.deepcopy(world.guard.docs)
+        r = consume(world)
+        assert (r.status_code, code_of(r)) == (403, "APPROVAL_EXPIRED"), r.text
+        assert world.guard.docs == before
 
 
 @pytest.mark.parametrize("over,code", [

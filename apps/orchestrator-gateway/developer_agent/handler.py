@@ -33,7 +33,8 @@ from shared.path_safety import GIT_RESERVED, UnsafePathError, safe_join, validat
 from shared.providers.github_provider import git_auth_env, git_secret_values, run_git, without_git_secrets
 
 # Lane 19 (owner register row 27a): typed developer failures; no ImportError fallback (a missing class must crash).
-from .errors import (ACCESS_POLICY_REQUIRED, ACCESS_POLICY_UNAVAILABLE, ACCESS_WIDENING_UNAPPROVED,
+from .errors import (ACCESS_MODE_CHANGED_DURING_RUN, ACCESS_POLICY_REQUIRED, ACCESS_POLICY_UNAVAILABLE,
+                     ACCESS_WIDENING_UNAPPROVED,
                      FIRESTORE_INDEX_ID_INVALID, LLM_OUTPUT_INVALID, LLM_UNAVAILABLE, REGION_NOT_APPROVED,
                      REGION_UNAVAILABLE, REGISTERED_MODULE_PUBLIC_EXPOSURE, WORKLOAD_RECORD_UNREADABLE,
                      DeveloperStageError)
@@ -1636,6 +1637,30 @@ class DeveloperAgent:
                     f"source={resolved.source} invokers={len(resolved.invoker_members)}")
         return resolved, domain_restricted_sharing, list(allowed_domains or [])
 
+    @staticmethod
+    def _refuse_access_mode_changed(product_id: str, trace_id: Optional[str], run_access: ResolvedAccess,
+                                    compliance_decision: Optional[Dict[str, Any]]) -> None:
+        """FD-281 §7.5 (owner 2026-12-17): the compliance stage computed this run's access warnings on the stored mode
+        it read (`access_mode_basis` on the persisted decision; a resume reuses an earlier full build's). When the
+        developer now resolves PRIVATE_IAP and that basis is anything else (Public, Private (IAM), or no record), the
+        mode changed after that compliance stage: the plan card
+        never showed the push-into-IAP warning (`ACCESS.PUSH_UNDELIVERED_IAP`), so the build stops for an operator
+        (ACCESS_MODE_CHANGED_DURING_RUN) instead of deploying a dead push. A basis equal to the resolved mode, or a
+        decision without the field (an older gateway's, e.g. a RESUME across the deploy; a direct caller), changes
+        nothing."""
+        if not isinstance(compliance_decision, dict) or "access_mode_basis" not in compliance_decision:
+            return
+        basis = compliance_decision["access_mode_basis"]
+        if run_access.mode == "PRIVATE_IAP" and basis != "PRIVATE_IAP":
+            # Fable review F2: a resume reuses an earlier build's decision, so the text names that stage's trace and
+            # never claims the change happened during this run.
+            source = compliance_decision.get("source_trace_id") or trace_id or "-"
+            raise DeveloperStageError(
+                ACCESS_MODE_CHANGED_DURING_RUN,
+                f"the access mode of '{product_id}' is now PRIVATE_IAP, but the compliance stage this run uses (trace "
+                f"{source}) read {basis or 'no access record'}; the plan approval never showed its push warning; "
+                f"relaunch a full build")
+
     def _resolve_compute_intent(self, product_id: str, trace_id: Optional[str],
                                 architect_compute_intent: Optional[Dict[str, Any]],
                                 existing_files: Optional[Dict[str, str]],
@@ -1895,6 +1920,8 @@ class DeveloperAgent:
             domain_restricted_sharing, allowed_domains)
         allow_unauthenticated = run_access.allow_unauthenticated
         enable_direct_iap = run_access.enable_direct_iap
+        # FD-281 §7.5: the mode-basis stop, before any LLM call (a refusal here costs nothing).
+        self._refuse_access_mode_changed(product_id, trace_id, run_access, compliance_decision)
 
         # QA-FEEDBACK: a QA retry whose evidence the gateway matched (qa_feedback); decided before any LLM call. A
         # finding the repair loop cannot own -> today's regeneration (logged); else the tested tree is the repository

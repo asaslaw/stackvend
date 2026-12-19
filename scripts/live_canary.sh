@@ -12,6 +12,9 @@
 # login is reported HEALTH_NOT_PROBED_PRIVATE_IAM, exit 6, and its default identity token is never sent; private IAP:
 # /health is NOT probed, because a gcloud user identity token cannot pass Direct IAP: the canary only checks that an
 # anonymous request is redirected to Google sign-in and reports HEALTH_NOT_PROBED_PRIVATE_IAP, exit 6, never a pass).
+# Opt-in (FD-281): --push-checks reads the child's Pub/Sub push subscriptions and Google's push_request_count metric
+# to tell whether Pub/Sub delivered to the workload (PUSH_DELIVERED, PUSH_REFUSED_IAP_LIMIT, PUSH_FAILING,
+# PUSH_NO_TRAFFIC, PUSH_NOT_CHECKED); nothing is ever sent to a push endpoint.
 # One line per stage transition, with UTC timestamps; a per-stage summary at the end.
 #
 # Submission: the operator submits the workload in the Control Center (Workloads Catalog -> New Workload), the same
@@ -27,9 +30,9 @@
 #   scripts/live_canary.sh --project <host project> [--region us-central1] [--product-id <new id>]
 #                          [--example documentation/examples/01-cloudrun-pubsub-event-router.md]
 #                          [--timeout-min 75] [--submit-wait-min 30] [--poll-sec 30] [--iap-browser-check]
-#                          [--child-checks]
+#                          [--child-checks] [--push-checks] [--expect-push] [--push-window-min N]
 #   scripts/live_canary.sh --project <host project> --watch-only <product_id> [--trace-id <run>] [--timeout-min 75]
-#                          [--iap-browser-check] [--child-checks]
+#                          [--iap-browser-check] [--child-checks] [--push-checks] [--expect-push] [--push-window-min N]
 #
 #   --iap-browser-check  for a PRIVATE_IAP workload, also print the /health URL to open in a browser signed in as
 #                        one of the workload's allowed principals (the canary itself never signs in through IAP)
@@ -37,6 +40,14 @@
 #                        child project: a PRIVATE_IAP workload is checked from the child project's Cloud Run revision
 #                        (Ready, startup probe on /health) and its startup-probe log line, plus the IAP redirect;
 #                        it can then PASS (exit 0); a missing permission is ERROR (permission denied), exit 5
+#   --push-checks        opt-in (default off), for operators with roles/pubsub.viewer + roles/monitoring.viewer (or
+#                        roles/viewer) in the child project: after the health check, read the push subscriptions that
+#                        deliver to the workload's confirmed Cloud Run services (its region only) and their
+#                        push_request_count since the run completed; one `push` line each, the verdict on the RESULT
+#                        line; PUSH_FAILING exits 4, a refused or failed read exits 5
+#   --expect-push        gate runs (implies --push-checks): PUSH_NO_TRAFFIC and PUSH_NOT_CHECKED also exit 4, and
+#                        PUSH_REFUSED_IAP_LIMIT (Pub/Sub refused by IAP, the documented limit) exits 7
+#   --push-window-min N  the push window: the last N minutes (1-10080) instead of "since the run completed"
 #
 # Exit codes: 0 pass; 1 the pipeline failed; 2 usage; 3 timed out (or never submitted); 4 deployed but /health
 # failed (or a PRIVATE_IAP service is not behind IAP, a PRIVATE_IAM service answers anonymously, or the service URL
@@ -44,7 +55,9 @@
 # the records, the host's vending service or the child project; with --child-checks, the child project's Cloud
 # Logging) or a record value was refused; 6 deployed, health not probed from the command line
 # (HEALTH_NOT_PROBED_PRIVATE_IAP: IAP is in front, check /health in a browser; HEALTH_NOT_PROBED_PRIVATE_IAM: a user
-# login; HEALTH_NOT_PROBED_NO_ACCESS_RECORD: no access record and the service refused an anonymous request).
+# login; HEALTH_NOT_PROBED_NO_ACCESS_RECORD: no access record and the service refused an anonymous request);
+# 7 deployed, a documented limitation measured (--expect-push: PUSH_REFUSED_IAP_LIMIT). A push result never lowers a
+# worse exit: 4 > 5 > 7 > 6 > 0.
 #
 # Bash 3.2 compatible (macOS /bin/bash). Needs gcloud, curl and python3 (standard library only).
 # ==============================================================================
@@ -72,6 +85,9 @@ SUBMIT_WAIT_MIN="30"
 POLL_SEC="30"
 IAP_BROWSER_CHECK=""
 CHILD_CHECKS=""
+PUSH_CHECKS=""
+EXPECT_PUSH=""
+PUSH_WINDOW_MIN=""
 
 usage() {
     sed -n '/^# Usage:/,/^# Bash 3.2/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//'
@@ -109,6 +125,9 @@ while [ $# -gt 0 ]; do
         --poll-sec) need_value "$1" $#; POLL_SEC="$2"; shift 2 ;;
         --iap-browser-check) IAP_BROWSER_CHECK="1"; shift ;;
         --child-checks) CHILD_CHECKS="1"; shift ;;
+        --push-checks) PUSH_CHECKS="1"; shift ;;
+        --expect-push) EXPECT_PUSH="1"; shift ;;
+        --push-window-min) need_value "$1" $#; PUSH_WINDOW_MIN="$2"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) die_usage "unknown argument: $1" ;;
     esac
@@ -120,6 +139,11 @@ done
 [[ "$TIMEOUT_MIN" =~ $NUMBER_RE ]] && [ "$TIMEOUT_MIN" -gt 0 ] || die_usage "--timeout-min must be a positive whole number"
 [[ "$SUBMIT_WAIT_MIN" =~ $NUMBER_RE ]] && [ "$SUBMIT_WAIT_MIN" -gt 0 ] || die_usage "--submit-wait-min must be a positive whole number"
 [[ "$POLL_SEC" =~ $NUMBER_RE ]] || die_usage "--poll-sec must be a whole number"
+if [ -n "$PUSH_WINDOW_MIN" ]; then
+    { [[ "$PUSH_WINDOW_MIN" =~ $NUMBER_RE ]] && [ "${#PUSH_WINDOW_MIN}" -le 5 ] && [ "$PUSH_WINDOW_MIN" -ge 1 ] \
+        && [ "$PUSH_WINDOW_MIN" -le 10080 ]; } || die_usage "--push-window-min must be a whole number of minutes, 1-10080"
+    [ -n "$PUSH_CHECKS" ] || [ -n "$EXPECT_PUSH" ] || die_usage "--push-window-min only applies with --push-checks or --expect-push"
+fi
 if [ -n "$WATCH_ONLY" ] && [ -n "$PRODUCT_ID" ] && [ "$WATCH_ONLY" != "$PRODUCT_ID" ]; then
     die_usage "--watch-only and --product-id name different workloads"
 fi
@@ -163,6 +187,15 @@ if [ -n "$IAP_BROWSER_CHECK" ]; then
 fi
 if [ -n "$CHILD_CHECKS" ]; then
     FOLLOW_ARGS+=(--child-checks)
+fi
+if [ -n "$PUSH_CHECKS" ]; then
+    FOLLOW_ARGS+=(--push-checks)
+fi
+if [ -n "$EXPECT_PUSH" ]; then
+    FOLLOW_ARGS+=(--expect-push)
+fi
+if [ -n "$PUSH_WINDOW_MIN" ]; then
+    FOLLOW_ARGS+=(--push-window-min "$((10#$PUSH_WINDOW_MIN))")
 fi
 
 echo "StackVend live canary: project ${PROJECT}, region ${REGION}, workload ${PRODUCT_ID} (${MODE})"

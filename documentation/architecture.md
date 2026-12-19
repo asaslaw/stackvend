@@ -120,7 +120,7 @@ Supporting resources created by the platform Terraform include a Firestore datab
 
 The `mcp-servers/*` services are small FastAPI applications. Each exposes `GET /health`. Most also expose a JSON-RPC 2.0 endpoint at `POST /mcp` (supporting `tools/list` and `tools/call`); the compliance server is REST-only. Most have a set of direct REST endpoints that the orchestration code calls. They are deployed with buildpacks (each has a `Procfile`, no Dockerfile).
 
-* **terraform**: `terraform_plan`, `terraform_apply`, `terraform_drift_check` and `terraform_force_unlock` tools; pre-caches providers, vendors golden modules and bundles, runs `init`/`validate`/`plan`/`apply` with GCS state locking, and contains the apply-time self-healing loop.
+* **terraform**: `terraform_plan` and `terraform_drift_check` tools (apply, deploy and force-unlock are REST endpoints); pre-caches providers, vendors golden modules and bundles, runs `init`/`validate`/`plan`/`apply` with GCS state locking, and contains the apply-time self-healing loop.
 * **kubernetes**: applies and inspects manifests on child GKE clusters using short-lived credentials.
 * **gcloud**: executes scoped Google Cloud commands and queries (for example Cloud Run status and logs).
 * **github**: branch, read-file, commit, diff, pull-request and merge operations.

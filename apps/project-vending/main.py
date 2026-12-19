@@ -560,6 +560,7 @@ def run_vending_in_background(req: AsyncVendingRequest):
                     github_owner=req.github_owner,
                     initial_budget=req.initial_budget,
                     vcs_provider=getattr(req, "vcs_provider", None),
+                    runner_api_wait_s=rb.API_ENABLE_ASYNC_WAIT_S,
                     **_sandbox_kwargs(req),
                 )
             except VendingFailure as vf:

@@ -2,6 +2,7 @@
 platform writes itself, matched on the plan task's exact category or exact target path (typed, no text guessing)."""
 
 import hermetic_guard  # noqa: F401,E402  (must stay the first import: tests/hermetic_guard.py)
+from platform_settings_defaults import default_platform_settings  # noqa: F401,E402  (autouse)
 
 import pytest
 

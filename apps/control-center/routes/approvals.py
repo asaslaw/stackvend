@@ -395,9 +395,10 @@ def _access_review(data: Dict[str, Any]) -> Dict[str, Any]:
     return view
 
 
-# ACCESS-INTERNAL-SERVICE-ADVISORY: the codes the gateway copies onto a plan approval card (the gateway's
-# workflow_gates.ACCESS_ADVISORY_CODES; a test pins the equality).
-ACCESS_ADVISORY_CODES = ("ACCESS.INTERNAL_SERVICE_PUBLIC",)
+# ACCESS-INTERNAL-SERVICE-ADVISORY + PUSH-IAP-ADVISORY (FD-281): the codes the gateway copies onto a plan approval card
+# (the gateway's workflow_gates.ACCESS_ADVISORY_CODES; a test pins the equality). The dashboard shows each code in its
+# own block.
+ACCESS_ADVISORY_CODES = ("ACCESS.INTERNAL_SERVICE_PUBLIC", "ACCESS.PUSH_UNDELIVERED_IAP")
 ACCESS_ADVISORY_MAX_TEXT = 1000
 
 
@@ -419,6 +420,10 @@ def _access_advisories(data: Dict[str, Any], appr_type) -> Dict[str, Any]:
         if not ok:
             return {"access_advisories_unreadable": True}
         out.append({"code": item["code"], "service": item["service"], "message": item["message"]})
+    if len({a["code"] for a in out}) > 1:
+        # FD-281: the gateway never writes two codes on one card (the stored modes are exclusive); a copy that does is
+        # malformed, so the count line cannot be attributed to a block
+        return {"access_advisories_unreadable": True}
     omitted = data.get("access_advisories_omitted", 0)
     if isinstance(omitted, bool) or not isinstance(omitted, int) or omitted < 0:
         return {"access_advisories_unreadable": True}

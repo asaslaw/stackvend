@@ -2805,6 +2805,9 @@ def _l8_service_module():
     return sys.modules[TerraformService.__module__]
 
 
+_PINNED_ENGINE_OS_ARCH = "linux_amd64"   # P9-FD240: the Cloud Run platform; never the machine running the test
+
+
 def _l8_rc_include(rc_text):
     body = rc_text.split("include = [", 1)[1].split("]", 1)[0]
     return [line.strip().strip(",").strip('"') for line in body.splitlines() if line.strip()]
@@ -2966,7 +2969,13 @@ def test_row7_failed_download_fails_typed_before_writing(mock_tf_service, monkey
     monkeypatch.setenv("OPENTOFU_VERSION", "1.9.0")
     mock_tf_service.db = None
     svc_mod = _l8_service_module()
-    with patch.object(svc_mod.shutil, "which", return_value="/usr/local/bin/tofu"), \
+    assert svc_mod.TerraformService is type(mock_tf_service), "P9-FD240: sys.modules['service'] was swapped"
+    # P9-FD240: the platform is pinned (bound patch on the module that defines TerraformService) and must have the
+    # 1.9.0 row, so the download path runs on every host (not the early no-row refusal).
+    assert svc_mod._binary_checksums_module().expected_sha256("opentofu", "1.9.0", _PINNED_ENGINE_OS_ARCH), \
+        "P9-FD240: pinned platform lost its row"
+    with patch.object(svc_mod, "engine_os_arch", return_value=_PINNED_ENGINE_OS_ARCH) as os_arch, \
+         patch.object(svc_mod.shutil, "which", return_value="/usr/local/bin/tofu"), \
          patch.object(svc_mod._binary_checksums_module(), "fetch_to", side_effect=OSError("offline")) as fetch, \
          patch.object(mock_tf_service, "_ensure_binary", wraps=mock_tf_service._ensure_binary) as ens:
         with pytest.raises(svc_mod.EngineUnverifiable) as ei:
@@ -2974,6 +2983,8 @@ def test_row7_failed_download_fails_typed_before_writing(mock_tf_service, monkey
     assert ei.value.error_class == "ENGINE_UNVERIFIABLE" and "OSError" in str(ei.value)
     assert not os.path.exists(os.path.join(mock_tf_service.workspace_root, "t-cold"))
     assert fetch.call_count == 1
+    assert fetch.call_args[0][0].endswith("tofu_1.9.0_linux_amd64.zip")
+    os_arch.assert_called_once_with()
     assert ens.call_count == 1
 
 

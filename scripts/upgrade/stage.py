@@ -36,6 +36,15 @@ exit status of FAIL_CODES[<CODE>]; every command that writes a result writes JSO
               comes from Cloud Run; job -> a digest reference in the platform repository castor-docker-repo that exists.
               Others: ROLLBACK_UNAVAILABLE <component>.
   previous    --project P --request-id ID --out FILE    the `previous` snapshot from platform_upgrades_progress/{id}
+  failure     --code CODE --out FILE (--message TEXT | --builds NAME... --failed NAME...)
+              the failed BUILDING stage's {code, message, build_failed} (written atomically): a code outside
+              BUILD_STAGE_CODES becomes INTERNAL; a message that is too long or holds a control, format or separator
+              character becomes the fixed status text; with --builds / --failed the message is composed here from the
+              failed names that are among the builds (sorted, unique), never from build output
+  failure-of  --status N --file FILE --out FILE --known NAME...
+              the progress fields of a failed BUILDING stage (written atomically): FILE copied exactly when it has
+              exactly those three keys, a code whose exit status is N and only known names, else the code whose exit
+              status is N (or INTERNAL) with the fixed status text. Never reads the build log or stderr
 """
 
 from __future__ import annotations
@@ -45,7 +54,9 @@ import base64
 import json
 import os
 import sys
+import tempfile
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -65,6 +76,14 @@ FAIL_CODES: Dict[str, int] = {
     "INTERNAL": 89,
     "IMAGE_TAG_EXISTS": 90,
 }
+# the codes the BUILDING stage can end with (build.sh's fail calls and the stage.py commands it runs); any other code
+# in a failure record becomes INTERNAL
+BUILD_STAGE_CODES: Tuple[str, ...] = ("BUILDER_PIN_MISSING", "BUILD_FAILED", "DIGEST_UNKNOWN", "TOKEN_UNAVAILABLE",
+                                      "API_FAILED", "INTERNAL", "IMAGE_TAG_EXISTS")
+FAILURE_KEYS = frozenset({"code", "message", "build_failed"})
+FAILURE_MESSAGE_MAX = 1500
+# controls, format characters (bidi overrides), lone surrogates, line and paragraph separators
+_MESSAGE_BAD_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
 AR_REPOSITORY = "castor-docker-repo"
 GIT_SERVER = "castor-git-server"
@@ -551,6 +570,95 @@ def _write(path: str, doc: Any) -> None:
         fh.write("\n")
 
 
+def _write_atomic(path: str, doc: Any) -> None:
+    """`doc` as JSON at `path`, whole or not at all: a temp file in the same directory, fsync, os.replace. The temp
+    file is removed on any error (the old file, if any, stays)."""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=".failure-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, sort_keys=True, indent=1)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def failure_message_ok(message: Any) -> bool:
+    """A record message: a str of at most FAILURE_MESSAGE_MAX characters with no control, format, surrogate, line or
+    paragraph separator character."""
+    return (isinstance(message, str) and len(message) <= FAILURE_MESSAGE_MAX
+            and not any(unicodedata.category(ch) in _MESSAGE_BAD_CATEGORIES for ch in message))
+
+
+def known_names(names: Any, reference: List[str]) -> List[str]:
+    """The entries of `names` exactly equal to a reference name (no pattern, case folding or trimming), sorted and
+    unique."""
+    ref = set(reference)
+    return sorted({n for n in names if isinstance(n, str) and n in ref}) if isinstance(names, list) else []
+
+
+def failure_status_text(code: str, status: int) -> str:
+    return f"the build stage stopped with {code} (exit status {status}); see the build log"
+
+
+def failure_record(code: str, message: Optional[str], builds: Optional[List[str]],
+                   failed: Optional[List[str]]) -> Dict[str, Any]:
+    """`stage.py failure`: {code, message, build_failed} of a failed BUILDING stage."""
+    if (message is None) == (builds is None):
+        raise StageError("USAGE", "failure needs exactly one of --message or --builds/--failed")
+    if code not in BUILD_STAGE_CODES:
+        code = "INTERNAL"
+    if builds is None:
+        text = message if failure_message_ok(message) else failure_status_text(code, FAIL_CODES[code])
+        return {"code": code, "message": text, "build_failed": []}
+    if code != "BUILD_FAILED":
+        code = "INTERNAL"
+    names = known_names(list(failed or []), builds)
+    tail = "Nothing was deployed; each component's output is in the build log."
+    if names:
+        text = f"{len(names)} of {len(set(builds))} component builds failed: {', '.join(names)}. {tail}"
+    else:
+        text = f"component builds failed (their names could not be recorded). {tail}"
+    if not failure_message_ok(text):
+        text = failure_status_text(code, FAIL_CODES[code])
+    return {"code": code, "message": text, "build_failed": names}
+
+
+def _failure_doc_ok(doc: Any, status: int, known: List[str]) -> bool:
+    if not isinstance(doc, dict) or set(doc) != FAILURE_KEYS:
+        return False
+    code, failed = doc["code"], doc["build_failed"]
+    if not isinstance(code, str) or code not in BUILD_STAGE_CODES or FAIL_CODES[code] != status:
+        return False
+    return failure_message_ok(doc["message"]) and isinstance(failed, list) and known_names(failed, known) == failed
+
+
+def failure_of(status: int, path: str, known: List[str]) -> Dict[str, Any]:
+    """`stage.py failure-of`: the progress fields of a failed BUILDING stage. `path` (build.sh's failure record) is
+    copied exactly when it passes _failure_doc_ok; otherwise the code is the build-stage code whose exit status is
+    `status` (else INTERNAL) with the fixed status text, plus a note when the file existed but was rejected."""
+    existed = os.path.exists(path)
+    if existed:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except (OSError, ValueError, RecursionError):
+            doc = None
+        if _failure_doc_ok(doc, status, known):
+            return doc
+    code = next((c for c in BUILD_STAGE_CODES if FAIL_CODES[c] == status), "INTERNAL")
+    text = failure_status_text(code, status)
+    if existed:
+        text += " (its failure record was missing or unreadable)"
+    return {"code": code, "message": text, "build_failed": []}
+
+
 def _fail(e: StageError) -> int:
     comp = f" {e.component}" if e.component else ""
     print(f"stackvend-upgrade: FAILED {e.code}{comp}: {e.message}", file=sys.stderr)
@@ -610,6 +718,17 @@ def main(argv: Optional[List[str]] = None, http_factory: Optional[Callable[[str]
         s.add_argument(f, required=True)
     s = sub.add_parser("pins")
     s.add_argument("--file", required=True)
+    s = sub.add_parser("failure")
+    s.add_argument("--code", required=True)
+    s.add_argument("--out", required=True)
+    s.add_argument("--message", default=None)
+    s.add_argument("--builds", nargs="*", default=None)
+    s.add_argument("--failed", nargs="*", default=None)
+    s = sub.add_parser("failure-of")
+    s.add_argument("--status", type=int, required=True)
+    s.add_argument("--file", required=True)
+    s.add_argument("--out", required=True)
+    s.add_argument("--known", nargs="+", required=True)
     try:
         a = p.parse_args(argv)
     except SystemExit:
@@ -623,6 +742,12 @@ def main(argv: Optional[List[str]] = None, http_factory: Optional[Callable[[str]
         if a.cmd == "pins":
             with open(a.file, encoding="utf-8") as fh:
                 print(" ".join(read_pins(json.load(fh))))
+            return 0
+        if a.cmd == "failure":
+            _write_atomic(a.out, failure_record(a.code, a.message, a.builds, a.failed))
+            return 0
+        if a.cmd == "failure-of":
+            _write_atomic(a.out, failure_of(a.status, a.file, a.known))
             return 0
         if a.cmd == "preflight":
             _write(a.out, preflight(http_factory(a.project), a.project, a.region, parse_components(a.components)))

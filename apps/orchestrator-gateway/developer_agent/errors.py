@@ -34,6 +34,10 @@ outcomes, never LLM repair: the LLM cannot invent who may use a workload.
 * ``ACCESS_WIDENING_UNAPPROVED`` ``workloads/{pid}.access_widening_approval`` is still pending: an administrator widened
                                  the access record and no plan approval has cleared it yet (a run that passed the
                                  pre-build gate before the PATCH, or a resume). Owner decision L19-F4.
+* ``ACCESS_MODE_CHANGED_DURING_RUN`` (FD-281 §7.5) the access mode is now Private (IAP), but the compliance stage this
+                                 run uses (its own, or the earlier full build's a resume reuses) read another stored
+                                 mode (``access_mode_basis``), so the plan approval never showed its push warning.
+                                 Relaunch a full build.
 """
 
 from __future__ import annotations
@@ -59,9 +63,10 @@ ACCESS_POLICY_UNAVAILABLE = "ACCESS_POLICY_UNAVAILABLE"
 ACCESS_ORG_POLICY_CONFLICT = "ACCESS_ORG_POLICY_CONFLICT"
 ACCESS_COMPLIANCE_CONFLICT = "ACCESS_COMPLIANCE_CONFLICT"
 ACCESS_WIDENING_UNAPPROVED = "ACCESS_WIDENING_UNAPPROVED"
+ACCESS_MODE_CHANGED_DURING_RUN = "ACCESS_MODE_CHANGED_DURING_RUN"
 ACCESS_ERROR_CLASSES = frozenset({ACCESS_POLICY_INCOMPLETE, ACCESS_POLICY_INVALID, ACCESS_POLICY_REQUIRED,
                                   ACCESS_POLICY_UNAVAILABLE, ACCESS_ORG_POLICY_CONFLICT, ACCESS_COMPLIANCE_CONFLICT,
-                                  ACCESS_WIDENING_UNAPPROVED})
+                                  ACCESS_WIDENING_UNAPPROVED, ACCESS_MODE_CHANGED_DURING_RUN})
 # FD-4AL: no platform region is configured (settings `orchestration.default_gcp_region`, $REGION, $DEFAULT_REGION);
 # raised before any LLM call (terraform_engine.resolve_workload_region). Never a literal region.
 REGION_UNAVAILABLE = "REGION_UNAVAILABLE"

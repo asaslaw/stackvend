@@ -301,7 +301,9 @@ def test_check_drift_refusal_is_typed(tf, tmp_path, monkeypatch):
 
 def test_force_unlock_refusal_is_typed(tf, tmp_path, monkeypatch):
     svc = _svc(tf, tmp_path)
-    monkeypatch.setattr(svc, "_read_state_lock_object", lambda *a, **kw: None)
+    monkeypatch.setattr(svc, "_read_state_lock_object",
+                        lambda *a, **kw: ({"lock_id": "17", "who": "cnb@localhost", "operation": "OperationTypeApply"},
+                                          {"ID": "17", "Operation": "OperationTypeApply", "Who": "cnb@localhost"}))
     _engine(svc, monkeypatch, refuse_at="force-unlock")
     res = svc.force_unlock(product_id=PID, lock_id="17", trace_id="t9", iac_engine="OPENTOFU")
     _typed(res)
@@ -327,9 +329,12 @@ def test_every_entry_point_registers_its_context_before_its_first_engine_command
     monkeypatch.setattr(svc, "_compliance_gate_check", lambda *a, **kw: {"passed": True})
     _write(svc._workspace_dir("t1", PID), {"tfplan": "x"})
     svc.apply_plan(PID, "t1", iac_engine="OPENTOFU")
-    monkeypatch.setattr(svc, "_read_state_lock_object", lambda *a, **kw: None)
+    monkeypatch.setattr(svc, "_read_state_lock_object",
+                        lambda *a, **kw: ({"lock_id": "17", "who": "cnb@localhost", "operation": "OperationTypeApply"},
+                                          {"ID": "17", "Operation": "OperationTypeApply", "Who": "cnb@localhost"}))
     svc.force_unlock(product_id=PID, lock_id="17", trace_id="t8", iac_engine="OPENTOFU")
     assert seen and all(registered for _sub, registered in seen), seen
+    assert ("force-unlock", True) in seen
 
 
 def test_init_sites_install_modules_then_check_then_initialize(tf, tmp_path, monkeypatch):

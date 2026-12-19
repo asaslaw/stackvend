@@ -462,8 +462,8 @@ workload's project.
 * **Key / default / range:** `orchestration.stale_lock_threshold_minutes`, 20, 5 to 120.
 * **What it does:** a held state lock older than this is reported as stale (`lock_info.is_stale`) in the
   `STATE_LOCKED` error. It is a report only: StackVend never clears a state lock automatically. An operator checks
-  that no apply is running and clears it with force-unlock. `TF_STALE_LOCK_MAX_AGE_MINUTES` on the Terraform server
-  wins over this field.
+  that no apply is running and clears it with force-unlock, giving the lock ID the `STATE_LOCKED` message shows.
+  `TF_STALE_LOCK_MAX_AGE_MINUTES` on the Terraform server wins over this field.
 
 #### Default Container Memory (MB) and Default Container vCPU
 
@@ -568,13 +568,14 @@ sends them the role's thinking level (see **Thinking Levels**) instead of a thin
 settings they refuse (penalties and explicit caching; Neon and Hydrogen accept `candidate_count`, while Argon and Carbon
 refuse it). A fallback call uses the fallback model's own request rules.
 
-**Vertex AI location.** The platform services call Vertex AI on `GEMINI_LOCATION`, which the platform Terraform sets
-to `global` on every service and job whatever the install region; Neon, Hydrogen, Carbon and Argon are called on
+**Vertex AI location.** The platform services call Vertex AI on `GEMINI_LOCATION`, whatever the install region; Neon, Hydrogen, Carbon and Argon are called on
 `global` (the location StackVend uses for them, and the only location in the platform price table), so they work in
-every approved region. A Neon, Hydrogen, Carbon or Argon call configured for any other location (`us`, `eu` or a
-region) is sent to `global` instead: this covers the FinOps advisor (which uses `GEMINI_LOCATION`) and the
-agent-quality evaluator's backup client (which uses `DEFAULT_GCP_REGION`; the platform Terraform does not set it, so
-it is `us-central1`). Gemini 3.x models keep the configured location.
+every approved region. The platform Terraform sets `GEMINI_LOCATION` to `global` on every platform service and job
+that calls a model (the Git server, `tf-applier` and the QA sandbox call none); it is not a setting. The FinOps
+advisor and the agent-quality evaluator's backup client (which uses `DEFAULT_GCP_REGION`, `us-central1` when unset)
+send Neon, Hydrogen, Carbon and Argon to `global` whatever location they are given; the other Vertex AI clients use
+`GEMINI_LOCATION` as set (the assistant also tries `global`). Clients that use an AI Studio key have no location.
+Gemini 3.x models keep the configured location.
 
 #### Architect Agent Model
 
@@ -839,8 +840,9 @@ missing, that deploy fails and never falls back to public. IAP admits only accou
     with Strict Compliance Gates on.
 * **Who / when:** administrators; within 60 s.
 * **Safe / risky:** policy conflicts, failed policy harvesting, FinOps cost warnings, a workload's own *Plan approval*,
-  an unapproved access widening and a Public app whose push-only Cloud Run service would be reachable from the
-  internet (`ACCESS_INTERNAL_SERVICE_PUBLIC`) always pause the run, whatever this policy says.
+  an unapproved access widening, a Public app whose push-only Cloud Run service would be reachable from the
+  internet (`ACCESS_INTERNAL_SERVICE_PUBLIC`) and a Private (IAP) app whose plan has a Pub/Sub push subscription
+  (`ACCESS_PUSH_UNDELIVERED_IAP`) always pause the run, whatever this policy says.
 
 ---
 
@@ -1003,11 +1005,14 @@ components as "not from a recorded deploy" until the next recorded deploy. The r
 never used as the platform Terraform version.
 
 **Check for updates.** Lists the newest release in the release source repository on GitHub (preview releases
-included unless switched off), whether it is newer than this install, its notes, and its `release-manifest.json`
-(`requires apply.sh: yes/no`, oldest platform release it runs on). The terminal command to install it is shown:
+included unless switched off), whether it is newer than this install (newer than the lowest release a recorded
+service or job runs), its notes, and its `release-manifest.json` (`requires apply.sh: yes/no`, oldest platform
+release it runs on). The terminal command to install it is shown:
 `PROJECT_ID=<project> bash scripts/upgrade.sh <tag>`, run from the checkout you installed from (it verifies the tag's
 signature, then runs `apply.sh plan`, asks you to confirm, `apply.sh apply` and `deploy-services.sh --all-jobs`; when
-the release changes no platform Terraform the plan is empty and only the services are deployed).
+the release changes no platform Terraform the plan is empty and only the services are deployed). When part of the
+install (a recorded service or job, or the platform stamp) already runs a newer release than the newest one, the
+card says so and shows no terminal command.
 
 The answer is cached for an hour (**Check again** asks GitHub now). Two answers are plain states, not errors, shown in
 grey and cached for the hour like a release:
@@ -1059,19 +1064,21 @@ works on an install that already runs `0.9.1-preview.2` or later, for the releas
   has `STACKVEND_PLATFORM_UPGRADE_TOPIC`); otherwise the card is hidden and updates are manual.
   A new install made with `scripts/bootstrap.sh` has the upgrader (`enable_platform_upgrader = true`); an existing
   install has it once that variable is set and `scripts/apply.sh apply` has run ([Configuration](configuration.md)).
-  It is also hidden while the update check is off. It is enabled only when the last check found a newer release, its
-  `release-manifest.json` was read, and the platform Terraform is at least the oldest platform release the release
+  It is also hidden while the update check is off. It is enabled only when the last check found a newer release, no
+  part of the install already runs a newer release, its `release-manifest.json` was read, and the platform Terraform is at least the oldest platform release the release
   runs on. Otherwise one line says why: not published yet, no release yet, could not check, this install runs the
-  newest release, the release needs `apply.sh` first (run the terminal steps, then **Check again**), platform
-  release unknown, the release source follows a branch, or an upgrade is in progress.
+  newest release, part of this install already runs a newer release (installing it would be a downgrade), the release
+  needs `apply.sh` first (run the terminal steps, then **Check again**), platform release unknown, the release source
+  follows a branch, or an upgrade is in progress.
 * **Starting.** Type this install's project id. It is refused while workload runs are in progress unless you tick
   **Upgrade anyway if workload runs are in progress** (they keep running). A second click sends nothing new. New
   workload runs are refused (maintenance mode) until it ends; runs already in progress continue.
 * **Approval.** By default an administrator must approve this build in the Google Cloud console (Cloud Build ▸ History)
   within 60 minutes of the request; the card says so while it waits. A build approved later refuses to start (its
   lease no longer covers a whole 2-hour build); clear the lease and request again. While the request waits, the card
-  shows **Open this request's build ↗**, which opens Cloud Build ▸ History filtered to that request's `_REQUEST_ID`
-  substitution (its direct build log link appears only once the build starts, after approval).
+  shows the button **Open this request's build ↗** in its waiting message, after the two rules below, with the
+  request id beside it; it opens Cloud Build ▸ History filtered to that request's `_REQUEST_ID` substitution (its
+  direct build log link appears only once the build starts, after approval).
   Approve only a request you made yourself, or one whose requester (named on this card) confirms it to you outside StackVend, made in the last 60 minutes by pressing **Update StackVend**, **Retry** or **Roll back services**. The console cannot show what this build installs. If no one you trust started it, reject it and check Settings ▸ Upgrades ▸ Release source.
   In the console, the build's trigger must be `stackvend-platform-upgrade` and its state Awaiting approval. The build's `_REQUEST_ID` substitution must equal the request id shown on this card. If more than one build shows, approve only one.
   An operator can turn the approval off with `platform_upgrade_approval_required` ([Configuration](configuration.md#platform-variables-project_idtfvars)): with it off, a taken-over Control Center can deploy code signed by a key it chooses; keep it on.
@@ -1081,8 +1088,18 @@ works on an install that already runs `0.9.1-preview.2` or later, for the releas
   change since you pressed the button. The trusted keys and the release source are the ones set in Settings ▸ Upgrades,
   so these checks stop a change made after the request, not a source chosen by whoever controls the Control Center. Then
   it builds every image (nothing is deployed unless all build), deploys them with the Control Center last, and checks health.
-* **Progress.** The card shows the stage, each component's result (built, deployed, healthy, check failed, rolled
-  back), the build log link and any refusal with its code and steps.
+* **Progress.** The card shows the stage, each component's result (built, deployed, healthy, check failed (also after a
+  roll back), rolled back (its revision and image check passed; for the terraform server, also its readiness), rolled back
+  but not checked, **skipped (not on this install)**, **not updated** (a finished request did not touch it; for a roll
+  back, not rolled back); results are recorded when the run ends, so a component the update does not skip reads
+  **pending** while the request runs and when its build ended without reporting (then the build log is the authority)),
+  the build log link and any refusal or failed build with its code and reason (and steps for a refusal). The terraform
+  server's row also reflects its readiness check (`/validate/ready`): red when it failed or could not run, grey
+  (**READINESS_NOT_CHECKED**) when nothing could check it or its result could not be read; the lines above the table
+  give the exact result and, for the newest request, the Control Center's own check, which is current (the time is
+  shown), not from the time of the update. After a roll
+  back, the card is drawn by the Control Center running after the roll back, so a roll back to an earlier release shows
+  that release's results.
 * **One at a time.** A second upgrade is refused while one holds the lease, and the release source cannot be changed
   meanwhile.
 * **Maintenance mode afterwards.** Restored to its earlier value after success, after a refusal, or after a failure

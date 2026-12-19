@@ -24,6 +24,8 @@ from typing import Any, Dict, FrozenSet, List, Optional
 
 from pydantic import BaseModel, Field
 
+import stage_deadline
+
 from shared.agent_evaluator import get_evaluation_model
 from shared.qa_audit_schemas import SecurityLensResult
 
@@ -238,7 +240,8 @@ def evaluate_security_lens(
         # JUDGE-LEVEL-FAMILY-CONFIG (RT low #1): an answer that fails the full strict validation below is asked again
         # once (judge.call)
         raw_response = judge.call(prompt, target_model, response_schema=security_response_schema(bool(handled)),
-                                  validate=_strict_reply,
+                                  validate=_strict_reply, lens="security",
+                                  trace_id=getattr(stage_deadline.current(), "trace_id", None),
                                   **({"deadline": deadline} if deadline is not None else {}))
     except judge.JudgeUnavailableError as e:
         raise LensUnavailableError(f"security lens: {e}") from e

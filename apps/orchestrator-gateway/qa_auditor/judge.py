@@ -336,10 +336,55 @@ def _config(model: str, max_output_tokens: int, response_schema: Optional[Dict[s
         raise JudgeUnavailableError(f"judge call failed: {type(e).__name__}: {e}") from e
 
 
+def _config_thinking_level(config: Any) -> Optional[str]:
+    tc = getattr(config, "thinking_config", None)
+    return _enum_name(getattr(tc, "thinking_level", None))
+
+
+def _attempt_outcome(exc: Optional[BaseException], answer: Optional[JudgeAnswer]) -> str:
+    if answer is not None:
+        return f"ANSWER:{answer.finish_reason}"
+    if exc is None:
+        return "ERROR:Unknown"
+    code = transient_status(exc)
+    if code == 504:
+        return "DEADLINE_504"
+    if code is not None or is_timeout_exception(exc):
+        return f"TRANSIENT:{type(exc).__name__}"
+    return f"ERROR:{type(exc).__name__}"
+
+
+def _log_attempt(
+    *,
+    lens: Optional[str],
+    trace_id: Optional[str],
+    model: str,
+    box: Optional[int],
+    elapsed: float,
+    config: Any,
+    response: Any = None,
+    answer: Optional[JudgeAnswer] = None,
+    exc: Optional[BaseException] = None,
+) -> None:
+    usage = getattr(response, "usage_metadata", None) if response is not None else None
+    tokens = [getattr(usage, k, None) for k in ("prompt_token_count", "thoughts_token_count", "candidates_token_count")]
+    prompt_t, thoughts_t, output_t = ("-" if v is None else str(v) for v in tokens)
+    level = _config_thinking_level(config) or "none"
+    box_s = str(box) if box is not None else "none"
+    outcome = _attempt_outcome(exc, answer)
+    logger.info(
+        f"QA judge attempt: lens={lens or '-'} trace={trace_id or '-'} model={model} "
+        f"box={box_s} elapsed={elapsed:.1f} outcome={outcome} "
+        f"prompt_tokens={prompt_t} thoughts_tokens={thoughts_t} output_tokens={output_t} "
+        f"thinking_level={level}"
+    )
+
+
 def call(prompt: str, model: str, *, client: Optional[Any] = None, response_schema: Optional[Dict[str, Any]] = None,
          deadline: Optional[float] = None, sleep: Optional[Callable[[float], None]] = None,
          clock: Optional[Callable[[], float]] = None, validate: Optional[Callable[[str], Any]] = None,
-         fallback_models: Optional[Sequence[str]] = None) -> str:
+         fallback_models: Optional[Sequence[str]] = None,
+         lens: Optional[str] = None, trace_id: Optional[str] = None) -> str:
     """Returns the judge's raw JSON text (a JudgeReply: a str that also names the model that answered). Raises
     JudgeUnavailableError on any failure.
 
@@ -439,11 +484,15 @@ def call(prompt: str, model: str, *, client: Optional[Any] = None, response_sche
         if box < JUDGE_TIMEOUT_S:
             logger.info(f"QA judge call to '{current}' time-boxed to {box} s (Stage 2 room left: "
                         f"{deadline - clock():.0f} s)")
+        t0 = clock()
         try:
             calls += 1
             response = c.models.generate_content(model=current, contents=prompt,
                                                  config=with_time_box(config, box))
         except Exception as e:
+            elapsed = max(0.0, clock() - t0)
+            _log_attempt(lens=lens, trace_id=trace_id, model=current, box=box, elapsed=elapsed,
+                         config=config, exc=e)
             code = transient_status(e)
             if code is None and is_timeout_exception(e):
                 outcomes.append(f"{current}: TIMEOUT")
@@ -498,7 +547,10 @@ def call(prompt: str, model: str, *, client: Optional[Any] = None, response_sche
                     continue
                 raise _unavailable(e, "no room for a backoff retry before the Stage 2 deadline") from e
             raise _unavailable(e) from e
+        elapsed = max(0.0, clock() - t0)
         answer = read_answer(response)
+        _log_attempt(lens=lens, trace_id=trace_id, model=current, box=box, elapsed=elapsed,
+                     config=config, response=response, answer=answer)
         logger.info(f"QA judge answer from '{current}': finish reason {answer.finish_reason}, {answer.shape}")
         try:
             text = usable_text(answer, validate)
