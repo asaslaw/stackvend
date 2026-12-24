@@ -48,7 +48,8 @@ class _Client:
             ans = self.repairs.pop(0)
         else:
             ans = self.plan
-        return SimpleNamespace(text=ans if isinstance(ans, str) else json.dumps(ans), candidates=[],
+        return SimpleNamespace(text=ans if isinstance(ans, str) else json.dumps(ans),
+                               candidates=[SimpleNamespace(finish_reason="STOP")],
                                usage_metadata=None)
 
 
@@ -63,6 +64,9 @@ class _DB:
         class _Doc:
             def __init__(self, d):
                 self.d = d
+
+            def get(self):   # the workload exists, without an access record (PUSH-RECEIVER-INTERNAL reads it)
+                return SimpleNamespace(exists=True, to_dict=lambda: {})
 
             def set(self, payload, merge=False):
                 if db.fail:
@@ -235,7 +239,7 @@ def test_map_reduce_plan_without_topology_gets_the_one_repair(architect):
     agent.genai_client = _Client({**BASE}, repairs=[GOOD])
     reduced = ArchitecturePlanDAG(**{k: v for k, v in BASE.items()})
     agent.spec_decomposer = SimpleNamespace(should_activate_map_reduce=lambda text: True,
-                                            decompose_large_specification=lambda text, prod, context=None: reduced)
+                                            decompose_large_specification=lambda text, prod, context=None, trace_id=None: reduced)
     res = _run(agent)
     assert [c[0] for c in agent.genai_client.calls] == ["repair"]  # no single-turn call, one patch call
     assert "TOPOLOGY.MISSING" in agent.genai_client.calls[0][2]
@@ -351,6 +355,7 @@ def test_existing_workload_topology_is_given_to_the_architect_as_context(archite
     prompt = agent.genai_client.calls[0][2]
     assert "CURRENT DEPLOYED SERVICE TOPOLOGY" in prompt and '"core"' in prompt
     agent.db = FakeDB()
+    agent.db.docs["workloads/shop"] = {"product_id": "shop"}   # as intake writes it
     agent.genai_client = _Client({**BASE, "service_topology": GOOD})
     _run(agent)
     assert "CURRENT DEPLOYED SERVICE TOPOLOGY" not in agent.genai_client.calls[0][2]

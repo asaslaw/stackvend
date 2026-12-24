@@ -932,7 +932,8 @@ def build_step1_stack(*, validate_client: Any, verifier_factory: Any, modes: Opt
                       platform_values: Optional[Mapping[str, str]] = None,
                       access: Any = None, planned_services: Iterable[str] = (),
                       validate_ready_wait_s: float = 0.0, plan_targets: Iterable[Any] = (),
-                      manifest_paths: Optional[Mapping[str, Any]] = None) -> ValidatorStack:
+                      manifest_paths: Optional[Mapping[str, Any]] = None,
+                      push_receivers: Iterable[str] = ()) -> ValidatorStack:
     """`network_facts` (developer_agent.platform_facts.NetworkFacts or None) feeds V2h, the lane 11 CIDR rule.
     `topology` (lane 10: shared.service_topology.ValidatedTopology or None) enables V-T3 (compute declared by the
     LLM); None registers nothing new. With a topology, S2-D's V2f / V2f-not-written / V2f-cycle are not registered,
@@ -949,7 +950,9 @@ def build_step1_stack(*, validate_client: Any, verifier_factory: Any, modes: Opt
     after a transient UNAVAILABLE (settings.validate_ready_wait_s in the developer stage); 0 = a single probe.
     `plan_targets` (PLAN-TARGET-FILES: plan_targets.required_plan_targets, given only on a full build) adds the blocking
     V-PLAN-TARGETS; empty = nothing new registered. `manifest_paths` (MANIFEST-PATH-DEFERS-TO-DAG:
-    plan_targets.dag_manifest_paths) names V3c-k8s's missing-workload file after the plan; None = `k8s/<svc>.yaml`."""
+    plan_targets.dag_manifest_paths) names V3c-k8s's missing-workload file after the plan; None = `k8s/<svc>.yaml`.
+    `push_receivers` (PUSH-RECEIVER-INTERNAL: the module labels the assembly rendered as push receivers; a list is read
+    at validate time) is what V2l accepts a `push_receiver` argument on and V-IAC-PUSH-ID wants an identity for."""
     from .platform_facts import register as register_platform_facts
     from .topology import register as register_topology
     # FD-4AF-r RT F1: the stack path defers K8S.PLACEHOLDER_UNRESOLVED to V-K8S-PH, so it is the only guard there
@@ -974,7 +977,7 @@ def build_step1_stack(*, validate_client: Any, verifier_factory: Any, modes: Opt
     from .content_policy import ContentPolicyValidator   # FD-4AW (local: content_policy imports step1)
     stack.register(ContentPolicyValidator(), "blocking")   # FD-4AW: code-execution constructs in generated Terraform
     from .access_idp import AccessIdpValidator   # FD-4AQ W4 (register AQ-4): sign-in config in AI-written Terraform
-    stack.register(AccessIdpValidator(access), "blocking")
+    stack.register(AccessIdpValidator(access, push_receivers), "blocking")
     from .iac_file_kinds import register as register_iac_file_kinds   # AI-TFVARS-REFUSED / AI-TOFU-REFUSED (10-29)
     # V2n: AI-written auto-loaded variables files and .tofu files, every mode (the intent path names each dropped
     # .tofu declaration)
@@ -1030,5 +1033,5 @@ def build_step1_stack(*, validate_client: Any, verifier_factory: Any, modes: Opt
         register_iac_intent(stack, iac_intent)
         # PUSH-PLAN-CHECK (owner 10-28): V-IAC-PUSH only when the topology declares a push edge
         from .push_plan import register as register_push_plan
-        register_push_plan(stack, topology, iac_intent)
+        register_push_plan(stack, topology, iac_intent, push_receivers)
     return stack

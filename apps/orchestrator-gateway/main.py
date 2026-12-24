@@ -2659,6 +2659,7 @@ def _fetch_pipeline_context_for_qa(
         # TEST-LAYOUT-PLATFORM-FACT: the service list the developer built this trace with (ComputeIntent.service_names,
         # recorded by the developer); None when absent or not a list of strings (no layout fact: fail closed).
         "service_names": _developer_service_names(pdata),
+        "push_receivers_rendered": pdata.get("push_receivers_rendered"),   # PUSH-RECEIVER-INTERNAL
     }
 
 
@@ -2988,6 +2989,22 @@ def _commit_topology_for_qa(head_files: Mapping[str, Any], *, product_id: str, t
     return vt
 
 
+def _push_receivers_for_qa(labels: Any, topology: Optional[Any], *, product_id: str, trace_id: str) -> Tuple[str, ...]:
+    """PUSH-RECEIVER-INTERNAL: the service names of `pipeline_executions/{trace}.push_receivers_rendered` (the module
+    labels the developer rendered as push receivers), mapped through the committed topology's own labels. Absent (an
+    older build, or its record was not stored) = no fact. A value that is not a list of labels of this topology's push
+    receivers is a platform defect: the judges never read a claim about a service the plan does not have."""
+    if labels is None:
+        return ()
+    known = {topology.label(n): n for n in topology.push_receivers()} if topology is not None else {}
+    if not isinstance(labels, list) or any(not isinstance(x, str) or x not in known for x in labels):
+        raise PlatformDefectError(
+            f"pipeline_executions/{trace_id}.push_receivers_rendered does not name push receivers of the committed "
+            f"service topology of '{product_id}'", reason="QA_PUSH_RECEIVERS_INVALID", stage="qa",
+            details={"product_id": product_id, "trace_id": trace_id})
+    return tuple(known[x] for x in labels)
+
+
 def _stage_two(req: QAVerifyRequest, tree: Any, base_files: Dict[str, Any], backend: Any, evidence_db: Any,
                outcome: Any, deadline: float, *, tests_passed: bool,
                base_branch: str = "main") -> Tuple[Any, Any, Any, Dict[str, Any]]:
@@ -3069,7 +3086,9 @@ def _stage_two(req: QAVerifyRequest, tree: Any, base_files: Dict[str, Any], back
         platform_handled=handled,
         test_layout_services=ctx.get("service_names"),   # TEST-LAYOUT-PLATFORM-FACT
         committed_paths=tree.files_text,   # RT F1: the committed platform-rendered set (exact membership)
-        topology=commit_topology)
+        topology=commit_topology,
+        push_receivers=_push_receivers_for_qa(ctx.get("push_receivers_rendered"), commit_topology,
+                                              product_id=req.product_id, trace_id=req.trace_id))
     remaining = deadline - time.monotonic()
     coordinator = DualLensAuditorCoordinator(
         timeout_seconds=min(STAGE_TWO_DEADLINE_S, max(1.0, remaining - STAGE_TWO_MARGIN_S)))

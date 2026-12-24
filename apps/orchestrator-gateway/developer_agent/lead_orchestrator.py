@@ -11,9 +11,10 @@ import random
 import re
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 from google.cloud import firestore
 
+import llm_cutoff   # CUTOFF-TYPED-END (gateway root module)
 import stage_deadline   # STAGE-DEADLINE (gateway root module)
 from .swarm_schemas import (
     JuniorPersona,
@@ -23,10 +24,12 @@ from .swarm_schemas import (
 )
 from .workload_test_layout import (LEAD_TEST_LAYOUT_REASK, ROOT_TESTS_DIR, is_multi_service, lead_prompt_rule,
                                    root_test_assignments, service_tests_dir)
-from .iac_intent_contract import INTENT_PATH, LEAD_INTENT_REASK, iac_hcl_assignments   # TI-3
+from .iac_intent_contract import (INTENT_PATH, LEAD_INTENT_EXTRA_REASK, LEAD_INTENT_REASK, iac_hcl_assignments,
+                                  intent_task_extra_files)   # TI-3
 from .errors import DeveloperStageError
 # SLOW-CALL-FALLBACK (owner 11-13): the per-call timeout and typed fallback outcome of the WBS call
-from .llm_transport import TIMEOUT, CallPurpose, CallWalk, active_stage_bound, ledger_abandoned_sink
+from .llm_transport import (OK, OUTPUT_REJECTED, TIMEOUT, CallPurpose, CallWalk, active_stage_bound,
+                            ledger_abandoned_sink)
 
 try:
     from shared.settings import get_model_cascade_for_agent
@@ -69,6 +72,67 @@ except ImportError:
         SharedContractRegistry = None
 
 logger = logging.getLogger("castor-lead-orchestrator")
+
+
+def _limit_max(field: str) -> int:
+    """The Settings maximum of a token-limit field (its declared `le` bound); 0 when it declares none, so a remedy
+    never proposes a limit that is not known to be accepted."""
+    from shared.settings import AgentModelSettings
+    bounds = [getattr(m, "le", None) for m in AgentModelSettings.model_fields[field].metadata]
+    return max((b for b in bounds if isinstance(b, int)), default=0)
+
+
+def _cut_off_attempt(model: str, response: Any, config: Any, token_limit: int) -> Dict[str, Any]:
+    """CUTOFF-TYPED-END: the record of one cut-off work breakdown, with the two Settings facts its remedy needs: the
+    thinking level this request sent (None when it sent none) and whether a higher Developer token limit is both
+    allowed and able to raise the cap sent."""
+    level: Optional[str] = None
+    raises_cap: Optional[bool] = None   # None: unknown
+    try:
+        from shared.gemini_model_config import Purpose, max_output_tokens_for, thinking_level_for
+        level = thinking_level_for(Purpose.DEVELOPER) if llm_cutoff.config_has_thinking_level(config) else None
+        cap = max_output_tokens_for(model, token_limit, Purpose.DEVELOPER)
+        raises_cap = (token_limit < _limit_max("developer_max_output_tokens")
+                      and max_output_tokens_for(model, token_limit + 1, Purpose.DEVELOPER) > cap)
+    except Exception as e:  # noqa: BLE001 - the remedy facts are advice: losing them never loses the cut-off itself
+        logger.warning(f"Cut-off remedy facts unavailable for lead model '{model}' ({type(e).__name__})")
+    record = llm_cutoff.cut_off_record(model, response, config, thinking_level=level,
+                                       limit_raises_cap=bool(raises_cap))
+    return record if raises_cap is not None else {**record, "limit_raises_cap": None}
+
+
+def _cut_off_error(attempts: List[Dict[str, Any]], product_id: Optional[str],
+                   trace_id: Optional[str]) -> llm_cutoff.ModelOutputTruncatedError:
+    """The typed stop of this site. When the Settings facts of a cut-off attempt could not be read, the message says
+    that it is unknown whether a setting can help, instead of naming one or saying that none can."""
+    err = llm_cutoff.ModelOutputTruncatedError(
+        site="lead_orchestrator", stage="developer", settings_role="Developer", attempts=attempts,
+        product_id=product_id, trace_id=trace_id)
+    cut = [a.get("cut_off") or a for a in attempts if a.get("outcome") == llm_cutoff.OUTCOME_TRUNCATED]
+    if any(c.get("limit_raises_cap") is None for c in cut):
+        err.message = (f"{llm_cutoff.MODEL_OUTPUT_TRUNCATED}: lead_orchestrator got no usable answer; {len(cut)} of "
+                       f"{len(attempts)} model attempt(s) cut off at the output limit. The settings could not be "
+                       f"read, so it is unknown whether a setting can help; the details list every attempt with its "
+                       f"numbers.")
+        err.args = (err.message,)
+    return err
+
+
+def _attempts_without_a_plan(walk: CallWalk, cut_offs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Every attempt of a walk that gave no usable plan: one that answered in time (OK for the walk) had its content
+    rejected here, so it is listed as OUTPUT_REJECTED. A cut-off the walk could not mark is listed from `cut_offs`."""
+    listed = [a.to_dict() for a in walk.attempts]
+    marked = {a.model for a in walk.cut_off_attempts}
+    return ([{**d, "outcome": OUTPUT_REJECTED} if d["outcome"] == OK else d for d in listed]
+            + [c for c in cut_offs if c["model"] not in marked])
+
+
+def _wbs_provenance(walk: CallWalk, model: str) -> Dict[str, Any]:
+    """Who wrote the work breakdown: `model`, as of the walk's attempts so far."""
+    return {"output": "wbs", "model": model, "primary_model": walk.primary, "fallback": model != walk.primary,
+            "fallback_reason": walk.left_primary_reason() if model != walk.primary else None,
+            "attempts": [a.to_dict() for a in walk.attempts]}
+
 
 # SCHEMAS-COLLISION (owner 10-28): the re-ask note for a plan that assigned a platform-owned Wave 0 schema path
 # (contract_registry.reserved_assignments); like LEAD_INTENT_REASK it replaces the previous note, never stacks.
@@ -255,11 +319,19 @@ class LeadDeveloperOrchestrator:
         module the registry's `schemas/` package would shadow; contract_registry.reserved_assignments) is refused and
         re-asked on the next model with the exact paths (LEAD_SCHEMAS_REASK), like the TI-3 HCL rule.
 
+        In typed-intent mode a plan that gives an IAC_ENGINEER task any file besides the intent is re-asked the same way
+        (LEAD_INTENT_EXTRA_REASK); when no model then gives a usable plan, the last plan with nothing else against it is
+        kept as it is (`_keep_plan`), also after another model's cut-off.
+
         SLOW-CALL-FALLBACK (owner 11-13): every model call is bounded (llm_transport.CallWalk, purpose WBS, capped by
         ``deadline``: an absolute time.monotonic(), None = no stage bound). A timed-out call (or an answer that came
         after its timeout, never used) prunes that model and the loop asks the next one; a typed transient status is
         handled as before (next model, cooldown cycles when every model is rate limited). When no model answered and a
         call timed out, LlmFallbackExhausted is raised (every attempt listed) instead of the deterministic plan.
+
+        CUTOFF-TYPED-END: an answer cut off at its output limit is never read. When no model gives a usable plan and
+        at least one answer was cut off, llm_cutoff.ModelOutputTruncatedError is raised (every attempt listed); the
+        deterministic plan remains only for an end without a cut-off.
         """
         service_names = tuple(service_names or ())
         existing_files = existing_files or {}
@@ -321,6 +393,8 @@ class LeadDeveloperOrchestrator:
 
         plan = None
         walk: Optional[CallWalk] = None
+        cut_offs: List[Dict[str, Any]] = []   # CUTOFF-TYPED-END: one record per cut-off answer
+        kept: Optional[Tuple[LeadDeveloperDecompositionPlan, Dict[str, Any]]] = None   # see _keep_plan
         self.last_model_provenance = None
         if self.genai_client:
             candidate_models = get_model_cascade_for_agent("developer", project_id=self.project_id)
@@ -366,12 +440,13 @@ class LeadDeveloperOrchestrator:
                         outcome, call_err = None, None
                         for _try in (0, 1):   # RT F10: one same-model retry after 4 s on a 429 / 503
                             try:
+                                cfg = types.GenerateContentConfig(
+                                    **adapt_generate_config_kwargs(m_name, Purpose.DEVELOPER, lead_kwargs,
+                                                                   types=types))
                                 response = self.genai_client.models.generate_content(
                                     model=m_name,
                                     contents=decomposition_prompt,
-                                    config=walk.config(call, types.GenerateContentConfig(
-                                        **adapt_generate_config_kwargs(m_name, Purpose.DEVELOPER, lead_kwargs,
-                                                                       types=types))),
+                                    config=walk.config(call, cfg),   # cfg plus the transport timeout only
                                 )
                                 outcome = None
                                 break
@@ -413,18 +488,19 @@ class LeadDeveloperOrchestrator:
                             except Exception as t_err:
                                 logger.debug(f"Failed to record lead developer tokens: {t_err}")
 
-                        # Check for finish_reason MAX_TOKENS
-                        if response and hasattr(response, "candidates") and response.candidates:
-                            candidate = response.candidates[0]
-                            finish_reason = getattr(candidate, "finish_reason", None)
-                            if "MAX_TOKENS" in str(finish_reason).upper():
-                                logger.critical(
-                                    f"TOKEN_LIMIT_EXCEEDED: Lead model '{m_name}' reached output token limit ({developer_token_limit}). "
-                                    f"Decomposition truncated. Cascading to next candidate."
-                                )
-                                candidate_models = [cm for cm in candidate_models if cm != m_name]
-                                all_rate_limited = False
-                                continue
+                        if llm_cutoff.is_cut_off(response):   # CUTOFF-TYPED-END: the text is never read
+                            # recorded before anything that can raise: the broad `except` below would otherwise
+                            # lose the cut-off, and the walk would end in the generic plan
+                            cut_offs.append({"model": m_name, "outcome": llm_cutoff.OUTCOME_TRUNCATED})
+                            candidate_models = [cm for cm in candidate_models if cm != m_name]
+                            all_rate_limited = False
+                            cut = cut_offs[-1] = _cut_off_attempt(m_name, response, cfg, developer_token_limit)
+                            walk.cut_off(call, cut)
+                            logger.critical(
+                                f"TOKEN_LIMIT_EXCEEDED: Lead model '{m_name}' answer cut off at the cap sent "
+                                f"({cut['cap_sent']}; thinking {cut['thoughts_tokens']}, answer "
+                                f"{cut['answer_tokens']}). Decomposition truncated. Cascading to next candidate.")
+                            continue
 
                         if response and response.text:
                             raw_text = response.text.strip()
@@ -448,6 +524,7 @@ class LeadDeveloperOrchestrator:
 
                             plan = LeadDeveloperDecompositionPlan(**parsed)
                             hcl = iac_hcl_assignments(plan.tasks) if iac_intent_rule else []
+                            intent_extra = intent_task_extra_files(plan.tasks) if iac_intent_rule else []
                             # SCHEMAS-COLLISION: a plan may not own a Wave 0 registry file or a module a registry
                             # package shadows (exact path set; registry absent -> no registry files, no check)
                             reserved = (reserved_assignments(plan.tasks, product_id)
@@ -455,7 +532,7 @@ class LeadDeveloperOrchestrator:
                             # TEST-LAYOUT-PLATFORM-FACT: with more than one typed service no task may own a file
                             # under the repository-root tests/ (QA's PY.TEST_LAYOUT, checked when the plan is made)
                             root_tests = root_test_assignments(plan.tasks, service_names)
-                            if hcl or reserved or root_tests:
+                            if hcl or intent_extra or reserved or root_tests:
                                 note = ""
                                 if root_tests:
                                     logger.warning(f"Lead model '{m_name}' assigned root tests/ files {root_tests} in "
@@ -466,6 +543,13 @@ class LeadDeveloperOrchestrator:
                                     logger.warning(f"Lead model '{m_name}' assigned Terraform files {hcl} on the "
                                                    f"typed IaC intent path; re-asking on the next model.")
                                     note += LEAD_INTENT_REASK.format(paths=json.dumps(sorted({p for _t, p in hcl})))
+                                if intent_extra:
+                                    logger.warning(f"Lead model '{m_name}' assigned {intent_extra} to the typed "
+                                                   f"IaC intent task; re-asking on the next model.")
+                                    note += LEAD_INTENT_EXTRA_REASK.format(paths=json.dumps(intent_extra))
+                                    if not (hcl or reserved or root_tests):
+                                        kept = plan, {**_wbs_provenance(walk, m_name),
+                                                      "intent_extra_files": intent_extra}
                                 if reserved:
                                     logger.warning(f"Lead model '{m_name}' assigned platform-owned Wave 0 schema "
                                                    f"paths {reserved}; re-asking on the next model.")
@@ -476,11 +560,7 @@ class LeadDeveloperOrchestrator:
                                 candidate_models = [cm for cm in candidate_models if cm != m_name]
                                 all_rate_limited = False
                                 continue
-                            self.last_model_provenance = {
-                                "output": "wbs", "model": m_name, "primary_model": walk.primary,
-                                "fallback": m_name != walk.primary,
-                                "fallback_reason": walk.left_primary_reason() if m_name != walk.primary else None,
-                                "attempts": [a.to_dict() for a in walk.attempts]}
+                            self.last_model_provenance = _wbs_provenance(walk, m_name)
                             logger.info(
                                 f"Lead Orchestrator produced valid WBS plan with {len(plan.tasks)} tasks "
                                 f"across {len(set(t.wave for t in plan.tasks))} waves via model '{m_name}' "
@@ -492,6 +572,8 @@ class LeadDeveloperOrchestrator:
                     except stage_deadline.STOP_ERRORS:
                         raise  # STAGE-DEADLINE: never cascade (or fall back to the deterministic plan) past a stop
                     except DeveloperStageError:
+                        if kept is not None:
+                            break   # no room for the re-ask: the kept plan is usable
                         raise   # SLOW-CALL-FALLBACK: the stage budget is gone (typed), never a model to skip
                     except Exception as e:
                         if is_model_deprecated_error(e):
@@ -528,6 +610,11 @@ class LeadDeveloperOrchestrator:
                         break
                     cooldown_attempt += 1
 
+        if not plan and kept is not None:
+            plan = self._keep_plan(*kept, walk)
+        if not plan and walk is not None and cut_offs:
+            # CUTOFF-TYPED-END: the same settings cut the answer off again; never the generic plan
+            raise _cut_off_error(_attempts_without_a_plan(walk, cut_offs), product_id, trace_id)
         if not plan and walk is not None and walk.timed_out and not walk.any_answer:
             # SLOW-CALL-FALLBACK: no model answered in time -> typed stop with every attempt (invariant 8)
             raise walk.exhausted()
@@ -562,6 +649,19 @@ class LeadDeveloperOrchestrator:
             except Exception as e:
                 logger.warning(f"Wave 0 Shared Contract Registry processing encountered notice: {e}")
 
+        return plan
+
+    def _keep_plan(self, plan: LeadDeveloperDecompositionPlan, provenance: Dict[str, Any],
+                   walk: CallWalk) -> LeadDeveloperDecompositionPlan:
+        """The lead's own plan, unchanged, whose only finding was a file besides the typed intent in an IAC_ENGINEER
+        task, when no later model gave a plan without it: better than the generic plan, which drops the work breakdown.
+        The plan carries those files, so that junior is asked for them and may leave them out (swarm_dispatcher)."""
+        extra = provenance["intent_extra_files"]
+        plan._intent_extra_files = frozenset(extra)
+        self.last_model_provenance = {**provenance, "attempts": [a.to_dict() for a in walk.attempts]}
+        logger.warning(f"No lead model gave a plan without extra files in the typed IaC intent task; keeping the plan "
+                       f"of '{provenance['model']}' with {extra}: the build goes on without the ones that junior does not "
+                       f"return.")
         return plan
 
     def _build_deterministic_fallback_plan(

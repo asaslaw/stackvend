@@ -30,6 +30,7 @@ try:
     from shared.service_topology import (
         ServiceTopologyIntent,
         ValidatedTopology,
+        push_receiver_findings,
         render_topology_contract,
         validate_service_topology,
     )
@@ -38,6 +39,7 @@ except ImportError:  # pragma: no cover - package-relative fallback
     from ..shared.service_topology import (  # type: ignore
         ServiceTopologyIntent,
         ValidatedTopology,
+        push_receiver_findings,
         render_topology_contract,
         validate_service_topology,
     )
@@ -155,15 +157,28 @@ def fixed_every_finding(repaired_raw: Any, before: List[str], after: List[str]) 
     return not (set(before) & set(after))
 
 
-def gate_service_topology(plan: Any, *, product_id: str, trace_id: str, repair_fn: Optional[RepairFn],
-                          is_fallback: bool = False,
-                          current_topology: Optional[Dict[str, Any]] = None) -> TopologyGateResult:
-    """Validate the plan's topology; a patch repair on failure, a second one only when the first fixed every finding
-    it was told about (AC-4, `fixed_every_finding`); raise TopologyInvalidError when still invalid."""
-    expected = getattr(plan, "compute_archetype", None)
-    raw = raw_topology_of(plan)
+def _validate(raw: Any, *, product_id: str, expected: Any, direct_iap: bool
+              ) -> Tuple[Optional[ValidatedTopology], List[Diagnostic]]:
+    """`validate_service_topology` plus, for a Private (IAP) workload, `push_receiver_findings` (PUSH-RECEIVER-INTERNAL):
+    a push IAP would refuse makes an otherwise valid topology invalid, like any other error (so the early return is
+    not taken and `fixed_every_finding` counts it). `direct_iap` False = exactly the validator's answer."""
     vt, diags = validate_service_topology(raw, product_id=product_id, expected_archetype=expected,
                                           file=TOPOLOGY_FILE, source="architect")
+    findings = push_receiver_findings(vt, direct_iap=direct_iap, file=TOPOLOGY_FILE) if vt is not None else []
+    return (None, list(diags) + findings) if findings else (vt, diags)
+
+
+def gate_service_topology(plan: Any, *, product_id: str, trace_id: str, repair_fn: Optional[RepairFn],
+                          is_fallback: bool = False,
+                          current_topology: Optional[Dict[str, Any]] = None,
+                          direct_iap: bool = False) -> TopologyGateResult:
+    """Validate the plan's topology; a patch repair on failure, a second one only when the first fixed every finding
+    it was told about (AC-4, `fixed_every_finding`); raise TopologyInvalidError when still invalid.
+    `direct_iap` (PUSH-RECEIVER-INTERNAL): the workload's stored access mode is PRIVATE_IAP (architect_agent.access_mode,
+    read once before the architect prompt); False (every other mode, the eval harness) = unchanged."""
+    expected = getattr(plan, "compute_archetype", None)
+    raw = raw_topology_of(plan)
+    vt, diags = _validate(raw, product_id=product_id, expected=expected, direct_iap=direct_iap)
     if vt is not None:
         _attach(plan, vt)
         return TopologyGateResult(topology=vt, warnings=[d for d in diags if d.severity == "warning"],
@@ -183,7 +198,7 @@ def gate_service_topology(plan: Any, *, product_id: str, trace_id: str, repair_f
         before = [fingerprint(d) for d in cur_diags if d.severity == "error"]
         model, tin, tout = "", 0, 0
         try:
-            text, model, tin, tout = repair_fn(render_topology_contract(),
+            text, model, tin, tout = repair_fn(render_topology_contract(push_receiver=direct_iap),
                                                build_repair_prompt(cur_raw, cur_diags, plan_context(plan),
                                                                    current_topology=current_topology))
             repaired_raw = json.loads(text) if text else None
@@ -192,8 +207,8 @@ def gate_service_topology(plan: Any, *, product_id: str, trace_id: str, repair_f
         except Exception as e:  # noqa: BLE001 - one bounded call; any failure keeps the previous diagnostics
             logger.error(f"Topology repair call {turn} failed for '{product_id}' ({trace_id}): {e}")
             repaired_raw = None
-        vt2, diags2 = (None, cur_diags) if repaired_raw is None else validate_service_topology(
-            repaired_raw, product_id=product_id, expected_archetype=expected, file=TOPOLOGY_FILE, source="architect")
+        vt2, diags2 = (None, cur_diags) if repaired_raw is None else _validate(
+            repaired_raw, product_id=product_id, expected=expected, direct_iap=direct_iap)
         after = [fingerprint(d) for d in diags2 if d.severity == "error"]
         again = vt2 is None and turn < MAX_REPAIR_TURNS and fixed_every_finding(repaired_raw, before, after)
         events.append(RepairEvent(

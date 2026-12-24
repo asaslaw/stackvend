@@ -598,8 +598,8 @@ Gemini 3.x models keep the configured location.
   enforcement; 20 s timeout, 256 answer tokens, no retry. The model sees only the workload id and the spend numbers
   (spend, ceiling, percent of the ceiling); its answer is shown on the card as plain text. A failed call leaves the
   card without a recommendation and with a typed note (`FINOPS_MODEL_CALL_FAILED`, `FINOPS_MODEL_HTTP_ERROR`,
-  `FINOPS_MODEL_EMPTY_ANSWER`, `FINOPS_MODEL_NOT_CONFIGURED`). The call's tokens and cost are recorded on the card
-  (`finops_recommendation_usage`).
+  `FINOPS_MODEL_EMPTY_ANSWER`, `FINOPS_MODEL_NOT_CONFIGURED`, or `MODEL_OUTPUT_TRUNCATED` when the answer stopped at its
+  output limit; it is not shown). The call's tokens and cost are recorded on the card (`finops_recommendation_usage`).
 * **Who / when:** administrators; the next budget breach. The cost check before a build is still the Infracost
   estimate, and the action taken at a breach is still the workload's breach policy: the recommendation is advice only.
 * **Safe / risky:** each breach card is one paid model call.
@@ -643,14 +643,21 @@ variable that the platform Terraform sets (variable `gemini_model`, default `gem
 #### Thinking Levels
 
 * **Key / default:** `models.thinking_levels`: `architect` LOW, `developer` MEDIUM, `repair` LOW, `auxiliary` LOW.
-  On the page: **Architect**, **Developer**, **Repair** and **Other** (QA judges, compliance, the assistant and the
-  FinOps advisor).
+  On the page: **Architect**, **Developer**, **Repair** and **Other** (QA judges, compliance, the domain sections of a
+  very large specification, the assistant and the FinOps advisor).
 * **What it does:** the thinking level sent to Gemini 4-style models (Gemini 4 Neon, Gemini 4 Hydrogen, Gemini 4 Carbon,
   Gemini 4 Argon and models saved with the Gemini 4 request style) for each role: LOW, MEDIUM or HIGH. MINIMAL is refused, because Gemini 4 rejects it.
   A role left out uses its default. Gemini 3.x models ignore it and use **Thinking Budget**. The output limit of such a
   call reserves room for thinking by level (LOW 4,096, MEDIUM 8,192, HIGH 16,384 tokens) and stays within 32,768;
   when that cap leaves less room for the answer than asked (for example HIGH with a 32,768 limit), the services log it
-  once with the numbers.
+  once with the numbers. The typed-infrastructure call keeps the same answer room at every level: its bound is its own
+  answer room plus the level's reserve, within 32,768. If the architect's plan, the red-team critic's review, the lead
+  developer's work breakdown or a junior developer's answer is cut off and no later attempt gives a usable answer, the
+  stage stops with `MODEL_OUTPUT_TRUNCATED` and lists, per attempt, the thinking and answer tokens and whether lowering
+  the thinking level or raising the role's token limit can help. At LOW, the lowest level, it never advises lowering the
+  level; when the token limit cannot help either, it advises another model or a shorter input. A cut-off domain section
+  of a very large specification and a cut-off compliance rewrite stop their stage the same way; for them the level is
+  **Other**.
 * **Who / when:** administrators; the next model call. A changed level is checked with one live call per affected
   model when you save.
 * **Safe / risky:** HIGH means more thinking tokens, so calls are slower and cost more. On Gemini 4 Neon thinking is
@@ -659,12 +666,18 @@ variable that the platform Terraform sets (variable `gemini_model`, default `gem
 #### Architect Token Limit (Override)
 
 * **Key / default:** `models.architect_max_output_tokens`, 16384 (1024 to 65536).
-* **What it does:** the architect's and critic's output limit. When empty, **Global Max Output Tokens** applies.
+* **What it does:** the architect's and critic's output limit. When empty, **Global Max Output Tokens** applies. When
+  the architect's plan or the critic's review is cut off and no other model gives a usable one, the architect stage
+  stops (`MODEL_OUTPUT_TRUNCATED`). With the architect's thinking level at HIGH, Gemini 4-style models already get their
+  largest output limit, so for them only a lower thinking level helps.
 
 #### Developer Token Limit (Override)
 
 * **Key / default:** `models.developer_max_output_tokens`, 65536 (1024 to 65536).
-* **What it does:** the developer's output limit; when empty, **Global Max Output Tokens** applies.
+* **What it does:** the developer's output limit; when empty, **Global Max Output Tokens** applies. When the lead
+  developer's work breakdown or a junior developer's answer is cut off and no later attempt is usable, the build stops
+  (`MODEL_OUTPUT_TRUNCATED`). At the default limit, Gemini 4-style models already get their largest output limit at
+  every thinking level, so for them only a lower thinking level helps.
 * **Safe / risky:** limits that are too low truncate generated files and cause failed builds and repair cycles.
 
 #### Developer Swarm Token Ceiling (Circuit Breaker)
@@ -841,8 +854,8 @@ missing, that deploy fails and never falls back to public. IAP admits only accou
 * **Who / when:** administrators; within 60 s.
 * **Safe / risky:** policy conflicts, failed policy harvesting, FinOps cost warnings, a workload's own *Plan approval*,
   an unapproved access widening, a Public app whose push-only Cloud Run service would be reachable from the
-  internet (`ACCESS_INTERNAL_SERVICE_PUBLIC`) and a Private (IAP) app whose plan has a Pub/Sub push subscription
-  (`ACCESS_PUSH_UNDELIVERED_IAP`) always pause the run, whatever this policy says.
+  internet (`ACCESS_INTERNAL_SERVICE_PUBLIC`) and a Private (IAP) app whose plan sends a Pub/Sub push to a service
+  behind IAP (`ACCESS_PUSH_UNDELIVERED_IAP`) always pause the run, whatever this policy says.
 
 ---
 
@@ -1108,8 +1121,14 @@ works on an install that already runs `0.9.1-preview.2` or later, for the releas
   puts back the earlier value.
 * **Roll back services** (typed project id) is offered after **PARTIAL** or a failed health check: the upgrader
   redeploys the revisions (services) and images (jobs) it recorded before the deploy, through the same approval.
+  Each recorded target is checked against the platform's own list of services and jobs. The terraform server and
+  `tf-applier`, and the orchestrator gateway and `stage-runner`, each run one image: a roll back never plans to leave
+  one of them on a different image from its partner; such a member is not rolled back (`ROLLBACK_UNAVAILABLE`), and
+  every health check fails a job that does not run its service's image.
   Platform Terraform is never rolled back. **After the first button update, do not use it:** jobs cannot be rolled
-  back yet (`ROLLBACK_UNAVAILABLE`, the result is partial); go back with `scripts/upgrade.sh <previous tag>` instead.
+  back yet, so the terraform server and the gateway stay on the new release too, each unless its job never left the
+  earlier image (`ROLLBACK_UNAVAILABLE`; the result is partial: only the other services go back). Go back with
+  `scripts/upgrade.sh <previous tag>` instead, also when the terraform server or the gateway is what failed.
   **Retry** runs a request that did not succeed again, with the same verified release.
 * **Stale lease.** The lease lasts the 60-minute approval window, 10 minutes for the build to start and the 2-hour
   build; while a build runs the Control Center extends it to cover that build's 2 hours (never beyond that total). A build that was rejected in the console or never started leaves

@@ -4,8 +4,8 @@ Data models for the Lead Staff Developer and Phased Multi-Wave Junior Swarm.
 """
 
 from enum import Enum
-from typing import Any, Dict, List, Literal, Optional
-from pydantic import BaseModel, Field, model_validator
+from typing import Any, Dict, FrozenSet, List, Literal, Optional
+from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
 from .errors import SWARM_TOKEN_ENVELOPE_EXCEEDED, DeveloperStageError
 
@@ -84,6 +84,9 @@ class LeadDeveloperDecompositionPlan(BaseModel):
     wave_0_contract_files: Dict[str, str] = Field(default_factory=dict, description="Wave 0 immutable interface schemas and contracts")
     tasks: List[JuniorTaskAssignment] = Field(default_factory=list, description="Ordered junior task assignments across waves")
     lead_notes: str = Field(default="", description="Staff Lead architectural synthesis notes and guidance")
+    # Set by the platform only, never read from a lead answer: the files besides the typed intent of an IAC_ENGINEER
+    # task, on a plan kept because no model gave one without them (iac_intent_contract.intent_task_extra_files)
+    _intent_extra_files: FrozenSet[str] = PrivateAttr(default=frozenset())
 
     @model_validator(mode="after")
     def validate_disjoint_file_partitions(self):
@@ -123,6 +126,8 @@ class JuniorExecutionResult(BaseModel):
     model: Optional[str] = None
     model_fallback_reason: Optional[str] = None
     model_attempts: List[Dict[str, Any]] = Field(default_factory=list)
+    # assigned files a successful answer left out: only the extra files of a typed-infrastructure task on a kept plan
+    unreturned_files: List[str] = Field(default_factory=list)
 
 
 class ContractAmendment(BaseModel):

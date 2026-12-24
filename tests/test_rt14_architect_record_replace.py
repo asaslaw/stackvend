@@ -110,7 +110,8 @@ class _Client:
         self.models = SimpleNamespace(generate_content=self._gen)
 
     def _gen(self, model, contents, config):
-        return SimpleNamespace(text=json.dumps(self.plan), candidates=[], usage_metadata=None)
+        return SimpleNamespace(text=json.dumps(self.plan),
+                               candidates=[SimpleNamespace(finish_reason="STOP")], usage_metadata=None)
 
 
 @pytest.fixture()
@@ -131,6 +132,7 @@ def architect(monkeypatch):
     agent = h.ArchitectAgent(project_id="")
     agent.project_id = "p"
     agent.db = FirestoreSemantics()
+    agent.db.docs["workloads/shop"] = {"product_id": "shop"}   # as intake writes it
     agent.model_name = "model-a"
     agent.model = None
     agent.spec_decomposer = None

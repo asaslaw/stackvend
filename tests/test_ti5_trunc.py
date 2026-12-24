@@ -1,8 +1,9 @@
 """TI5-TRUNC (owner 10-25, register row TI5-TRUNC): an IaC-intent junior answer cut off at the output token cap (the
 API's finish reason MAX_TOKENS) is a typed JSON.OUTPUT_TRUNCATED, detected before any JSON parse, and is re-asked ONCE
 with a note naming the truncation and the cap raised to min(developer limit, 2 x intent cap); a second truncation is
-a typed stop. The TOKEN_LIMIT_EXCEEDED log prints the cap actually sent. Other juniors, mode off and an intent answer
-that is not cut off send byte-identical requests (snapshot captured on main ef0018b3 by tests/ti5_trunc_capture.py).
+the shared cut-off error (llm_cutoff.ModelOutputTruncatedError). The TOKEN_LIMIT_EXCEEDED log prints the cap actually
+sent. Every junior whose answer is not cut off sends byte-identical requests (snapshot captured on main ef0018b3 by
+tests/ti5_trunc_capture.py); a cut-off answer of any other junior is asked again too, never used.
 Fake client only: no network, no LLM, no Firestore."""
 import hermetic_guard  # noqa: F401  (first import)
 
@@ -20,10 +21,12 @@ if TESTS not in sys.path:
 
 import ti5_trunc_capture as cap  # noqa: E402
 from developer_agent import swarm_dispatcher as sd  # noqa: E402
-from shared.diagnostics import ErrorClass  # noqa: E402
 
 SNAPSHOT = os.path.join(TESTS, "fixtures", "ti5_trunc_unchanged_requests.json")
 R = cap.response
+CUT_OFF_END = {"error": "ModelOutputTruncatedError", "codes": []}
+# Snapshot scenarios whose cut-off answer was parsed as if it were whole; it is now asked again and never used.
+CUT_OFF_SCENARIOS = ("backend_gen_max_tokens_valid", "backend_off_max_tokens_valid", "iac_off_max_tokens_cut")
 
 
 def _cfg(req):
@@ -36,15 +39,19 @@ def _intent(answers):
 
 # ------------------------------------------------------------------------------------------------ byte identity
 def test_other_juniors_mode_off_and_uncut_intent_answers_send_byte_identical_requests():
-    """Every scenario of the pre-change snapshot (main ef0018b3) re-captured on this code: same requests (model,
-    contents, config) and the same outcome. Covers the other juniors (also on a MAX_TOKENS answer), the IaC persona
-    with mode off, and the IaC-intent junior when its answer is not cut off (incl. the HS-61 JSON re-ask path)."""
+    """Every scenario of the pre-change snapshot (main ef0018b3) without a cut-off answer, re-captured on this code:
+    same requests (model, contents, config) and the same outcome. Covers the other juniors and the IaC-intent junior
+    when its answer is not cut off (incl. the HS-61 JSON re-ask path). The three cut-off scenarios keep their first
+    request and end as the cut-off error."""
     with open(SNAPSHOT) as fh:
         before = json.load(fh)
     now = cap.capture()
     assert sorted(now) == sorted(before) == sorted(cap.scenarios())
-    for name in before:
+    for name in set(before) - set(CUT_OFF_SCENARIOS):
         assert now[name] == before[name], name
+    for name in CUT_OFF_SCENARIOS:
+        assert now[name]["requests"][0] == before[name]["requests"][0], name
+        assert now[name]["outcome"] == CUT_OFF_END, name
 
 
 # ------------------------------------------------------------------------------------------------ the fix
@@ -67,28 +74,40 @@ def test_truncated_intent_answer_is_re_asked_once_with_the_raised_cap_and_the_tr
     assert d.envelope_checks[0]["error"].startswith("JSON.OUTPUT_TRUNCATED")
 
 
-def test_truncated_twice_is_a_typed_json_output_truncated_stop():
+def test_truncated_twice_is_the_typed_cut_off_stop():
     reqs, outcome, d = _intent([R(cap.CUT, "MAX_TOKENS", 15728, 649), R(cap.CUT, "MAX_TOKENS", 32000, 700),
                                 R(cap.VALID_INTENT), R(cap.VALID_INTENT)])
-    assert outcome == {"error": "StageError", "codes": ["JSON.OUTPUT_TRUNCATED"]}
+    assert outcome == CUT_OFF_END
     assert len(reqs) == 2                                           # re-asked once only, never a third time
     assert [_cfg(x)["max_output_tokens"] for x in reqs] == [16_384, 32_768]
 
 
-def test_typed_stop_report_carries_the_cap_and_token_counts():
-    from developer_agent.swarm_schemas import JuniorPersona
-    err = sd.JuniorOutputTruncated(32_768, 65_536, thoughts=32_000, answer=700)
-    stop = sd.json_output_truncated_error("task-x", JuniorPersona.IAC_ENGINEER.value, err, 2, reasked=True)
-    assert stop.error_class is ErrorClass.CODE_DEFECT
-    [diag] = stop.report.diagnostics
-    assert diag.code == "JSON.OUTPUT_TRUNCATED" and diag.file == "<junior:task-x>"
-    assert "cap sent 32768" in diag.message and "thinking tokens 32000" in diag.message
-    assert "answer tokens 700" in diag.message and "after the one truncation re-ask" in diag.message
+def test_typed_stop_carries_the_cap_and_token_counts_of_every_attempt():
+    import asyncio
+    from llm_cutoff import ModelOutputTruncatedError
+    from developer_agent.swarm_schemas import (JuniorPersona, JuniorTaskAssignment, LeadDeveloperDecompositionPlan,
+                                               SwarmExecutionMode)
+    from unittest.mock import patch
+    d = sd.SwarmDispatcher(genai_client=cap.FakeGenai([R(cap.CUT, "MAX_TOKENS", 15728, 649),
+                                                       R(cap.CUT, "MAX_TOKENS", 32000, 700)]), model_name=cap.MODEL)
+    d.iac_intent = cap.intent_run()
+    task = JuniorTaskAssignment(task_id="task-x", persona=JuniorPersona.IAC_ENGINEER, wave=1,
+                                assigned_files=[cap.INTENT_PATH], task_objective="objective")
+    plan = LeadDeveloperDecompositionPlan(execution_mode=SwarmExecutionMode.STANDARD_SWARM, tasks=[task])
+    with patch("developer_agent.swarm_dispatcher.get_model_cascade_for_agent", return_value=[cap.MODEL]), \
+            patch("shared.settings.get_platform_settings", side_effect=RuntimeError("no settings in tests")), \
+            patch("developer_agent.swarm_dispatcher.resolve_junior_prompt", return_value="SYS"), \
+            pytest.raises(ModelOutputTruncatedError) as ei:
+        asyncio.run(d.invoke_junior_worker(task, plan, {}, cap.MODEL))
+    assert [(a["cap_sent"], a["thoughts_tokens"], a["answer_tokens"], a["task_id"], a["persona"])
+            for a in ei.value.details["attempts"]] == [(16_384, 15_728, 649, "task-x", "IAC_ENGINEER"),
+                                                       (32_768, 32_000, 700, "task-x", "IAC_ENGINEER")]
+    assert "cap sent 32768" in str(ei.value) and "thinking 32000, answer 700" in str(ei.value)
 
 
 def test_truncation_on_the_last_attempt_is_a_typed_stop_without_a_re_ask():
     reqs, outcome, d = _intent([R(cap.INVALID)] * 3 + [R(cap.CUT, "MAX_TOKENS")])
-    assert outcome == {"error": "StageError", "codes": ["JSON.OUTPUT_TRUNCATED"]} and len(reqs) == 4
+    assert outcome == CUT_OFF_END and len(reqs) == 4
     assert all(_cfg(x)["max_output_tokens"] == 16_384 for x in reqs)
 
 
@@ -132,8 +151,7 @@ def test_raised_cap_never_exceeds_the_developer_limit():
     with patch("shared.settings.get_platform_settings", return_value=S()), \
             patch("shared.settings.thinking_budget_of", return_value=0):
         with pytest.raises(sd.JuniorOutputTruncated) as ei:
-            asyncio.run(d._call_gemini_with_backoff("P", "SYS", cap.MODEL, intent_task=True,
-                                                    intent_max_output_tokens=32_768))
+            asyncio.run(d._call_gemini_with_backoff("P", "SYS", cap.MODEL, intent_task=True, reask=True))
     assert fake.calls[0]["config"].max_output_tokens == 20_000 and ei.value.cap == 20_000
     assert ei.value.developer_limit == 20_000      # the loop's next cap would be min(20 000, 32 768)
 
@@ -155,10 +173,14 @@ def test_stop_answer_with_valid_json_makes_no_extra_call():
 
 @pytest.mark.parametrize("persona,intent", [("BACKEND_ENGINEER", True), ("BACKEND_ENGINEER", False),
                                             ("IAC_ENGINEER", False)])
-def test_max_tokens_on_other_juniors_and_mode_off_is_parsed_as_before(persona, intent):
-    reqs, outcome, d = cap.run_junior([R(cap.VALID_INTENT if persona == "IAC_ENGINEER" else cap.VALID_APP,
-                                         "MAX_TOKENS")], persona=persona, intent=intent)
-    assert outcome["status"] == "SUCCEEDED" and len(reqs) == 1 and d.junior_reasks == []
+def test_max_tokens_on_other_juniors_and_mode_off_is_asked_again_even_when_it_parses(persona, intent):
+    valid = cap.VALID_INTENT if persona == "IAC_ENGINEER" else cap.VALID_APP
+    reqs, outcome, d = cap.run_junior([R(valid, "MAX_TOKENS"), R(valid)], persona=persona, intent=intent)
+    assert outcome["status"] == "SUCCEEDED" and len(reqs) == 2
+    assert reqs[1]["contents"] == reqs[0]["contents"] + sd.TRUNCATION_REASK
+    assert reqs[1]["config"] == reqs[0]["config"]                   # already the model's own bound: no raised cap
+    [r] = d.junior_reasks
+    assert r["code"] == "JSON.OUTPUT_TRUNCATED" and r["cap_hit"] == 65_536 and "max_output_tokens" not in r
 
 
 # ------------------------------------------------------------------------------------------------ detection + log
@@ -200,7 +222,7 @@ def test_token_limit_log_prints_the_cap_actually_sent_and_the_token_counts(caplo
     assert "(16384; thinking tokens 15728, answer tokens 649)" in line and "65536" not in line
     caplog.clear()
     with caplog.at_level(logging.CRITICAL, logger="castor-swarm-dispatcher"):
-        cap.run_junior([R(cap.VALID_APP, "MAX_TOKENS")])            # another junior: its cap (65 536), no counts
+        cap.run_junior([R(cap.VALID_APP, "MAX_TOKENS"), R(cap.VALID_APP)])   # another junior: its cap (65 536), no counts
     [line] = [r.getMessage() for r in caplog.records if "TOKEN_LIMIT_EXCEEDED" in r.getMessage()]
     assert "(65536; thinking tokens None, answer tokens None)" in line
 

@@ -211,7 +211,8 @@ def _l19_compute_cloudrun_hashes(expected_hashes):
         from visible_rename_render import pre_visible_rename   # visible-rename-3: the header comment only
         from iap_known_member_render import pre_iap_known_member   # IAP-GATE-KNOWN-MEMBER: the module's own lines
         from google_cloud_project_env_delta import pre_google_cloud_project_env   # CLOUDRUN-GOOGLE-CLOUD-PROJECT-ENV
-        new_pre = pre_google_cloud_project_env(rel, new)
+        from push_receiver_module_delta import pre_push_receiver   # PUSH-RECEIVER-INTERNAL: stripped first
+        new_pre = pre_google_cloud_project_env(rel, pre_push_receiver(rel, new))
         pre = _l19_pre_5a(fn, pre_pr0b(rel, pre_fd4cs_b(rel, pre_visible_rename(pre_push_private(rel, pre_iap_known_member(rel, new_pre))))))
         assert hashlib.sha256(pre.encode("utf-8")).hexdigest() == old_hash, fn
         out[fn] = hashlib.sha256(new.encode("utf-8")).hexdigest()

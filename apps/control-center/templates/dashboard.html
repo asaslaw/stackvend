@@ -64,29 +64,215 @@
     <style>
         [x-cloak] { display: none !important; }
 
+        /* Contrast tokens. This block is a record of what the dark theme shows: no rule outside
+           html.theme-light reads these. */
+        :root {
+            --sv-surface-page: #020617;
+            --sv-surface-card: #0f172a;
+            --sv-surface-raised: #1e293b;
+            --sv-surface-hover: #334155;
+            --sv-surface-hover-subtle: #1e293b;
+            --sv-overlay: rgba(2, 6, 23, 0.8);
+            --sv-border: #1e293b;
+            --sv-text-strong: #ffffff;
+            --sv-text-body: #94a3b8;
+            --sv-text-muted: #64748b;
+            --sv-text-placeholder: #9ca3af;
+            --sv-text-closed-row: #64748b;
+            --sv-border-input: #334155;
+            --sv-border-focus: #6366f1;
+            --sv-text-on-fill: #ffffff;
+            --sv-pill-on-fill: rgba(255, 255, 255, 0.2);
+            --sv-amber-text: #fcd34d;
+            --sv-emerald-text: #6ee7b7;
+            --sv-indigo-text: #a5b4fc;
+            --sv-cyan-text: #67e8f9;
+            --sv-rose-text: #fda4af;
+            --sv-sky-text: #7dd3fc;
+            --sv-purple-text: #d8b4fe;
+            --sv-violet-text: #c4b5fd;
+            --sv-blue-text: #93c5fd;
+            --sv-pink-text: #f9a8d4;
+            --sv-orange-text: #fdba74;
+            --sv-red-text: #fca5a5;
+            --sv-amber-text-hover: #fde68a;
+            --sv-emerald-text-hover: #a7f3d0;
+            --sv-indigo-text-hover: #c7d2fe;
+            --sv-cyan-text-hover: #a5f3fc;
+            --sv-rose-text-hover: #fecdd3;
+            --sv-sky-text-hover: #bae6fd;
+            --sv-purple-text-hover: #e9d5ff;
+            --sv-violet-text-hover: #ddd6fe;
+            --sv-blue-text-hover: #bfdbfe;
+            --sv-pink-text-hover: #fbcfe8;
+            --sv-orange-text-hover: #fed7aa;
+            --sv-red-text-hover: #fecaca;
+            --sv-amber-tint: #451a03;
+            --sv-emerald-tint: #022c22;
+            --sv-indigo-tint: #1e1b4b;
+            --sv-cyan-tint: #083344;
+            --sv-rose-tint: #4c0519;
+            --sv-sky-tint: #082f49;
+            --sv-orange-tint: #431407;
+            --sv-red-tint: #450a0a;
+            --sv-rose-tint-hover: #881337;
+            --sv-amber-wash-hover-40: rgba(217, 119, 6, 0.4);
+            --sv-cyan-wash-hover-40: rgba(8, 145, 178, 0.4);
+            --sv-emerald-wash-hover-40: rgba(5, 150, 105, 0.4);
+            --sv-indigo-wash-hover-40: rgba(79, 70, 229, 0.4);
+            --sv-rose-wash-hover-40: rgba(225, 29, 72, 0.4);
+            --sv-amber-wash-hover-50: rgba(217, 119, 6, 0.5);
+            --sv-emerald-wash-hover-50: rgba(5, 150, 105, 0.5);
+            --sv-indigo-wash-hover-50: rgba(79, 70, 229, 0.5);
+            --sv-amber-wash-hover-60: rgba(217, 119, 6, 0.6);
+            --sv-indigo-wash-hover-60: rgba(79, 70, 229, 0.6);
+            --sv-zinc-tint: #27272a;
+            --sv-zinc-text: #f4f4f5;
+            --sv-fill-amber: #d97706;
+            --sv-fill-cyan: #0891b2;
+            --sv-fill-emerald: #059669;
+            --sv-fill-indigo-500: #6366f1;
+            --sv-fill-indigo-hover: #6366f1;
+            --sv-fill-emerald-hover: #10b981;
+            --sv-fill-amber-hover: #f59e0b;
+            --sv-fill-cyan-hover: #06b6d4;
+            --sv-fill-rose-hover: #f43f5e;
+            --sv-fill-blue-hover: #3b82f6;
+            --sv-grad-from-amber: #d97706;
+            --sv-grad-via-orange: #ea580c;
+            --sv-grad-to-amber: #b45309;
+            --sv-grad-from-emerald: #059669;
+            --sv-grad-to-teal: #0d9488;
+            --sv-grad-from-indigo-500: #6366f1;
+            --sv-grad-to-cyan: #0891b2;
+            --sv-grad-from-rose: #f43f5e;
+            --sv-grad-to-rose: #e11d48;
+            --sv-grad-hover-from-indigo: #6366f1;
+            --sv-grad-hover-from-emerald: #10b981;
+            --sv-grad-hover-from-rose: #fb7185;
+            --sv-grad-hover-to-cyan: #06b6d4;
+            --sv-grad-hover-to-teal: #14b8a6;
+            --sv-grad-hover-to-indigo: #6366f1;
+            --sv-grad-hover-to-rose: #f43f5e;
+        }
+
+        /* The light theme's values. Every light rule below reads them. */
+        html.theme-light {
+            --sv-surface-page: #f8fafc;
+            --sv-surface-card: #ffffff;
+            --sv-surface-raised: #f1f5f9;
+            --sv-surface-hover: #e2e8f0;
+            --sv-surface-hover-subtle: #f1f5f9;
+            --sv-overlay: rgba(15, 23, 42, 0.4);
+            --sv-border: #e2e8f0;
+            --sv-text-strong: #0f172a;
+            --sv-text-body: #475569;
+            --sv-text-muted: #566479;
+            --sv-text-placeholder: #64748b;
+            --sv-text-closed-row: #566479;
+            --sv-border-input: #64748b;
+            --sv-border-focus: #4f46e5;
+            --sv-text-on-fill: #ffffff;
+            --sv-pill-on-fill: rgba(15, 23, 42, 0.2);
+            --sv-amber-text: #92400e;
+            --sv-emerald-text: #065f46;
+            --sv-indigo-text: #3730a3;
+            --sv-cyan-text: #155e75;
+            --sv-rose-text: #9f1239;
+            --sv-sky-text: #075985;
+            --sv-purple-text: #6b21a8;
+            --sv-violet-text: #5b21b6;
+            --sv-blue-text: #1e40af;
+            --sv-pink-text: #9d174d;
+            --sv-orange-text: #9a3412;
+            --sv-red-text: #991b1b;
+            --sv-amber-text-hover: #78350f;
+            --sv-emerald-text-hover: #064e3b;
+            --sv-indigo-text-hover: #312e81;
+            --sv-cyan-text-hover: #164e63;
+            --sv-rose-text-hover: #881337;
+            --sv-sky-text-hover: #0c4a6e;
+            --sv-purple-text-hover: #581c87;
+            --sv-violet-text-hover: #4c1d95;
+            --sv-blue-text-hover: #1e3a8a;
+            --sv-pink-text-hover: #831843;
+            --sv-orange-text-hover: #7c2d12;
+            --sv-red-text-hover: #7f1d1d;
+            --sv-amber-tint: #fffbeb;
+            --sv-emerald-tint: #ecfdf5;
+            --sv-indigo-tint: #eef2ff;
+            --sv-cyan-tint: #ecfeff;
+            --sv-rose-tint: #fff1f2;
+            --sv-sky-tint: #f0f9ff;
+            --sv-orange-tint: #fff7ed;
+            --sv-red-tint: #fef2f2;
+            --sv-rose-tint-hover: #ffe4e6;
+            --sv-amber-wash-hover-40: rgba(217, 119, 6, 0.3);
+            --sv-cyan-wash-hover-40: rgba(8, 145, 178, 0.3);
+            --sv-emerald-wash-hover-40: rgba(5, 150, 105, 0.3);
+            --sv-indigo-wash-hover-40: rgba(79, 70, 229, 0.3);
+            --sv-rose-wash-hover-40: rgba(225, 29, 72, 0.3);
+            --sv-amber-wash-hover-50: rgba(217, 119, 6, 0.4);
+            --sv-emerald-wash-hover-50: rgba(5, 150, 105, 0.4);
+            --sv-indigo-wash-hover-50: rgba(79, 70, 229, 0.4);
+            --sv-amber-wash-hover-60: rgba(217, 119, 6, 0.5);
+            --sv-indigo-wash-hover-60: rgba(79, 70, 229, 0.5);
+            --sv-zinc-tint: #f4f4f5;
+            --sv-zinc-text: #27272a;
+            --sv-fill-amber: #b45309;
+            --sv-fill-cyan: #0e7490;
+            --sv-fill-emerald: #047857;
+            --sv-fill-indigo-500: #4f46e5;
+            --sv-fill-indigo-hover: #3730a3;
+            --sv-fill-emerald-hover: #065f46;
+            --sv-fill-amber-hover: #92400e;
+            --sv-fill-cyan-hover: #155e75;
+            --sv-fill-rose-hover: #9f1239;
+            --sv-fill-blue-hover: #1e40af;
+            --sv-grad-from-amber: #b45309;
+            --sv-grad-via-orange: #c2410c;
+            --sv-grad-to-amber: #92400e;
+            --sv-grad-from-emerald: #047857;
+            --sv-grad-to-teal: #0f766e;
+            --sv-grad-from-indigo-500: #4f46e5;
+            --sv-grad-to-cyan: #0e7490;
+            --sv-grad-from-rose: #be123c;
+            --sv-grad-to-rose: #be123c;
+            --sv-grad-hover-from-indigo: #4338ca;
+            --sv-grad-hover-from-emerald: #047857;
+            --sv-grad-hover-from-rose: #be123c;
+            --sv-grad-hover-to-cyan: #155e75;
+            --sv-grad-hover-to-teal: #115e59;
+            --sv-grad-hover-to-indigo: #3730a3;
+            --sv-grad-hover-to-rose: #9f1239;
+        }
+
         /* --- Castor Light Theme Design System --- */
         html.theme-light,
         html.theme-light body {
-            background-color: #f8fafc !important;
-            color: #0f172a !important;
+            background-color: var(--sv-surface-page) !important;
+            color: var(--sv-text-strong) !important;
         }
 
         html.theme-light header {
-            background-color: #ffffff !important;
-            border-color: #e2e8f0 !important;
+            background-color: var(--sv-surface-card) !important;
+            border-color: var(--sv-border) !important;
         }
         html.theme-light main {
-            background-color: #f8fafc !important;
+            background-color: var(--sv-surface-page) !important;
         }
 
         /* Background Overrides */
         html.theme-light .bg-slate-950,
         html.theme-light .bg-slate-950\/90,
+        html.theme-light .bg-slate-950\/85,
         html.theme-light .bg-slate-950\/80,
         html.theme-light .bg-slate-950\/70,
         html.theme-light .bg-slate-950\/60,
-        html.theme-light .bg-slate-950\/40 {
-            background-color: #f8fafc !important;
+        html.theme-light .bg-slate-950\/50,
+        html.theme-light .bg-slate-950\/40,
+        html.theme-light .bg-slate-950\/30 {
+            background-color: var(--sv-surface-page) !important;
         }
 
         html.theme-light .bg-slate-900,
@@ -95,16 +281,130 @@
         html.theme-light .bg-slate-900\/60,
         html.theme-light .bg-slate-900\/50,
         html.theme-light .bg-slate-900\/40 {
-            background-color: #ffffff !important;
+            background-color: var(--sv-surface-card) !important;
         }
 
         html.theme-light .bg-slate-850,
         html.theme-light .bg-slate-800,
         html.theme-light .bg-slate-800\/80,
+        html.theme-light .bg-slate-800\/60,
         html.theme-light .bg-slate-800\/40,
         html.theme-light .bg-slate-800\/30,
         html.theme-light .bg-slate-700 {
-            background-color: #f1f5f9 !important;
+            background-color: var(--sv-surface-raised) !important;
+        }
+
+        /* Modal backdrops only: the same classes on a card are a surface (above) */
+        html.theme-light .fixed.inset-0:is(.bg-slate-950\/80, .bg-slate-950\/85, .bg-slate-950\/90, .bg-black\/60, .bg-black\/50) {
+            background-color: var(--sv-overlay) !important;
+        }
+
+        /* Tints made for a dark page (after the surfaces: a tint from :class wins over a static surface) */
+        html.theme-light :is(.bg-amber-950\/20, .bg-amber-950\/30, .bg-amber-950\/40, .bg-amber-950\/80) {
+            background-color: var(--sv-amber-tint) !important;
+        }
+        html.theme-light :is(
+            .bg-emerald-950\/10, .bg-emerald-950\/20, .bg-emerald-950\/30, .bg-emerald-950\/40,
+            .bg-emerald-950\/60, .bg-emerald-950\/90) {
+            background-color: var(--sv-emerald-tint) !important;
+        }
+        html.theme-light :is(.bg-indigo-950\/30, .bg-indigo-950\/40, .bg-indigo-950\/60, .bg-indigo-950\/85) {
+            background-color: var(--sv-indigo-tint) !important;
+        }
+        html.theme-light :is(.bg-cyan-950, .bg-cyan-950\/30, .bg-cyan-950\/40, .bg-cyan-950\/50) {
+            background-color: var(--sv-cyan-tint) !important;
+        }
+        html.theme-light :is(
+            .bg-rose-900\/60, .bg-rose-950\/20, .bg-rose-950\/30, .bg-rose-950\/40, .bg-rose-950\/60,
+            .bg-rose-950\/90) {
+            background-color: var(--sv-rose-tint) !important;
+        }
+        html.theme-light .bg-sky-950\/40 {
+            background-color: var(--sv-sky-tint) !important;
+        }
+        html.theme-light .bg-orange-950\/40 {
+            background-color: var(--sv-orange-tint) !important;
+        }
+        html.theme-light .bg-red-950\/30 {
+            background-color: var(--sv-red-tint) !important;
+        }
+        html.theme-light .bg-zinc-800 {
+            background-color: var(--sv-zinc-tint) !important;
+        }
+
+        /* Dark gradient cards become flat light cards */
+        html.theme-light .from-slate-900 {
+            background-image: none !important;
+            background-color: var(--sv-surface-card) !important;
+        }
+        html.theme-light :is(.from-emerald-950\/30, .from-emerald-950\/40) {
+            background-image: none !important;
+            background-color: var(--sv-emerald-tint) !important;
+        }
+        html.theme-light :is(.from-indigo-950\/40, .from-indigo-950\/90) {
+            background-image: none !important;
+            background-color: var(--sv-indigo-tint) !important;
+        }
+        html.theme-light :is(.from-rose-950\/30, .from-rose-950\/40) {
+            background-image: none !important;
+            background-color: var(--sv-rose-tint) !important;
+        }
+
+        /* Hover surfaces: every hover is darker than what it sits on */
+        html.theme-light :is(.hover\:bg-slate-600, .hover\:bg-slate-700):hover {
+            background-color: var(--sv-surface-hover) !important;
+        }
+        html.theme-light :is(
+            .hover\:bg-slate-800, .hover\:bg-slate-800\/30, .hover\:bg-slate-800\/40, .hover\:bg-slate-900,
+            .hover\:bg-slate-900\/30, .hover\:bg-slate-900\/40, .hover\:bg-slate-900\/50,
+            .hover\:bg-slate-900\/60, .hover\:bg-slate-900\/90, .hover\:bg-slate-950):hover {
+            background-color: var(--sv-surface-hover-subtle) !important;
+        }
+        html.theme-light :is(
+            .bg-slate-850, .bg-slate-800, .bg-slate-800\/80, .bg-slate-800\/60, .bg-slate-800\/40,
+            .bg-slate-800\/30, .bg-slate-700):is(
+            .hover\:bg-slate-800, .hover\:bg-slate-800\/30, .hover\:bg-slate-800\/40, .hover\:bg-slate-900,
+            .hover\:bg-slate-900\/30, .hover\:bg-slate-900\/40, .hover\:bg-slate-900\/50,
+            .hover\:bg-slate-900\/60, .hover\:bg-slate-900\/90, .hover\:bg-slate-950):hover {
+            background-color: var(--sv-surface-hover) !important;
+        }
+        html.theme-light :is(.hover\:bg-rose-800\/70, .hover\:bg-rose-900\/60, .hover\:bg-rose-950\/40):hover {
+            background-color: var(--sv-rose-tint-hover) !important;
+        }
+        html.theme-light .hover\:bg-amber-600\/40:hover {
+            background-color: var(--sv-amber-wash-hover-40) !important;
+        }
+        html.theme-light .hover\:bg-cyan-600\/40:hover {
+            background-color: var(--sv-cyan-wash-hover-40) !important;
+        }
+        html.theme-light .hover\:bg-emerald-600\/40:hover {
+            background-color: var(--sv-emerald-wash-hover-40) !important;
+        }
+        html.theme-light .hover\:bg-indigo-600\/40:hover {
+            background-color: var(--sv-indigo-wash-hover-40) !important;
+        }
+        html.theme-light .hover\:bg-rose-600\/40:hover {
+            background-color: var(--sv-rose-wash-hover-40) !important;
+        }
+        html.theme-light .hover\:bg-amber-600\/50:hover {
+            background-color: var(--sv-amber-wash-hover-50) !important;
+            color: var(--sv-amber-text-hover) !important;
+        }
+        html.theme-light .hover\:bg-emerald-600\/50:hover {
+            background-color: var(--sv-emerald-wash-hover-50) !important;
+            color: var(--sv-emerald-text-hover) !important;
+        }
+        html.theme-light .hover\:bg-indigo-600\/50:hover {
+            background-color: var(--sv-indigo-wash-hover-50) !important;
+            color: var(--sv-indigo-text-hover) !important;
+        }
+        html.theme-light .hover\:bg-amber-600\/60:hover {
+            background-color: var(--sv-amber-wash-hover-60) !important;
+            color: var(--sv-amber-text-hover) !important;
+        }
+        html.theme-light .hover\:bg-indigo-600\/60:hover {
+            background-color: var(--sv-indigo-wash-hover-60) !important;
+            color: var(--sv-indigo-text-hover) !important;
         }
 
         /* Border Overrides */
@@ -113,26 +413,129 @@
         html.theme-light .border-slate-800\/60,
         html.theme-light .border-slate-800\/50,
         html.theme-light .border-slate-800\/40,
+        html.theme-light .border-slate-800\/30,
+        html.theme-light .border-slate-900,
         html.theme-light .border-slate-700,
         html.theme-light .border-slate-700\/80,
+        html.theme-light .border-slate-700\/60,
+        html.theme-light .border-slate-700\/50,
         html.theme-light .border-slate-600 {
-            border-color: #e2e8f0 !important;
+            border-color: var(--sv-border) !important;
+        }
+        html.theme-light :is(
+            .divide-slate-800, .divide-slate-800\/50, .divide-slate-800\/60, .divide-slate-800\/80,
+            .divide-slate-900\/90) > :not([hidden]) ~ :not([hidden]) {
+            border-color: var(--sv-border) !important;
         }
 
         /* Typography & Text */
         html.theme-light .text-white,
         html.theme-light .text-slate-100,
         html.theme-light .text-slate-200 {
-            color: #0f172a !important;
+            color: var(--sv-text-strong) !important;
         }
 
         html.theme-light .text-slate-300,
         html.theme-light .text-slate-400 {
-            color: #475569 !important;
+            color: var(--sv-text-body) !important;
         }
 
         html.theme-light .text-slate-500 {
-            color: #64748b !important;
+            color: var(--sv-text-muted) !important;
+        }
+
+        /* Faded text (a skipped stage, the sender of a chat message, a version) stays readable; a spinner keeps its fade */
+        html.theme-light :is(.opacity-60, .opacity-70, .opacity-75):not(path) {
+            opacity: 0.95 !important;
+        }
+
+        /* Accent text made for a dark page */
+        html.theme-light :is(
+            .text-amber-100, .text-amber-200, .text-amber-200\/80, .text-amber-300, .text-amber-300\/80,
+            .text-amber-300\/90, .text-amber-400, .text-amber-400\/80, .text-amber-400\/90, .text-amber-500) {
+            color: var(--sv-amber-text) !important;
+        }
+        html.theme-light :is(
+            .text-emerald-200, .text-emerald-300, .text-emerald-300\/80, .text-emerald-300\/90,
+            .text-emerald-400, .text-emerald-400\/80, .text-emerald-500, .text-emerald-600) {
+            color: var(--sv-emerald-text) !important;
+        }
+        html.theme-light :is(.text-indigo-200, .text-indigo-300, .text-indigo-300\/80, .text-indigo-400) {
+            color: var(--sv-indigo-text) !important;
+        }
+        html.theme-light :is(.text-cyan-200, .text-cyan-200\/90, .text-cyan-300, .text-cyan-400, .text-cyan-600) {
+            color: var(--sv-cyan-text) !important;
+        }
+        html.theme-light :is(
+            .text-rose-100, .text-rose-200, .text-rose-200\/90, .text-rose-300, .text-rose-300\/80,
+            .text-rose-300\/90, .text-rose-400, .text-rose-400\/80, .text-rose-600) {
+            color: var(--sv-rose-text) !important;
+        }
+        html.theme-light :is(.text-sky-200, .text-sky-300) {
+            color: var(--sv-sky-text) !important;
+        }
+        html.theme-light .text-purple-300 {
+            color: var(--sv-purple-text) !important;
+        }
+        html.theme-light .text-violet-300 {
+            color: var(--sv-violet-text) !important;
+        }
+        html.theme-light :is(.text-blue-300, .text-blue-400) {
+            color: var(--sv-blue-text) !important;
+        }
+        html.theme-light .text-pink-300 {
+            color: var(--sv-pink-text) !important;
+        }
+        html.theme-light .text-orange-400 {
+            color: var(--sv-orange-text) !important;
+        }
+        html.theme-light :is(.text-red-200, .text-red-300) {
+            color: var(--sv-red-text) !important;
+        }
+        html.theme-light .text-zinc-100 {
+            color: var(--sv-zinc-text) !important;
+        }
+
+        /* Hover text (a fill keeps its white text) */
+        html.theme-light :is(.hover\:text-white, .hover\:text-slate-200):hover:not(:is(
+            .bg-indigo-600, .bg-indigo-500, .bg-cyan-600, .bg-rose-600, .bg-rose-700, .bg-emerald-600,
+            .bg-amber-600, .bg-red-600, .bg-blue-600, .text-white.bg-gradient-to-r)) {
+            color: var(--sv-text-strong) !important;
+        }
+        html.theme-light .hover\:text-amber-200:hover:not(:is(
+            .bg-indigo-600, .bg-indigo-500, .bg-cyan-600, .bg-rose-600, .bg-rose-700, .bg-emerald-600,
+            .bg-amber-600, .bg-red-600, .bg-blue-600, .text-white.bg-gradient-to-r)) {
+            color: var(--sv-amber-text-hover) !important;
+        }
+        html.theme-light .hover\:text-emerald-300:hover:not(:is(
+            .bg-indigo-600, .bg-indigo-500, .bg-cyan-600, .bg-rose-600, .bg-rose-700, .bg-emerald-600,
+            .bg-amber-600, .bg-red-600, .bg-blue-600, .text-white.bg-gradient-to-r)) {
+            color: var(--sv-emerald-text-hover) !important;
+        }
+        html.theme-light :is(.hover\:text-indigo-200, .hover\:text-indigo-300, .hover\:text-indigo-400):hover:not(:is(
+            .bg-indigo-600, .bg-indigo-500, .bg-cyan-600, .bg-rose-600, .bg-rose-700, .bg-emerald-600,
+            .bg-amber-600, .bg-red-600, .bg-blue-600, .text-white.bg-gradient-to-r)) {
+            color: var(--sv-indigo-text-hover) !important;
+        }
+        html.theme-light .hover\:text-cyan-300:hover:not(:is(
+            .bg-indigo-600, .bg-indigo-500, .bg-cyan-600, .bg-rose-600, .bg-rose-700, .bg-emerald-600,
+            .bg-amber-600, .bg-red-600, .bg-blue-600, .text-white.bg-gradient-to-r)) {
+            color: var(--sv-cyan-text-hover) !important;
+        }
+        html.theme-light :is(.hover\:text-rose-200, .hover\:text-rose-300, .hover\:text-rose-400):hover:not(:is(
+            .bg-indigo-600, .bg-indigo-500, .bg-cyan-600, .bg-rose-600, .bg-rose-700, .bg-emerald-600,
+            .bg-amber-600, .bg-red-600, .bg-blue-600, .text-white.bg-gradient-to-r)) {
+            color: var(--sv-rose-text-hover) !important;
+        }
+        html.theme-light .group:hover .group-hover\:text-emerald-400:not(:is(
+            .bg-indigo-600, .bg-indigo-500, .bg-cyan-600, .bg-rose-600, .bg-rose-700, .bg-emerald-600,
+            .bg-amber-600, .bg-red-600, .bg-blue-600, .text-white.bg-gradient-to-r)) {
+            color: var(--sv-emerald-text-hover) !important;
+        }
+        html.theme-light .group:hover .group-hover\:text-indigo-300:not(:is(
+            .bg-indigo-600, .bg-indigo-500, .bg-cyan-600, .bg-rose-600, .bg-rose-700, .bg-emerald-600,
+            .bg-amber-600, .bg-red-600, .bg-blue-600, .text-white.bg-gradient-to-r)) {
+            color: var(--sv-indigo-text-hover) !important;
         }
 
         /* SAT-44: the workload region (catalog card, details header and key facts) stays readable on a light page */
@@ -149,40 +552,138 @@
         html.theme-light input:not([type="checkbox"]):not([type="radio"]),
         html.theme-light select,
         html.theme-light textarea {
-            background-color: #ffffff !important;
-            color: #0f172a !important;
-            border-color: #cbd5e1 !important;
+            background-color: var(--sv-surface-card) !important;
+            color: var(--sv-text-strong) !important;
+            border-color: var(--sv-border-input) !important;
+        }
+
+        /* The fields drop the outline, so the border is what shows the focus */
+        html.theme-light :is(input:not([type="checkbox"]):not([type="radio"]), select, textarea):focus {
+            border-color: var(--sv-border-focus) !important;
         }
 
         html.theme-light input::placeholder,
         html.theme-light textarea::placeholder {
-            color: #94a3b8 !important;
+            color: var(--sv-text-placeholder) !important;
         }
 
-        /* Retain crisp white text on colored action buttons & banners */
-        html.theme-light .bg-indigo-600,
-        html.theme-light .bg-indigo-500,
-        html.theme-light .bg-cyan-600,
-        html.theme-light .bg-rose-600,
-        html.theme-light .bg-rose-700,
-        html.theme-light .bg-emerald-600,
-        html.theme-light .bg-amber-600,
-        html.theme-light .bg-red-600,
-        html.theme-light .bg-indigo-600 *,
-        html.theme-light .bg-indigo-500 *,
-        html.theme-light .bg-cyan-600 *,
-        html.theme-light .bg-rose-600 *,
-        html.theme-light .bg-rose-700 *,
-        html.theme-light .bg-emerald-600 *,
-        html.theme-light .bg-amber-600 *,
-        html.theme-light .bg-red-600 * {
-            color: #ffffff !important;
+        /* Fills: white text on them, also for dark-theme text inside, unless it sits on its own light surface */
+        html.theme-light .bg-amber-600 {
+            background-color: var(--sv-fill-amber) !important;
         }
-
-        html.theme-light .bg-slate-950\/80,
-        html.theme-light .bg-black\/60,
-        html.theme-light .bg-black\/50 {
-            background-color: rgba(15, 23, 42, 0.4) !important;
+        html.theme-light .bg-cyan-600 {
+            background-color: var(--sv-fill-cyan) !important;
+        }
+        html.theme-light .bg-emerald-600 {
+            background-color: var(--sv-fill-emerald) !important;
+        }
+        html.theme-light .bg-indigo-500 {
+            background-color: var(--sv-fill-indigo-500) !important;
+        }
+        html.theme-light :is(
+            .bg-indigo-600, .bg-indigo-500, .bg-cyan-600, .bg-rose-600, .bg-rose-700, .bg-emerald-600,
+            .bg-amber-600, .bg-red-600, .bg-blue-600, .text-white.bg-gradient-to-r),
+        html.theme-light :is(
+            .bg-indigo-600, .bg-indigo-500, .bg-cyan-600, .bg-rose-600, .bg-rose-700, .bg-emerald-600,
+            .bg-amber-600, .bg-red-600, .bg-blue-600, .text-white.bg-gradient-to-r) :is(
+            .text-white, .text-slate-100, .text-slate-200, .text-slate-300, .text-slate-400, .text-slate-500,
+            .text-amber-100, .text-amber-200, .text-amber-200\/80, .text-amber-300, .text-amber-300\/80,
+            .text-amber-300\/90, .text-amber-400, .text-amber-400\/80, .text-amber-400\/90, .text-amber-500,
+            .text-emerald-200, .text-emerald-300, .text-emerald-300\/80, .text-emerald-300\/90,
+            .text-emerald-400, .text-emerald-400\/80, .text-emerald-500, .text-emerald-600, .text-indigo-200,
+            .text-indigo-300, .text-indigo-300\/80, .text-indigo-400, .text-cyan-200, .text-cyan-200\/90,
+            .text-cyan-300, .text-cyan-400, .text-cyan-600, .text-rose-100, .text-rose-200, .text-rose-200\/90,
+            .text-rose-300, .text-rose-300\/80, .text-rose-300\/90, .text-rose-400, .text-rose-400\/80,
+            .text-rose-600, .text-sky-200, .text-sky-300, .text-purple-300, .text-violet-300, .text-blue-300,
+            .text-blue-400, .text-pink-300, .text-orange-400, .text-red-200, .text-red-300, .text-zinc-100):not(:is(
+            .bg-slate-950, .bg-slate-950\/90, .bg-slate-950\/85, .bg-slate-950\/80, .bg-slate-950\/70,
+            .bg-slate-950\/60, .bg-slate-950\/50, .bg-slate-950\/40, .bg-slate-950\/30, .bg-slate-900,
+            .bg-slate-900\/90, .bg-slate-900\/80, .bg-slate-900\/60, .bg-slate-900\/50, .bg-slate-900\/40,
+            .bg-slate-850, .bg-slate-800, .bg-slate-800\/80, .bg-slate-800\/60, .bg-slate-800\/40,
+            .bg-slate-800\/30, .bg-slate-700, .bg-amber-950\/20, .bg-amber-950\/30, .bg-amber-950\/40,
+            .bg-amber-950\/80, .bg-emerald-950\/10, .bg-emerald-950\/20, .bg-emerald-950\/30,
+            .bg-emerald-950\/40, .bg-emerald-950\/60, .bg-emerald-950\/90, .bg-indigo-950\/30,
+            .bg-indigo-950\/40, .bg-indigo-950\/60, .bg-indigo-950\/85, .bg-cyan-950, .bg-cyan-950\/30,
+            .bg-cyan-950\/40, .bg-cyan-950\/50, .bg-rose-900\/60, .bg-rose-950\/20, .bg-rose-950\/30,
+            .bg-rose-950\/40, .bg-rose-950\/60, .bg-rose-950\/90, .bg-sky-950\/40, .bg-orange-950\/40,
+            .bg-red-950\/30, .bg-zinc-800, .from-slate-900, .from-emerald-950\/30, .from-emerald-950\/40,
+            .from-indigo-950\/40, .from-indigo-950\/90, .from-rose-950\/30, .from-rose-950\/40, .bg-white)) {
+            color: var(--sv-text-on-fill) !important;
+        }
+        html.theme-light .bg-indigo-600.hover\:bg-indigo-500:not(:disabled):hover {
+            background-color: var(--sv-fill-indigo-hover) !important;
+        }
+        html.theme-light .bg-emerald-600.hover\:bg-emerald-500:not(:disabled):hover {
+            background-color: var(--sv-fill-emerald-hover) !important;
+        }
+        html.theme-light .bg-amber-600.hover\:bg-amber-500:not(:disabled):hover {
+            background-color: var(--sv-fill-amber-hover) !important;
+        }
+        html.theme-light .bg-cyan-600.hover\:bg-cyan-500:not(:disabled):hover {
+            background-color: var(--sv-fill-cyan-hover) !important;
+        }
+        html.theme-light .bg-rose-600.hover\:bg-rose-500:not(:disabled):hover {
+            background-color: var(--sv-fill-rose-hover) !important;
+        }
+        html.theme-light .bg-blue-600.hover\:bg-blue-500:not(:disabled):hover {
+            background-color: var(--sv-fill-blue-hover) !important;
+        }
+        html.theme-light .bg-rose-700.hover\:bg-rose-600:not(:disabled):hover {
+            background-color: var(--sv-fill-rose-hover) !important;
+        }
+        html.theme-light .bg-white\/20 {
+            background-color: var(--sv-pill-on-fill) !important;
+        }
+        html.theme-light .text-white.bg-gradient-to-r.from-amber-600 {
+            --tw-gradient-from: var(--sv-grad-from-amber) var(--tw-gradient-from-position) !important;
+        }
+        html.theme-light .text-white.bg-gradient-to-r.from-emerald-600 {
+            --tw-gradient-from: var(--sv-grad-from-emerald) var(--tw-gradient-from-position) !important;
+        }
+        html.theme-light .text-white.bg-gradient-to-r.from-indigo-500 {
+            --tw-gradient-from: var(--sv-grad-from-indigo-500) var(--tw-gradient-from-position) !important;
+        }
+        html.theme-light .text-white.bg-gradient-to-r.from-rose-500 {
+            --tw-gradient-from: var(--sv-grad-from-rose) var(--tw-gradient-from-position) !important;
+        }
+        html.theme-light .text-white.bg-gradient-to-r.via-orange-600 {
+            --tw-gradient-stops: var(--tw-gradient-from), var(--sv-grad-via-orange) var(--tw-gradient-via-position), var(--tw-gradient-to) !important;
+        }
+        html.theme-light .text-white.bg-gradient-to-r.to-amber-700 {
+            --tw-gradient-to: var(--sv-grad-to-amber) var(--tw-gradient-to-position) !important;
+        }
+        html.theme-light .text-white.bg-gradient-to-r.to-teal-600 {
+            --tw-gradient-to: var(--sv-grad-to-teal) var(--tw-gradient-to-position) !important;
+        }
+        html.theme-light .text-white.bg-gradient-to-r.to-cyan-600 {
+            --tw-gradient-to: var(--sv-grad-to-cyan) var(--tw-gradient-to-position) !important;
+        }
+        html.theme-light .text-white.bg-gradient-to-r.to-rose-600 {
+            --tw-gradient-to: var(--sv-grad-to-rose) var(--tw-gradient-to-position) !important;
+        }
+        html.theme-light .text-white.bg-gradient-to-r.hover\:from-indigo-400:hover {
+            --tw-gradient-from: var(--sv-grad-hover-from-indigo) var(--tw-gradient-from-position) !important;
+        }
+        html.theme-light .text-white.bg-gradient-to-r.hover\:from-indigo-500:hover {
+            --tw-gradient-from: var(--sv-grad-hover-from-indigo) var(--tw-gradient-from-position) !important;
+        }
+        html.theme-light .text-white.bg-gradient-to-r.hover\:from-emerald-500:hover {
+            --tw-gradient-from: var(--sv-grad-hover-from-emerald) var(--tw-gradient-from-position) !important;
+        }
+        html.theme-light .text-white.bg-gradient-to-r.hover\:from-rose-400:hover {
+            --tw-gradient-from: var(--sv-grad-hover-from-rose) var(--tw-gradient-from-position) !important;
+        }
+        html.theme-light .text-white.bg-gradient-to-r.hover\:to-cyan-500:hover {
+            --tw-gradient-to: var(--sv-grad-hover-to-cyan) var(--tw-gradient-to-position) !important;
+        }
+        html.theme-light .text-white.bg-gradient-to-r.hover\:to-teal-500:hover {
+            --tw-gradient-to: var(--sv-grad-hover-to-teal) var(--tw-gradient-to-position) !important;
+        }
+        html.theme-light .text-white.bg-gradient-to-r.hover\:to-indigo-500:hover {
+            --tw-gradient-to: var(--sv-grad-hover-to-indigo) var(--tw-gradient-to-position) !important;
+        }
+        html.theme-light .text-white.bg-gradient-to-r.hover\:to-rose-500:hover {
+            --tw-gradient-to: var(--sv-grad-hover-to-rose) var(--tw-gradient-to-position) !important;
         }
 
         /* FD-4CV: Guide tab markdown */
@@ -218,7 +719,7 @@
         html.theme-light .sv-ri-table tbody tr { border-top-color: #e2e8f0; }
         html.theme-light .sv-ri-table tbody tr:nth-of-type(even) { background: #f8fafc; }
         html.theme-light .sv-ri-table tbody tr:hover { background: #eef2ff; }
-        html.theme-light .sv-ri-table tbody.sv-ri-closed td { color: #94a3b8; }
+        html.theme-light .sv-ri-table tbody.sv-ri-closed td { color: var(--sv-text-closed-row); }
         html.theme-light .sv-ri-table tbody.sv-ri-toggle tr, html.theme-light .sv-ri-table tbody.sv-ri-toggle tr:hover { background: transparent; border-top-color: #cbd5e1; }
     </style>
 </head>
@@ -1370,7 +1871,7 @@
                                             <p class="text-xs text-slate-300 leading-relaxed" data-testid="approval-push-iap-advisory" x-text="adv.message"></p>
                                         </template>
                                         <p class="text-xs text-slate-300" x-show="item.access_advisories_omitted > 0" data-testid="approval-push-iap-advisories-more" x-text="'And ' + item.access_advisories_omitted + ' more Cloud Run services in the same situation.'"></p>
-                                        <p class="text-[10px] text-slate-500">A warning only: approving deploys the app as planned, and its push subscription stays refused. The fix (a separate push receiver) is on the way.</p>
+                                        <p class="text-[10px] text-slate-500">Approving continues the run, but the build will stop before anything is built: the access mode changed or was set after this plan was made. Relaunch a full build.</p>
                                     </div>
                                 </template>
 
@@ -1960,6 +2461,22 @@
                                         <span class="font-mono" x-text="w.address"></span>
                                         <span x-show="w.stops_build" class="ml-1 px-1.5 rounded bg-rose-500/30 text-rose-200">stopped the build</span>
                                         <span class="block text-slate-400" x-text="w.message"></span>
+                                    </li>
+                                </template>
+                            </ul>
+                        </div>
+                    </template>
+
+                    <!-- PUSH-RECEIVER-INTERNAL: services the last full build made internal push receivers (information only; plain text via x-text) -->
+                    <template x-if="(workloadDetails?.push_receiver_advisories || []).length > 0">
+                        <div class="bg-amber-950/40 border border-amber-500/30 rounded-2xl p-4" data-testid="push-receiver-advisories">
+                            <h4 class="text-sm font-bold text-amber-300">⚠️ Services now internal-only</h4>
+                            <p class="text-xs text-slate-400 mt-0.5">The last full build made these services push receivers, because only a Pub/Sub push calls them. Users and the internet cannot reach them any more, including people the app allows; code and jobs running as the workload's own account, and project owners, can. StackVend checked only what its own plan grants on them, not project-level roles or grants made elsewhere, and they do not check that the sender is Pub/Sub. Nothing waits for you. If a person or another system called one of them directly, give that caller a separate service.</p>
+                            <ul class="mt-2 space-y-1">
+                                <template x-for="(a, i) in workloadDetails.push_receiver_advisories" :key="i">
+                                    <li class="text-xs text-amber-100" data-testid="push-receiver-advisory">
+                                        <span class="font-mono" x-text="a.service"></span>
+                                        <span class="block text-slate-400" x-show="a.message" x-text="a.message"></span>
                                     </li>
                                 </template>
                             </ul>
@@ -3888,12 +4405,12 @@
                                                             <span>💰</span> FinOps Token Spend Envelope
                                                         </span>
                                                         <span class="font-mono text-cyan-300 font-bold"
-                                                              x-text="((flightDeckExecution?.stages?.developer?.details?.swarm?.total_tokens_consumed || 0).toLocaleString()) + ' / ' + ((flightDeckExecution?.stages?.developer?.details?.swarm?.max_tokens_budget || platformSettings.models?.max_swarm_token_envelope || 350000).toLocaleString())"></span>
+                                                              x-text="((flightDeckExecution?.stages?.developer?.details?.swarm?.total_tokens_consumed || 0).toLocaleString()) + ' / ' + ((flightDeckExecution?.stages?.developer?.details?.swarm?.max_tokens_budget || platformSettings?.models?.max_swarm_token_envelope || 350000).toLocaleString())"></span>
                                                     </div>
                                                     <div class="w-full bg-slate-800 h-1.5 rounded-full overflow-hidden">
                                                         <div class="h-full transition-all duration-500"
-                                                             :class="(flightDeckExecution?.stages?.developer?.details?.swarm?.circuit_breaker_tripped) ? 'bg-rose-500' : (((flightDeckExecution?.stages?.developer?.details?.swarm?.total_tokens_consumed || 0) / (flightDeckExecution?.stages?.developer?.details?.swarm?.max_tokens_budget || platformSettings.models?.max_swarm_token_envelope || 350000)) > 0.8 ? 'bg-amber-400' : 'bg-cyan-400')"
-                                                             :style="'width: ' + Math.min(100, Math.round(((flightDeckExecution?.stages?.developer?.details?.swarm?.total_tokens_consumed || 0) / (flightDeckExecution?.stages?.developer?.details?.swarm?.max_tokens_budget || platformSettings.models?.max_swarm_token_envelope || 350000)) * 100)) + '%'"></div>
+                                                             :class="(flightDeckExecution?.stages?.developer?.details?.swarm?.circuit_breaker_tripped) ? 'bg-rose-500' : (((flightDeckExecution?.stages?.developer?.details?.swarm?.total_tokens_consumed || 0) / (flightDeckExecution?.stages?.developer?.details?.swarm?.max_tokens_budget || platformSettings?.models?.max_swarm_token_envelope || 350000)) > 0.8 ? 'bg-amber-400' : 'bg-cyan-400')"
+                                                             :style="'width: ' + Math.min(100, Math.round(((flightDeckExecution?.stages?.developer?.details?.swarm?.total_tokens_consumed || 0) / (flightDeckExecution?.stages?.developer?.details?.swarm?.max_tokens_budget || platformSettings?.models?.max_swarm_token_envelope || 350000)) * 100)) + '%'"></div>
                                                     </div>
                                                     <template x-if="flightDeckExecution?.stages?.developer?.details?.swarm?.circuit_breaker_tripped">
                                                         <div class="text-[9px] text-rose-400 font-bold flex items-center gap-1">
@@ -5352,9 +5869,17 @@
                                 </div>
                             </div>
                             <div class="flex items-center gap-2">
-                                <a :href="safeUrl('https://console.cloud.google.com/iam-admin/quotas' + (currentProjectId ? '?project=' + currentProjectId : ''))" target="_blank" rel="noopener noreferrer" class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold rounded-xl transition flex items-center gap-1.5 border border-slate-700">
-                                    <span>↗ GCP Console Quotas</span>
-                                </a>
+                                <template x-if="billingStatus.project_id">
+                                    <a :href="safeUrl('https://console.cloud.google.com/iam-admin/quotas?project=' + encodeURIComponent(billingStatus.project_id))" target="_blank" rel="noopener noreferrer" class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold rounded-xl transition flex items-center gap-1.5 border border-slate-700">
+                                        <span>↗ GCP Console Quotas (host project <span class="font-mono" x-text="billingStatus.project_id"></span>)</span>
+                                    </a>
+                                </template>
+                                <template x-if="!billingStatus.project_id && billingStatus.loading">
+                                    <span class="px-3 py-1.5 text-xs text-slate-400 border border-slate-700 rounded-xl">Loading the host project id…</span>
+                                </template>
+                                <template x-if="!billingStatus.project_id && !billingStatus.loading">
+                                    <span class="px-3 py-1.5 text-xs text-amber-300 border border-amber-500/30 rounded-xl">Console link unavailable: the host project id could not be read</span>
+                                </template>
                                 <button @click="loadRegionalQuotas()" :disabled="isQuotasLoading" class="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold rounded-xl transition flex items-center gap-1.5 disabled:opacity-50">
                                     <span :class="isQuotasLoading ? 'animate-spin' : ''">↻</span> Refresh Quotas
                                 </button>
@@ -7997,6 +8522,18 @@
                                 <p class="text-xs text-slate-400">Inspecting repository AST and calculating cryptographic SHA-256 content hashes...</p>
                             </div>
 
+                            <!-- Drift read failed (text only) -->
+                            <template x-if="!isIaCDriftLoading && iacDriftError">
+                                <div class="p-4 bg-rose-500/10 border border-rose-500/30 rounded-xl space-y-1">
+                                    <div class="flex items-center gap-2 text-rose-400 font-bold text-xs">
+                                        <span>🛑</span>
+                                        <span>Drift was not inspected</span>
+                                        <span class="font-mono" x-show="iacDriftError.status" x-text="'HTTP ' + iacDriftError.status"></span>
+                                    </div>
+                                    <p class="text-xs text-slate-300 font-mono break-words" x-text="iacDriftError.detail"></p>
+                                </div>
+                            </template>
+
                             <!-- Success Banner after upgrade -->
                             <template x-if="iacUpgradeSuccessData">
                                 <div class="p-4 bg-emerald-500/10 border border-emerald-500/30 rounded-xl space-y-2">
@@ -8062,60 +8599,63 @@
                             </div>
 
                             <!-- Modules Diff Table -->
-                            <div x-show="!isIaCDriftLoading && iacDriftStatus && iacDriftStatus.modules && iacDriftStatus.modules.length > 0" class="border border-slate-800 rounded-xl overflow-hidden bg-slate-950">
-                                <div class="p-3 bg-slate-900/80 border-b border-slate-800 flex items-center justify-between">
-                                    <div class="flex items-center gap-2">
-                                        <input type="checkbox" 
-                                               :checked="iacSelectedModules.length === iacDriftStatus.modules.length && iacDriftStatus.modules.length > 0"
-                                               @change="toggleSelectAllModules()"
-                                               class="rounded border-slate-700 bg-slate-950 text-amber-500 focus:ring-amber-500" />
-                                        <span class="text-xs font-semibold text-slate-300">Vendored IaC Modules</span>
-                                    </div>
-                                    <span class="text-[11px] text-slate-500" x-text="iacSelectedModules.length + ' of ' + iacDriftStatus.modules.length + ' selected for upgrade'"></span>
-                                </div>
-
-                                <div class="divide-y divide-slate-800/80">
-                                    <template x-for="m in iacDriftStatus.modules" :key="m.name">
-                                        <div class="p-3.5 hover:bg-slate-900/40 transition flex items-start gap-3">
+                            <!-- Rendered only once loaded: x-show would still evaluate the bindings inside. -->
+                            <template x-if="!isIaCDriftLoading && iacDriftStatus && iacDriftStatus.modules && iacDriftStatus.modules.length > 0">
+                                <div class="border border-slate-800 rounded-xl overflow-hidden bg-slate-950">
+                                    <div class="p-3 bg-slate-900/80 border-b border-slate-800 flex items-center justify-between">
+                                        <div class="flex items-center gap-2">
                                             <input type="checkbox" 
-                                                   :value="m.name" 
-                                                   x-model="iacSelectedModules"
-                                                   class="mt-1 rounded border-slate-700 bg-slate-950 text-amber-500 focus:ring-amber-500" />
-                                            <div class="flex-1 space-y-1.5 min-w-0">
-                                                <div class="flex items-center justify-between gap-2 flex-wrap">
-                                                    <div class="flex items-center gap-2">
-                                                        <span class="text-xs font-bold text-white font-mono" x-text="m.name"></span>
-                                                        <span class="px-1.5 py-0.2 text-[9px] font-mono rounded bg-slate-800 text-slate-400 border border-slate-700" x-text="m.type"></span>
-                                                    </div>
-                                                    <span class="px-2 py-0.5 text-[10px] font-bold rounded-full border shrink-0"
-                                                          :class="m.drift_detected ? 'bg-amber-500/10 text-amber-300 border-amber-500/30' : 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'"
-                                                          x-text="m.drift_detected ? '🟡 Drift Detected' : '🟢 Current'"></span>
-                                                </div>
-
-                                                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] text-slate-400 font-mono bg-slate-900/60 p-2 rounded-lg border border-slate-800/50">
-                                                    <div>
-                                                        <span class="text-slate-500">Vendored SHA:</span>
-                                                        <span class="text-slate-300" x-text="m.current_sha256 ? m.current_sha256.substring(0, 10) + '...' : 'None'"></span>
-                                                    </div>
-                                                    <div>
-                                                        <span class="text-slate-500">Upstream SHA:</span>
-                                                        <span :class="m.drift_detected ? 'text-amber-300 font-bold' : 'text-slate-300'" x-text="m.latest_sha256 ? m.latest_sha256.substring(0, 10) + '...' : 'Same'"></span>
-                                                    </div>
-                                                </div>
-
-                                                <template x-if="m.changed_files && m.changed_files.length > 0">
-                                                    <div class="flex items-center gap-1.5 flex-wrap text-[10px]">
-                                                        <span class="text-slate-500">Diff Files:</span>
-                                                        <template x-for="cf in m.changed_files" :key="cf">
-                                                            <span class="px-1.5 py-0.2 bg-amber-500/10 text-amber-300 border border-amber-500/20 rounded font-mono" x-text="cf"></span>
-                                                        </template>
-                                                    </div>
-                                                </template>
-                                            </div>
+                                                   :checked="iacSelectedModules.length === iacDriftStatus.modules.length && iacDriftStatus.modules.length > 0"
+                                                   @change="toggleSelectAllModules()"
+                                                   class="rounded border-slate-700 bg-slate-950 text-amber-500 focus:ring-amber-500" />
+                                            <span class="text-xs font-semibold text-slate-300">Vendored IaC Modules</span>
                                         </div>
-                                    </template>
+                                        <span class="text-[11px] text-slate-500" x-text="iacSelectedModules.length + ' of ' + iacDriftStatus.modules.length + ' selected for upgrade'"></span>
+                                    </div>
+
+                                    <div class="divide-y divide-slate-800/80">
+                                        <template x-for="m in iacDriftStatus.modules" :key="m.name">
+                                            <div class="p-3.5 hover:bg-slate-900/40 transition flex items-start gap-3">
+                                                <input type="checkbox" 
+                                                       :value="m.name" 
+                                                       x-model="iacSelectedModules"
+                                                       class="mt-1 rounded border-slate-700 bg-slate-950 text-amber-500 focus:ring-amber-500" />
+                                                <div class="flex-1 space-y-1.5 min-w-0">
+                                                    <div class="flex items-center justify-between gap-2 flex-wrap">
+                                                        <div class="flex items-center gap-2">
+                                                            <span class="text-xs font-bold text-white font-mono" x-text="m.name"></span>
+                                                            <span class="px-1.5 py-0.2 text-[9px] font-mono rounded bg-slate-800 text-slate-400 border border-slate-700" x-text="m.type"></span>
+                                                        </div>
+                                                        <span class="px-2 py-0.5 text-[10px] font-bold rounded-full border shrink-0"
+                                                              :class="m.drift_detected ? 'bg-amber-500/10 text-amber-300 border-amber-500/30' : 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'"
+                                                              x-text="m.drift_detected ? '🟡 Drift Detected' : '🟢 Current'"></span>
+                                                    </div>
+
+                                                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] text-slate-400 font-mono bg-slate-900/60 p-2 rounded-lg border border-slate-800/50">
+                                                        <div>
+                                                            <span class="text-slate-500">Vendored SHA:</span>
+                                                            <span class="text-slate-300" x-text="m.current_sha256 ? m.current_sha256.substring(0, 10) + '...' : 'None'"></span>
+                                                        </div>
+                                                        <div>
+                                                            <span class="text-slate-500">Upstream SHA:</span>
+                                                            <span :class="m.drift_detected ? 'text-amber-300 font-bold' : 'text-slate-300'" x-text="m.latest_sha256 ? m.latest_sha256.substring(0, 10) + '...' : 'Same'"></span>
+                                                        </div>
+                                                    </div>
+
+                                                    <template x-if="m.changed_files && m.changed_files.length > 0">
+                                                        <div class="flex items-center gap-1.5 flex-wrap text-[10px]">
+                                                            <span class="text-slate-500">Diff Files:</span>
+                                                            <template x-for="cf in m.changed_files" :key="cf">
+                                                                <span class="px-1.5 py-0.2 bg-amber-500/10 text-amber-300 border border-amber-500/20 rounded font-mono" x-text="cf"></span>
+                                                            </template>
+                                                        </div>
+                                                    </template>
+                                                </div>
+                                            </div>
+                                        </template>
+                                    </div>
                                 </div>
-                            </div>
+                            </template>
 
                             <!-- Empty modules state -->
                             <div x-show="!isIaCDriftLoading && iacDriftStatus && (!iacDriftStatus.modules || iacDriftStatus.modules.length === 0)" class="p-8 text-center bg-slate-950 border border-slate-800 rounded-xl space-y-2">
@@ -8132,8 +8672,20 @@
                                 <p class="text-xs text-slate-400">Fetching audit log history from Firestore subcollection...</p>
                             </div>
 
+                            <!-- History read failed (text only) -->
+                            <template x-if="!isIaCHistoryLoading && iacHistoryError">
+                                <div class="p-4 bg-rose-500/10 border border-rose-500/30 rounded-xl space-y-1">
+                                    <div class="flex items-center gap-2 text-rose-400 font-bold text-xs">
+                                        <span>🛑</span>
+                                        <span>Upgrade history could not be read</span>
+                                        <span class="font-mono" x-show="iacHistoryError.status" x-text="'HTTP ' + iacHistoryError.status"></span>
+                                    </div>
+                                    <p class="text-xs text-slate-300 font-mono break-words" x-text="iacHistoryError.detail"></p>
+                                </div>
+                            </template>
+
                             <!-- History Empty State -->
-                            <div x-show="!isIaCHistoryLoading && (!iacUpgradeHistory || iacUpgradeHistory.length === 0)" class="p-8 text-center bg-slate-950 border border-slate-800 rounded-xl space-y-2">
+                            <div x-show="!isIaCHistoryLoading && !iacHistoryError && (!iacUpgradeHistory || iacUpgradeHistory.length === 0)" class="p-8 text-center bg-slate-950 border border-slate-800 rounded-xl space-y-2">
                                 <div class="text-2xl">📜</div>
                                 <p class="text-xs text-slate-400">No IaC module upgrades have been recorded yet for this workload.</p>
                             </div>
@@ -9880,8 +10432,12 @@
                 iacUpgradeModalTab: 'drift',
                 iacDriftStatus: null,
                 isIaCDriftLoading: false,
+                iacDriftError: null,
+                iacDriftReq: 0,
                 iacUpgradeHistory: [],
                 isIaCHistoryLoading: false,
+                iacHistoryError: null,
+                iacHistoryReq: 0,
                 isUpgradingIaC: false,
                 iacSelectedModules: [],
                 iacUpgradeSuccessData: null,
@@ -11457,45 +12013,75 @@
                     this.loadIaCUpgradeHistory(productId);
                 },
 
+                // A read that threw: `status` is the HTTP status once the server has answered, 0 when it never did.
+                iacReadError(action, target, status, e) {
+                    const why = (e && e.message) || (status ? 'unknown format' : 'network error');
+                    return { action: action, target: target, status: status, code: '', guide: null, body: null,
+                        detail: status ? 'The Control Center answered, but the answer could not be read (' + why + ').'
+                                       : 'No answer from the Control Center (' + why + ').' };
+                },
+
+                // Both loaders: only the newest read writes state, so every await goes into a local and the sequence check
+                // comes before any assignment. A failed read is shown in the dialog, never as "none".
                 async loadIaCDriftStatus(productId) {
                     if (!productId) return;
+                    const req = ++this.iacDriftReq;
                     this.isIaCDriftLoading = true;
+                    this.iacDriftError = null;
                     this.iacDriftStatus = null;
                     this.iacSelectedModules = [];
+                    let status = 0;
                     try {
                         const res = await fetch('/api/workloads/' + encodeURIComponent(productId) + '/iac-drift-status');
+                        if (req !== this.iacDriftReq) return;
+                        status = res.status;
                         if (res.ok) {
                             const data = await res.json();
+                            if (req !== this.iacDriftReq) return;
                             this.iacDriftStatus = data;
                             if (data && data.modules) {
                                 this.iacSelectedModules = data.modules.filter(m => m.drift_detected).map(m => m.name);
                             }
                         } else {
-                            const err = await res.json();
-                            this.showToast(err.detail || 'Failed to inspect IaC drift', 'error');
+                            const err = await this.describeActionError(res, 'Inspect IaC drift', productId);
+                            if (req !== this.iacDriftReq) return;
+                            this.iacDriftError = err;
                         }
                     } catch (e) {
+                        if (req !== this.iacDriftReq) return;
                         console.error('IaC drift fetch error:', e);
-                        this.showToast('Network error inspecting IaC drift', 'error');
+                        this.iacDriftError = this.iacReadError('Inspect IaC drift', productId, status, e);
                     } finally {
-                        this.isIaCDriftLoading = false;
+                        if (req === this.iacDriftReq) this.isIaCDriftLoading = false;
                     }
                 },
 
                 async loadIaCUpgradeHistory(productId) {
                     if (!productId) return;
+                    const req = ++this.iacHistoryReq;
                     this.isIaCHistoryLoading = true;
+                    this.iacHistoryError = null;
                     this.iacUpgradeHistory = [];
+                    let status = 0;
                     try {
                         const res = await fetch('/api/workloads/' + encodeURIComponent(productId) + '/iac-upgrades');
+                        if (req !== this.iacHistoryReq) return;
+                        status = res.status;
                         if (res.ok) {
                             const data = await res.json();
+                            if (req !== this.iacHistoryReq) return;
                             this.iacUpgradeHistory = data.upgrades || [];
+                        } else {
+                            const err = await this.describeActionError(res, 'Read IaC upgrade history', productId);
+                            if (req !== this.iacHistoryReq) return;
+                            this.iacHistoryError = err;
                         }
                     } catch (e) {
+                        if (req !== this.iacHistoryReq) return;
                         console.error('IaC history fetch error:', e);
+                        this.iacHistoryError = this.iacReadError('Read IaC upgrade history', productId, status, e);
                     } finally {
-                        this.isIaCHistoryLoading = false;
+                        if (req === this.iacHistoryReq) this.isIaCHistoryLoading = false;
                     }
                 },
 
@@ -11513,9 +12099,12 @@
                     this.iacSelectedModules = this.iacDriftStatus.modules.filter(m => m.drift_detected).map(m => m.name);
                 },
 
+                // The dialog can be reopened on another workload while an upgrade runs (one at a time): its result then goes
+                // to the toast only, which names the workload, and the dialog's fields and lists are left alone.
                 async submitIaCUpgrade() {
                     const pid = this.selectedWorkloadId;
-                    if (!pid) return;
+                    if (!pid || this.isUpgradingIaC) return;
+                    const shown = () => this.selectedWorkloadId === pid;
                     if (this.iacSelectedModules.length === 0) {
                         this.showToast('Please select at least one module to upgrade', 'error');
                         return;
@@ -11533,24 +12122,26 @@
                         });
                         if (res.ok) {
                             const data = await res.json();
-                            this.iacUpgradeSuccessData = data;
-                            this.showToast('IaC modules upgraded successfully! PR created.', 'success');
-                            await this.loadIaCDriftStatus(pid);
-                            await this.loadIaCUpgradeHistory(pid);
+                            if (shown()) this.iacUpgradeSuccessData = data;
+                            this.showToast(pid + ': IaC modules upgraded successfully! PR created.', 'success');
+                            if (shown()) await this.loadIaCDriftStatus(pid);
+                            if (shown()) await this.loadIaCUpgradeHistory(pid);
                             await this.fetchWorkloads();
-                            if (this.selectedWorkloadId === pid) {
+                            if (shown()) {
                                 await this.loadWorkloadDetails();
                             }
                         } else {
                             const err = await res.json();
-                            this.iacUpgradeError = err.detail || 'Upgrade failed. Rollback executed.';
-                            this.showToast(this.iacUpgradeError, 'error');
-                            await this.loadIaCUpgradeHistory(pid);
+                            const message = err.detail || 'Upgrade failed. Rollback executed.';
+                            if (shown()) this.iacUpgradeError = message;
+                            this.showToast(pid + ': ' + message, 'error');
+                            if (shown()) await this.loadIaCUpgradeHistory(pid);
                         }
                     } catch (e) {
                         console.error('IaC upgrade error:', e);
-                        this.iacUpgradeError = 'Network error executing IaC upgrade.';
-                        this.showToast(this.iacUpgradeError, 'error');
+                        const message = 'Network error executing IaC upgrade.';
+                        if (shown()) this.iacUpgradeError = message;
+                        this.showToast(pid + ': ' + message, 'error');
                     } finally {
                         this.isUpgradingIaC = false;
                     }

@@ -59,7 +59,7 @@ Details → [Creating a workload](user-guide.md#4-creating-a-workload) · [Via G
 - Failed run: the logs stay in **Flight Deck**. Fix the cause, then run it again with **Relaunch with** on the debrief, or **Re-launch Build** on a feature request. Cancelled runs never restart on their own.
 - A failed run can leave partly created cloud resources (a child project, for example); review and clean them up.
 - A run that stops with `ACCESS_POLICY_INCOMPLETE`, `ACCESS_POLICY_REQUIRED` or `ACCESS_COMPLIANCE_CONFLICT` needs an administrator to set who may use the app: on the workload's page, **Who may use this app**, **Edit access** (API: `PATCH /api/workloads/<id>/access`); then run it again with a full relaunch (**Full Swarm Rebuild**: the run stopped before any code was generated). If the change lets more people in, the next run waits for a plan approval. A later change between private records (people added or removed) applies with **Fast-Path Deploy**; a change to or from Public needs **Full Swarm Rebuild**.
-- A run that stops with `COMPLIANCE.PRIVATE_INGRESS_UNSUPPORTED` needs its requirement changed: this release cannot make Cloud Run services internal-only. The message names what asked for it; remove that, then start a full run (with the requirement gone, you can protect the services with IAM only). On a live workload, Fast-Path stays blocked until a full run succeeds without the requirement.
+- A run that stops with `COMPLIANCE.PRIVATE_INGRESS_UNSUPPORTED` needs its requirement changed: this release cannot make Cloud Run services internal-only on request. The message names what asked for it; remove that, then start a full run (with the requirement gone, you can protect the services with IAM only). On a live workload, Fast-Path stays blocked until a full run succeeds without the requirement.
 
 Details → [Following the pipeline](user-guide.md#5-following-the-pipeline) · [If a run fails or stalls](user-guide.md#if-a-run-fails-or-stalls) · [Secrets from other systems](known-limitations.md#secrets-from-other-systems-are-added-by-an-operator)
 
@@ -70,7 +70,7 @@ Details → [Following the pipeline](user-guide.md#5-following-the-pipeline) · 
 - Release card (when human code review is on): it shows the repository and branch it merges. Review the pull request there, then choose **Approve & Resume Pipeline** (it merges and deploys) or **Reject Build**.
 - For example, a plan waits for approval when the workload asks for it, when a platform setting requires it, on an organization-policy conflict or a cost warning, and after someone widened who may use the app.
 - A plan of a Public workload also waits when a Cloud Run service that only Pub/Sub calls would be public (`ACCESS.INTERNAL_SERVICE_PUBLIC`): the card names it under **Reachable from the internet**. Approve only if that service's own code checks the caller's token. The card also lists **Secrets created without a value**, when there are any: approving adds no value.
-- A plan of a **Private: Google sign-in (IAP)** workload waits when it has a Pub/Sub push subscription (`ACCESS.PUSH_UNDELIVERED_IAP`): the card names the plan's push targets under **Messages will not be delivered**, because IAP refuses the push. Approving deploys the app as planned with the push still refused; to receive the messages now, choose **Private: IAM callers only** or ask for a pull subscription in the specification.
+- A plan of a **Private: Google sign-in (IAP)** workload waits when a Pub/Sub push targets a service behind IAP (`ACCESS.PUSH_UNDELIVERED_IAP`, under **Messages will not be delivered**). This happens only when the access mode changed, or was first set, after the plan was made. Approving continues the run, but the build stops before anything is built: relaunch a full build, which gives the push its own internal service.
 - Platform-action card (a Helm uninstall, an Agent Engine deploy or a Discovery Engine datastore create): **Approve Action (single use)** gives a 15-minute approval for exactly that action; pass the approval id shown on the card to the tool.
 - A widening of who may use the app keeps every later run waiting at plan approval until a plan is approved; rejecting or asking for rework does not clear it.
 - Administrators and the workload's Workload Managers can decide most cards; a compliance profile downgrade, a platform-action card and a budget card's **Decommission** are administrators only. Viewers cannot decide.
@@ -79,7 +79,7 @@ Details → [Following the pipeline](user-guide.md#5-following-the-pipeline) · 
 - Require plan approval on every run: Settings, **Parameters**, **Require Plan Approval for Every Run of Every Workload (Architect HITL Gate)**. Human review of release pull requests for new workloads: **Force HITL for All New Workloads (Auto-Merge: OFF)** (on by default; turning it off lets generated code merge and deploy without a human look).
 <!-- /admin-only -->
 
-Details → [Approvals](user-guide.md#approvals) · [Cloud Run services cannot be made internal-only yet](known-limitations.md#cloud-run-services-cannot-be-made-internal-only-yet) · [Plan approval settings](settings-reference.md#require-plan-approval-for-every-run-of-every-workload-architect-hitl-gate)
+Details → [Approvals](user-guide.md#approvals) · [Cloud Run services cannot be made internal-only on request yet](known-limitations.md#cloud-run-services-cannot-be-made-internal-only-on-request-yet) · [Plan approval settings](settings-reference.md#require-plan-approval-for-every-run-of-every-workload-architect-hitl-gate)
 
 ## New workloads start frozen
 
@@ -229,7 +229,7 @@ Details → [Control Center Settings Reference](settings-reference.md) · [Statu
   - The cost estimate before a build is a rough heuristic; keep budgets in place.
   - Regulated compliance profiles are not supported yet; do not use StackVend for regulated data.
   - StackVend creates no Cloud Billing budgets, so the breach policy never fires until you create one (see *Budget breach*).
-  - In a Public workload every Cloud Run service is public; one service cannot be made internal-only yet.
+  - In a Public workload every Cloud Run service is public; one service cannot be made internal-only yet. In a private workload, a service that only Pub/Sub push calls is internal-only.
   - Secrets from other systems (API keys, passwords of other services) are created empty; an operator adds the value in Secret Manager.
   - Running workloads are not repaired automatically (SRE auto-healing is off in this preview).
 - Anything else, or a permission you do not have: ask an administrator.

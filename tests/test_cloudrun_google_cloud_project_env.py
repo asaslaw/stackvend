@@ -120,7 +120,9 @@ PRE_CHANGE_SHA256 = {   # main c0e82eff, before this row
 def test_do_no_harm_the_env_entry_is_the_only_change(module):
     import hashlib
     from google_cloud_project_env_delta import pre_google_cloud_project_env
-    before = pre_google_cloud_project_env(f"infra/modules/{module}/main.tf", _module_text(module))
+    from push_receiver_module_delta import pre_push_receiver   # PUSH-RECEIVER-INTERNAL: stripped first
+    rel = f"infra/modules/{module}/main.tf"
+    before = pre_google_cloud_project_env(rel, pre_push_receiver(rel, _module_text(module)))
     assert hashlib.sha256(before.encode("utf-8")).hexdigest() == PRE_CHANGE_SHA256[module]
 
 

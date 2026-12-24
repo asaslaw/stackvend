@@ -97,7 +97,8 @@ class _Client:
             ans = self.plans.pop(0)
         if isinstance(ans, BaseException):
             raise ans
-        return SimpleNamespace(text=ans if isinstance(ans, str) else json.dumps(ans), candidates=[],
+        return SimpleNamespace(text=ans if isinstance(ans, str) else json.dumps(ans),
+                               candidates=[SimpleNamespace(finish_reason="STOP")],
                                usage_metadata=None)
 
     def kinds(self):
@@ -485,7 +486,7 @@ def test_map_reduce_plan_gets_no_replan_call(architect):
         def should_activate_map_reduce(self, text):
             return True
 
-        def decompose_large_specification(self, text, prod, context=None):
+        def decompose_large_specification(self, text, prod, context=None, trace_id=None):
             return dag
 
     agent.spec_decomposer = _Decomposer()

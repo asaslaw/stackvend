@@ -21,6 +21,7 @@ from . import private_ingress as _private_ingress
 from . import vm_presence as _vm_presence
 from . import access_advisory as _access_advisory
 from gate_errors import GateUnavailableError, PlatformDefectError, PrivateIngressUnsupportedError
+import llm_cutoff   # CUTOFF-TYPED-END (gateway root module)
 import stage_deadline   # STAGE-DEADLINE (gateway root module)
 
 # FD-4F / owner condition 19f: the remote compliance server is the gate. An outage past this budget is
@@ -72,6 +73,27 @@ except ImportError:
 
 # The settings role whose model and cascade the compliance agent uses (COMPLIANCE-FOLLOWS-ARCHITECT-MODEL, owner 11-11).
 COMPLIANCE_MODEL_ROLE = "architect"
+
+
+def _rewriter_cut_off_attempt(model: str, response: Any, config: Any) -> Dict[str, Any]:
+    """CUTOFF-TYPED-END: the record of one cut-off rewrite, with the thinking level this request sent (None when it
+    sent none). The rewriter sends no output bound, so no token limit can raise one."""
+    level = None
+    try:
+        from shared.gemini_model_config import Purpose, thinking_level_for
+        if llm_cutoff.config_has_thinking_level(config):
+            level = "unknown"   # a level was sent: lowering it can help even when its name cannot be read
+            level = thinking_level_for(Purpose.AUXILIARY)
+    except Exception as e:  # noqa: BLE001 - the level is advice: losing it never loses the cut-off itself
+        logger.warning(f"Thinking level unavailable for rewriter model '{model}' ({type(e).__name__})")
+    return llm_cutoff.cut_off_record(model, response, config, thinking_level=level, limit_raises_cap=False)
+
+
+def _rewriter_cut_off_error(attempts: List[Dict[str, Any]], product_id: Optional[str],
+                            trace_id: Optional[str]) -> llm_cutoff.ModelOutputTruncatedError:
+    return llm_cutoff.ModelOutputTruncatedError(
+        site="compliance.rewriter", stage="compliance", settings_role="Other", attempts=attempts,
+        product_id=product_id, trace_id=trace_id)
 
 
 class _PerCallLegacyModel:
@@ -306,10 +328,14 @@ class ComplianceAgentHandler:
         task_dag: List[Dict[str, Any]],
         policy_matrix: Dict[str, Any],
         trace_id: Optional[str] = None,
+        product_id: Optional[str] = None,
     ) -> tuple:
         """
         Invokes the Gemini Safety Rewriter (the architect model's cascade; or the deterministic fallback)
         to rewrite plan_markdown and adjust Task DAG to satisfy organizational policies.
+
+        CUTOFF-TYPED-END: only an answer that finished (STOP) is used. When no model gives a usable rewrite and at
+        least one was cut off at its output limit, raises ModelOutputTruncatedError (stage `compliance`).
         """
         remediated_plan = plan_markdown
         remediated_dag = list(task_dag)
@@ -343,6 +369,8 @@ class ComplianceAgentHandler:
                     # DEFAULT-FALLBACK-CHAIN: an explicit lead model leads even when it is also a fallback model
                     if lead_model:
                         models_to_try = [lead_model] + [m for m in models_to_try if m != lead_model]
+                    attempts: List[Dict[str, Any]] = []
+                    rewritten = False
                     for m_name in models_to_try:
                         try:
                             from shared.gemini_model_config import (Purpose,  # Argon compat 10-14
@@ -364,14 +392,30 @@ class ComplianceAgentHandler:
                                 except Exception as t_err:
                                     logger.debug(f"Failed to record compliance tokens: {t_err}")
 
+                            finish = llm_cutoff.finish_reason_name(response)
+                            if finish == llm_cutoff.FINISH_MAX_TOKENS:
+                                attempts.append(_rewriter_cut_off_attempt(m_name, response, cfg))
+                                logger.warning(f"Gemini rewriter model '{m_name}' answer cut off at its output limit; "
+                                               f"trying the next model.")
+                                continue
+                            if finish != llm_cutoff.FINISH_STOP:
+                                attempts.append({"model": m_name, "outcome": llm_cutoff.OUTCOME_NO_ANSWER,
+                                                 "finish_reason": finish})
+                                continue
                             if response.text and len(response.text.strip()) > 50:
                                 remediated_plan = response.text.strip()
+                                rewritten = True
                                 logger.info(f"Successfully remediated plan markdown with Gemini model '{m_name}'")
                                 break
+                            attempts.append({"model": m_name, "outcome": "REJECTED", "why": "SHORT_TEXT"})
                         except stage_deadline.STOP_ERRORS:
                             raise
                         except Exception as m_err:
+                            attempts.append({"model": m_name, "outcome": "ERROR", "error_type": type(m_err).__name__,
+                                             "transient": False})
                             logger.debug(f"Gemini rewriter model '{m_name}' failed: {m_err}")
+                    if not rewritten and any(a["outcome"] == llm_cutoff.OUTCOME_TRUNCATED for a in attempts):
+                        raise _rewriter_cut_off_error(attempts, product_id, trace_id)
                 elif self.model:
                     lead_model = self.model_name   # RT D3: one read for the call and its token accounting
                     stage_deadline.checkpoint("compliance.rewriter")   # STAGE-DEADLINE
@@ -385,11 +429,18 @@ class ComplianceAgentHandler:
                             record_agent_tokens(self._db, trace_id, "compliance", usage_rec)
                         except Exception as t_err:
                             logger.debug(f"Failed to record compliance tokens: {t_err}")
-                    if response.text and len(response.text.strip()) > 50:
+                    finish = llm_cutoff.finish_reason_name(response)
+                    if finish == llm_cutoff.FINISH_MAX_TOKENS:   # one model; this call sends no config
+                        raise _rewriter_cut_off_error(
+                            [llm_cutoff.cut_off_record(lead_model, response, None, thinking_level=None,
+                                                       limit_raises_cap=False)], product_id, trace_id)
+                    if finish == llm_cutoff.FINISH_STOP and response.text and len(response.text.strip()) > 50:
                         remediated_plan = response.text.strip()
                         logger.info("Successfully remediated plan markdown with Vertex AI GenerativeModel.")
             except stage_deadline.STOP_ERRORS:
                 raise  # STAGE-DEADLINE: a stopped stage is not a deterministic remediation
+            except llm_cutoff.ModelOutputTruncatedError:
+                raise  # CUTOFF-TYPED-END: neither is a cut-off rewrite
             except Exception as e:
                 logger.warning(f"Gemini Safety Rewriter failed ({e}); falling back to deterministic remediation.")
 
@@ -716,7 +767,8 @@ class ComplianceAgentHandler:
         if has_policy_conflicts:
             logger.warning(f"Compliance violations detected for '{product_id}': {policy_conflicts}. Invoking safety remediation...")
             working_plan, working_dag = self.remediate_conflicts(
-                policy_conflicts, working_plan, working_dag, policy_matrix or {}, trace_id=trace_id
+                policy_conflicts, working_plan, working_dag, policy_matrix or {}, trace_id=trace_id,
+                product_id=product_id
             )
 
         # SAT14-REGULATED-NARROW (owner 10-31): a guardrail-only org-policy constraint (`has_constraints`, for example

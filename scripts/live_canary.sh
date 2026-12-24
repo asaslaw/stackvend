@@ -45,8 +45,9 @@
 #                        deliver to the workload's confirmed Cloud Run services (its region only) and their
 #                        push_request_count since the run completed; one `push` line each, the verdict on the RESULT
 #                        line; PUSH_FAILING exits 4, a refused or failed read exits 5
-#   --expect-push        gate runs (implies --push-checks): PUSH_NO_TRAFFIC and PUSH_NOT_CHECKED also exit 4, and
-#                        PUSH_REFUSED_IAP_LIMIT (Pub/Sub refused by IAP, the documented limit) exits 7
+#   --expect-push        gate runs (implies --push-checks): every verdict but PUSH_DELIVERED exits 4, also
+#                        PUSH_REFUSED_IAP_LIMIT (the push targets a service behind IAP), PUSH_NO_TRAFFIC and
+#                        PUSH_NOT_CHECKED
 #   --push-window-min N  the push window: the last N minutes (1-10080) instead of "since the run completed"
 #
 # Exit codes: 0 pass; 1 the pipeline failed; 2 usage; 3 timed out (or never submitted); 4 deployed but /health
@@ -55,9 +56,9 @@
 # the records, the host's vending service or the child project; with --child-checks, the child project's Cloud
 # Logging) or a record value was refused; 6 deployed, health not probed from the command line
 # (HEALTH_NOT_PROBED_PRIVATE_IAP: IAP is in front, check /health in a browser; HEALTH_NOT_PROBED_PRIVATE_IAM: a user
-# login; HEALTH_NOT_PROBED_NO_ACCESS_RECORD: no access record and the service refused an anonymous request);
-# 7 deployed, a documented limitation measured (--expect-push: PUSH_REFUSED_IAP_LIMIT). A push result never lowers a
-# worse exit: 4 > 5 > 7 > 6 > 0.
+# login; HEALTH_NOT_PROBED_NO_ACCESS_RECORD: no access record and the service refused an anonymous request).
+# 7 is reserved (a documented limitation measured); no check returns it today. A push result never lowers a worse
+# exit: 4 > 5 > 6 > 0.
 #
 # Bash 3.2 compatible (macOS /bin/bash). Needs gcloud, curl and python3 (standard library only).
 # ==============================================================================

@@ -70,6 +70,7 @@ def test_non_test_targets_are_kept_exactly():
 
 
 # ============================================================================ A. the architect applies it
+from push_receiver_cases import with_workload  # noqa: E402
 from test_architect_topology_gate import BASE, GOOD, _Client, architect  # noqa: E402,F401  (fixture reused)
 
 
@@ -101,7 +102,7 @@ def test_architect_records_layout_changes_on_the_stage_trace_and_in_the_plan(arc
     the plan markdown, not only in an info log."""
     from unittest.mock import MagicMock as _MM
     h, agent = architect
-    fs = _MM()
+    fs = with_workload(_MM())
     agent.project_id = "p"
     monkeypatch.setattr(agent, "_firestore_client", lambda: fs)
     agent.genai_client = _Client(_plan_with_tests())
@@ -123,7 +124,7 @@ def test_architect_records_layout_changes_on_the_stage_trace_and_in_the_plan(arc
 def test_architect_single_service_plan_has_no_layout_record(architect, monkeypatch):
     from unittest.mock import MagicMock as _MM
     h, agent = architect
-    fs = _MM()
+    fs = with_workload(_MM())
     agent.project_id = "p"
     monkeypatch.setattr(agent, "_firestore_client", lambda: fs)
     plan = _plan_with_tests()

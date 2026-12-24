@@ -170,7 +170,8 @@ def _valid_plan_client(product_id="p"):
             "service_topology": {"services": [{"name": product_id, "kind": "cloudrun"}],
                                  "primary_service": product_id, "edges": [], "resources": []}}
     client = MagicMock()
-    client.models.generate_content.return_value = SimpleNamespace(text=json.dumps(plan), candidates=[],
+    client.models.generate_content.return_value = SimpleNamespace(text=json.dumps(plan),
+                                                                  candidates=[SimpleNamespace(finish_reason="STOP")],
                                                                   usage_metadata=None)
     return client
 
@@ -405,7 +406,7 @@ def _rate_limited_client(succeed_after=None, raw=None, exc=None):
     def generate_content(**kw):
         calls["n"] += 1
         if succeed_after is not None and calls["n"] > succeed_after:
-            return SimpleNamespace(text=raw, candidates=[], usage_metadata=None)
+            return SimpleNamespace(text=raw, candidates=[SimpleNamespace(finish_reason="STOP")], usage_metadata=None)
         raise exc or _RateLimited("429 RESOURCE_EXHAUSTED: quota exceeded")
 
     client = MagicMock()
@@ -655,7 +656,7 @@ def critic(monkeypatch, architect):
     monkeypatch.setattr(rtc, "get_model_cascade_for_agent", lambda *a, **kw: ["fake-critic"])
     client = MagicMock()
     client.models.generate_content.return_value = SimpleNamespace(
-        text=json.dumps(_CRITIQUE), candidates=[],
+        text=json.dumps(_CRITIQUE), candidates=[SimpleNamespace(finish_reason="STOP")],
         usage_metadata=SimpleNamespace(prompt_token_count=1200, candidates_token_count=300, total_token_count=1500))
     c = rtc.RedTeamCritic(genai_client=client, model_name="fake-critic")
     plan = agent._fallback_plan("p-c", "Build a todo API")

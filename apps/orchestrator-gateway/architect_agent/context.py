@@ -78,12 +78,15 @@ class ArchitectContext:
     - current_topology: the workload's last committed service topology (brownfield context; never an authority).
     - remediation_brief: the critic's critical faults + the draft plan, set only for the consensus remediation turn
       (rendered after the operator's guidance, never as operator text).
+    - direct_iap (PUSH-RECEIVER-INTERNAL): the workload's stored access mode is Private (IAP), read once by the outer
+      decompose (architect_agent.access_mode); it selects the contract's push receiver line and the gate's check.
     """
     policy_matrix: Optional[Dict[str, Any]] = None
     human_feedback: Optional[str] = None
     quota_snapshot: Optional[Dict[str, Any]] = None
     current_topology: Optional[Dict[str, Any]] = None
     remediation_brief: Optional[str] = None
+    direct_iap: bool = False
 
     def with_remediation(self, brief: str) -> "ArchitectContext":
         return replace(self, remediation_brief=brief)

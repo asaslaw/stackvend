@@ -353,7 +353,8 @@ def _architect_record(plan_extra):
             "service_topology": {"services": [{"name": "portal", "kind": "cloudrun"}], "primary_service": "portal",
                                  "edges": [], "resources": []}, **plan_extra}
     client = MagicMock()
-    client.models.generate_content.return_value = SimpleNamespace(text=json.dumps(plan), candidates=[],
+    client.models.generate_content.return_value = SimpleNamespace(text=json.dumps(plan),
+                                                                  candidates=[SimpleNamespace(finish_reason="STOP")],
                                                                   usage_metadata=None)
     env = {"ENABLE_DUAL_ARCHITECT_CONSENSUS": "false", "PROJECT_ID": "", "GCP_PROJECT": "", "GOOGLE_CLOUD_PROJECT": "",
            "GEMINI_API_KEY": ""}

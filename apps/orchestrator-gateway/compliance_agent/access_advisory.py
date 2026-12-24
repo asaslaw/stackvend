@@ -7,9 +7,11 @@ The push sends an identity token, but neither Cloud Run nor StackVend checks it;
 per-service fix (close such a service with Cloud Run IAM) is planned for a later release. Until then the compliance
 stage names each such service so the operator sees it on the plan approval card.
 
-In a Private (IAP) app (`PRIVATE_IAP`) IAP fronts every Cloud Run service and refuses the push subscription's sign-in
+In a Private (IAP) app (`PRIVATE_IAP`) IAP fronts the Cloud Run services and refuses the push subscription's sign-in
 (its OIDC token is not an IAP sign-in), so the messages are retried and dropped and the push code never runs
-(PUSH-IAP-LIMIT). Until the separate push receiver ships (FD-281 option A), the stage names every declared push target.
+(PUSH-IAP-LIMIT). A push-only service is the exception (FD-281 option A): the platform renders it internal-only and
+without IAP. The stage names every other declared push target; the architect gate refuses such a plan, so the warning
+appears only when the access mode was changed or set after the plan was made.
 
 Typed facts only (invariant 2), never the specification text (the phrase "internal ingress" is deliberately not
 detected):
@@ -24,10 +26,10 @@ detected):
   `pushes` (each path within the closed push grammar, `shared.service_topology.push_path_ok`).
 
 Public: a Cloud Run service gets one advisory when it is the target of a topology push edge (Pub/Sub push), is not the
-workload's HTTP entrypoint and is not the callee of any `http` edge. Private (IAP): every Cloud Run push target, the
-entrypoint and `http` callees included. Cloud Scheduler and Eventarc targets, and push subscriptions the topology does
-not declare, are not known at this stage, so this release names the plan's push targets only. Both rules share one
-validation (`_push_targets`), so they cannot drift.
+workload's HTTP entrypoint and is not the callee of any `http` edge (`ValidatedTopology.push_receivers`). Private (IAP):
+every other Cloud Run push target, i.e. the entrypoint and `http` callees. Cloud Scheduler and Eventarc targets, and
+push subscriptions the topology does not declare, are not known at this stage, so this release names the plan's push
+targets only. Both rules share one validation (`_push_targets`), so they cannot drift.
 
 It never changes the plan and makes no model call; a non-empty list makes the pre-build gate wait for plan approval
 (workflow_gates.REASON_ACCESS_INTERNAL_SERVICE_PUBLIC, owner 11-10; workflow_gates.REASON_ACCESS_PUSH_UNDELIVERED_IAP,
@@ -114,14 +116,15 @@ def capped(advisories: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], int]
     return list(advisories[:MAX_ADVISORIES]), max(0, len(advisories) - MAX_ADVISORIES)
 
 
-def _push_targets(topology: Any) -> Tuple[Optional[str], FrozenSet[str], List[Tuple[str, str, str]]]:
-    """The one validation both rules share (so they cannot drift): (the HTTP entrypoint, the `http` callees, every push
-    edge as (service, topic, path) in the topology's order). None (a record without a topology) gives no push edge.
+def _push_targets(topology: Any) -> Tuple[List[Tuple[str, str, str]], FrozenSet[str]]:
+    """The one validation both rules share (so they cannot drift): (every push edge as (service, topic, path) in the
+    topology's order, the push-only services `ValidatedTopology.push_receivers()`: neither the HTTP entrypoint nor an
+    `http` callee). None (a record without a topology) gives no push edge.
     Facts that contradict the topology's own invariants raise `AccessAdvisoryError`: an unknown service, a push target
     that is not Cloud Run, a push without a topic, a path outside the closed push grammar
     (`shared.service_topology.push_path_ok`)."""
     if topology is None:
-        return None, frozenset(), []
+        return [], frozenset()
     from shared.service_topology import push_path_ok   # the closed push grammar (one definition, the validator's)
 
     try:
@@ -133,13 +136,10 @@ def _push_targets(topology: Any) -> Tuple[Optional[str], FrozenSet[str], List[Tu
         raise AccessAdvisoryError(f"the service topology is not a validated topology: {e}") from None
     if entrypoint is not None and entrypoint not in names:
         raise AccessAdvisoryError(f"http_entrypoint {entrypoint!r} is not a service of the topology {list(names)}")
-    http_callees = set()
     for e in edges:
         callee, protocol = getattr(e, "callee", None), getattr(e, "protocol", None)
         if not isinstance(callee, str) or callee not in names or not isinstance(protocol, str):
             raise AccessAdvisoryError(f"edge {e!r} names no service of the topology {list(names)}")
-        if protocol == "http":
-            http_callees.add(callee)
     targets: List[Tuple[str, str, str]] = []
     for p in pushes:
         service, topic, path = getattr(p, "service", None), getattr(p, "topic", None), getattr(p, "path", None)
@@ -153,7 +153,7 @@ def _push_targets(topology: Any) -> Tuple[Optional[str], FrozenSet[str], List[Tu
         if not push_path_ok(path):
             raise AccessAdvisoryError(f"push edge {p!r} has a path outside the push grammar")
         targets.append((service, topic, path))
-    return entrypoint, frozenset(http_callees), targets
+    return targets, frozenset(topology.push_receivers())   # derived only from the facts checked above
 
 
 def _grouped(targets: List[Tuple[str, str, str]], *, code: str, access_mode: str,
@@ -175,15 +175,17 @@ def internal_service_advisories(topology: Any) -> List[Dict[str, Any]]:
     """One advisory per Cloud Run push target that is neither the HTTP entrypoint nor an `http` callee, in the order of
     the topology's push edges. `topology` is a `shared.service_topology.ValidatedTopology`; None (a record without a
     topology) gives none. Facts that contradict the topology's own invariants raise `AccessAdvisoryError`."""
-    entrypoint, http_callees, targets = _push_targets(topology)
-    kept = [t for t in targets if t[0] != entrypoint and t[0] not in http_callees]
+    targets, receivers = _push_targets(topology)
+    kept = [t for t in targets if t[0] in receivers]
     return _grouped(kept, code=CODE, access_mode=PUBLIC_APP, message_of=message)
 
 
 def push_undelivered_iap_advisories(topology: Any) -> List[Dict[str, Any]]:
-    """FD-281 step 1: one `ACCESS.PUSH_UNDELIVERED_IAP` advisory per Cloud Run target of a declared push edge, in the
-    order of the topology's push edges. The entrypoint and `http` callees are NOT skipped: IAP fronts every Cloud Run
-    service of a Private (IAP) workload, so every push target is refused. None (no topology) gives none; malformed facts
-    raise `AccessAdvisoryError` (the same validation as the Public rule)."""
-    _entrypoint, _http_callees, targets = _push_targets(topology)
-    return _grouped(targets, code=CODE_PUSH_IAP, access_mode=PRIVATE_IAP, message_of=push_iap_message)
+    """FD-281 step 1: one `ACCESS.PUSH_UNDELIVERED_IAP` advisory per Cloud Run target of a declared push edge that IAP
+    fronts (the entrypoint or an `http` callee), in the order of the topology's push edges. A push-only service is
+    skipped (option A, PUSH-RECEIVER-INTERNAL): it is rendered as an internal receiver without IAP, or the developer
+    stops the build, so its push is never silently refused. None (no topology) gives none; malformed facts raise
+    `AccessAdvisoryError` (the same validation as the Public rule)."""
+    targets, receivers = _push_targets(topology)
+    kept = [t for t in targets if t[0] not in receivers]
+    return _grouped(kept, code=CODE_PUSH_IAP, access_mode=PRIVATE_IAP, message_of=push_iap_message)

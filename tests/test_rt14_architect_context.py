@@ -82,7 +82,8 @@ class _Recorder:
         self.prompts.append(contents)
         if self.answer is None:
             raise ValueError("400 INVALID_ARGUMENT: stop")
-        return SimpleNamespace(text=json.dumps(self.answer), candidates=[], usage_metadata=None)
+        return SimpleNamespace(text=json.dumps(self.answer), candidates=[SimpleNamespace(finish_reason="STOP")],
+                               usage_metadata=None)
 
 
 class _DB:
@@ -217,7 +218,7 @@ def test_decompose_hands_the_same_context_to_either_path(architect):
     seen = {}
     reduced = ArchitecturePlanDAG(**BASE)
 
-    def mr(text, prod, context=None):
+    def mr(text, prod, context=None, trace_id=None):
         seen["map_reduce"] = context
         return reduced
     agent.spec_decomposer = SimpleNamespace(should_activate_map_reduce=lambda text: True,
@@ -331,7 +332,7 @@ def test_rt_f3_large_spec_whose_map_reduce_failed_is_remediated_from_its_single_
 def test_rt_f3_decompose_records_the_path_that_produced_the_plan(architect):
     h, agent, _ = architect
 
-    def boom(text, prod, context=None):
+    def boom(text, prod, context=None, trace_id=None):
         raise RuntimeError("map step failed")
     agent.spec_decomposer = SimpleNamespace(should_activate_map_reduce=lambda text: True,
                                             decompose_large_specification=boom)
@@ -339,7 +340,7 @@ def test_rt_f3_decompose_records_the_path_that_produced_the_plan(architect):
     agent.decompose(spec_text="Build a shop", product_id="shop", trace_id="t-f3a", topology_gate=False)
     assert agent.last_decomposition_path == "single_turn"
     agent.spec_decomposer = SimpleNamespace(should_activate_map_reduce=lambda text: True,
-                                            decompose_large_specification=lambda t, p, context=None:
+                                            decompose_large_specification=lambda t, p, context=None, trace_id=None:
                                             ArchitecturePlanDAG(**BASE))
     agent.decompose(spec_text="Build a shop", product_id="shop", trace_id="t-f3b", topology_gate=False)
     assert agent.last_decomposition_path == "map_reduce"

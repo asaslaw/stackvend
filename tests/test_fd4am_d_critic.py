@@ -158,7 +158,8 @@ def _client(response=None, error=None):
 
 
 def test_critic_request_has_no_workflows_entry_and_no_invented_example(no_settings):
-    client = _client(SimpleNamespace(text=json.dumps(_CRITIQUE), candidates=[], usage_metadata=None))
+    client = _client(SimpleNamespace(text=json.dumps(_CRITIQUE), candidates=[SimpleNamespace(finish_reason="STOP")],
+                                     usage_metadata=None))
     out = rtc.RedTeamCritic(genai_client=client, model_name="fake-critic").audit_plan(plan=_plan(), spec_text="x")
     kwargs = client.models.generate_content.call_args.kwargs
     catalog = json.loads(kwargs["contents"].split("### CANONICAL GOLDEN MODULES CATALOG (ALLOWED PLATFORM MODULES):\n")[1]
@@ -199,7 +200,7 @@ def test_fallback_after_an_llm_error_says_not_checked(no_settings):
 
 
 def test_fallback_after_an_unparseable_llm_answer_says_not_checked(no_settings):
-    client = _client(SimpleNamespace(text="not json", candidates=[], usage_metadata=None))
+    client = _client(SimpleNamespace(text="not json", candidates=[SimpleNamespace(finish_reason="STOP")], usage_metadata=None))
     out = rtc.RedTeamCritic(genai_client=client, model_name="fake-critic").audit_plan(plan=_plan(), spec_text="x")
     _assert_honest_fallback(out)
 

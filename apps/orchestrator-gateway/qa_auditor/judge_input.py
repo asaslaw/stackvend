@@ -389,14 +389,28 @@ def _python_runtime_fact(version: str) -> str:
             f"file as a missed directive.")
 
 
-def _direct_iap_fact() -> str:
+def _direct_iap_fact(push_receivers: Sequence[str] = ()) -> str:
+    """`push_receivers` (PUSH-RECEIVER-INTERNAL): the services rendered as internal push receivers, the exception to
+    this fact; () = byte-identical."""
+    exception = ("" if not push_receivers else
+                 f" The exception: {', '.join(f'`{s}`' for s in push_receivers)} (see the push receiver facts): no IAP "
+                 "sits in front, so the code there must not read or verify an IAP header.")
     return ("Application authentication: this workload's Cloud Run services are served behind Direct IAP (access mode "
             "PRIVATE_IAP). The platform's rule for their code verifies the signed `X-Goog-IAP-JWT-Assertion` header "
             "with IAP's public keys, takes the identity only from the verified claims and forbids any bypass or "
             "mock-auth mode; it overrides other auth detail in the plan. A plan task or acceptance criterion that asks "
             "to read `X-Goog-Authenticated-User-Email` as the identity, or for a mock-auth or bypass flag, is met by "
             "that verification: do not report the email header or the flag as a missed directive, and do not report "
-            "the packages the rule requires (`google-auth`, `requests`, `cryptography`) as unmandated features.")
+            "the packages the rule requires (`google-auth`, `requests`, `cryptography`) as unmandated features." + exception)
+
+
+def _push_receiver_facts(push_receivers: Sequence[str]) -> List[str]:
+    """PUSH-RECEIVER-INTERNAL (FD-281 option A): one line per service the platform rendered as an internal push receiver
+    in this build (the developer's typed record, mapped to the committed topology's names). It states a fact about that
+    one service; it handles no facet, so it can never turn a finding about another service into an advisory."""
+    return [f"- Per-service access of `{s}` (this service only): internal ingress, IAM-only, invocable only by the "
+            f"workload's own push account; no IAP by design. Pub/Sub push delivers its messages with an identity token "
+            f"that Cloud Run IAM checks before the request reaches the code." for s in push_receivers]
 
 
 # APP-ADMIN-IAP-CONTRACT (owner 11-16): the env the platform sets on a Direct IAP Cloud Run workload's services
@@ -481,7 +495,7 @@ def platform_facts_text(vcs_provider: Optional[str], iac_mode: str, task_dag: Op
                         python_runtime_pin: Optional[str] = None, direct_iap_cloud_run: bool = False,
                         platform_handled: Optional[Mapping[str, Any]] = None,
                         test_layout_services: Any = None, app_admin_count: Optional[int] = None,
-                        topology: Optional[Any] = None) -> str:
+                        topology: Optional[Any] = None, push_receivers: Sequence[str] = ()) -> str:
     """The adherence judge's PLATFORM FACTS content (trusted: built only from the platform's typed records).
     `python_runtime_pin` (QA-JUDGE-FILE-MAPPING): the platform's pinned Python version, given by the caller only when
     the committed tree holds a platform-pinned `.python-version` (developer_agent.runtime_pin); None = no such line
@@ -496,7 +510,9 @@ def platform_facts_text(vcs_provider: Optional[str], iac_mode: str, task_dag: Op
     `app_admin_emails` default; with `direct_iap_cloud_run` True and a non-negative int, the app administrator line
     (`_app_admin_fact`) follows the Direct IAP line; None or anything else = no such line (byte-identical).
     `topology`: validated topology record from the commit (`infra/workload/topology.json`); adds one env value-form
-    fact line per bound key; None = no lines (byte-identical)."""
+    fact line per bound key; None = no lines (byte-identical).
+    `push_receivers` (PUSH-RECEIVER-INTERNAL): the validated names of the services this build rendered as internal push
+    receivers; one line each, and the Direct IAP line names them as its exception; () = byte-identical."""
     lines = [f"- {_ci_fact(vcs_provider)}", f"- {_iac_fact(iac_mode)}"]
     layout = layout_services(test_layout_services)
     if layout:
@@ -504,9 +520,10 @@ def platform_facts_text(vcs_provider: Optional[str], iac_mode: str, task_dag: Op
     if python_runtime_pin is not None:
         lines.append(f"- {_python_runtime_fact(python_runtime_pin)}")
     if direct_iap_cloud_run is True:
-        lines.append(f"- {_direct_iap_fact()}")
+        lines.append(f"- {_direct_iap_fact(push_receivers)}")
         if is_app_admin_count(app_admin_count):
             lines.append(f"- {_app_admin_fact(app_admin_count)}")
+    lines += _push_receiver_facts(push_receivers)
     if platform_handled:
         lines += _platform_handled_lines(platform_handled)
     lines += _env_value_facts(topology, iac_mode)

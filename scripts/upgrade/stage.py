@@ -22,18 +22,21 @@ exit status of FAIL_CODES[<CODE>]; every command that writes a result writes JSO
               as a digest reference (a tag is resolved through Artifact Registry, M-3) or `unavailable`
   check       --project P --region R --deployed FILE --out FILE
               every deployed service runs a Ready revision with the deployed digest; every job carries the deployed
-              image (+ the QA contract label); tf-applier == mcp-terraform-server, stage-runner == the
-              orchestrator gateway                                                     -> CHECK_FAILED <component>
+              image (+ the QA contract label); on every run tf-applier == mcp-terraform-server and stage-runner ==
+              the orchestrator gateway (read live when a member was not changed)       -> CHECK_FAILED <component>
   ready       --project P --region R          mcp-terraform-server GET /validate/ready with an ID token: READY, or
               NOT_CHECKED when the build identity may not call it (it has no run.invoker by design), else CHECK_FAILED.
               The server's ingress is read first (Run Admin API v2, typed `ingress`): an internal-only value is
               NOT_CHECKED INGRESS_INTERNAL with no HTTP probe (Cloud Build is never an internal source); an unknown
               value is API_FAILED. After a NOT_CHECKED, the Control Center checks /validate/ready with its own
               identity when Settings ▸ Upgrades shows the finished upgrade
-  rollback-plan --project P --region R --previous FILE --out FILE
+  rollback-plan --project P --region R --previous FILE --out FILE NAME:KIND...
               the targets to roll back to, re-validated against Cloud Run / Artifact Registry (never trusted from the
-              progress record alone): service -> the recorded revision must belong to that service and its digest
-              comes from Cloud Run; job -> a digest reference in the platform repository castor-docker-repo that exists.
+              progress record alone). NAME:KIND is the platform's own component list: an entry recorded with another
+              kind is not rolled back, an entry that names no component is only counted (unknown_entries). service ->
+              the recorded revision must belong to that service and its digest comes from Cloud Run; job -> a digest
+              reference in the platform repository castor-docker-repo that exists. A service and the job that runs
+              its image go back only when they end on one image, else the targeted members stay where they are.
               Others: ROLLBACK_UNAVAILABLE <component>.
   previous    --project P --request-id ID --out FILE    the `previous` snapshot from platform_upgrades_progress/{id}
   failure     --code CODE --out FILE (--message TEXT | --builds NAME... --failed NAME...)
@@ -53,6 +56,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -93,7 +97,15 @@ GATEWAY = "orchestrator-gateway-service"
 STAGE_RUNNER = "stage-runner"   # STAGE-JOB-RUNNER: runs the gateway's image
 QA_JOB = "qa-sandbox-test-runner"
 QA_LABEL_KEY, QA_LABEL_VALUE = "stackvend-qa-job-contract", "1"   # parity: scripts/common/components.sh
+# (job, service): the job runs its service's image (parity: scripts/common/components.sh SV_*_FOLLOWS; deploy.sh updates
+# the job right after its service). A rollback never leaves a pair on two images, and every check compares both pairs.
+PAIRS: Tuple[Tuple[str, str], ...] = ((TF_APPLIER, TERRAFORM_SERVER), (STAGE_RUNNER, GATEWAY))
+HELD_HINT = "to go back, run scripts/upgrade.sh <previous tag> from a terminal"
 HTTP_TIMEOUT = 30
+LIVE_READ_RETRY_WAIT_S = 2
+RECORD_TEXT_MAX = 300   # text copied from a progress record into a reason
+# one path component of an image name (OCI distribution spec, "name"): never empty, `.`, `..`, or a URL delimiter
+_IMAGE_PATH_COMPONENT = re.compile(r"[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*")
 METADATA = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default"
 _HEX = frozenset("0123456789abcdef")
 
@@ -242,13 +254,18 @@ def registry_host(region: str) -> str:
     return f"{region}-docker.pkg.dev"
 
 
+def valid_image_path(parts: List[str]) -> bool:
+    """Every segment is a valid image path component, so the path cannot change the request URL it is put into."""
+    return bool(parts) and all(_IMAGE_PATH_COMPONENT.fullmatch(p) for p in parts)
+
+
 def in_project_registry(image: str, project: str, region: str) -> bool:
     """`<region>-docker.pkg.dev/<project>/castor-docker-repo/<name>@sha256:<digest>`: the platform repository only
     (exact path structure; plan RT 11-02 code review M-D), never another repository of the project."""
     repository, _, _ = image.rpartition("@sha256:")
     parts = repository.split("/")
     return len(parts) >= 4 and parts[0] == registry_host(region) and parts[1] == project \
-        and parts[2] == AR_REPOSITORY and all(parts[3:])
+        and parts[2] == AR_REPOSITORY and valid_image_path(parts[3:])
 
 
 _MANIFEST_ACCEPT = ", ".join([
@@ -479,12 +496,50 @@ def check(http: Http, project: str, region: str, deployed: Dict[str, Any]) -> Di
             if ok and name == QA_JOB and job_labels(job).get(QA_LABEL_KEY) != QA_LABEL_VALUE:
                 ok, reason = False, f"the QA job has no {QA_LABEL_KEY}={QA_LABEL_VALUE} label"
             results[name] = {"ok": ok, "image": image, "reason": reason}
-    for job, service in ((TF_APPLIER, TERRAFORM_SERVER), (STAGE_RUNNER, GATEWAY)):
-        if job in deployed and service in deployed:
-            if not _same_digest(deployed[job].get("image"), deployed[service].get("image")):
-                results[job] = {"ok": False, "image": deployed[job].get("image"),
-                                "reason": f"{job} does not run the {service} image"}
+    _pair_results(http, project, region, deployed, results)
     return results
+
+
+def _retry_read_once(http: Http) -> Http:
+    """`http` for reads: one more try, after a short wait, when the first gave HTTP 5xx or no HTTP answer (a timeout or a
+    connection error, API_FAILED). Never on 4xx. The second result stands: an error stays the same typed error."""
+    def call(method: str, url: str, body: Optional[bytes] = None, headers: Optional[Dict[str, str]] = None
+             ) -> Tuple[int, Any, Dict[str, str]]:
+        try:
+            answer = http(method, url, body, headers)
+            if answer[0] < 500:
+                return answer
+        except StageError as e:
+            if e.code != "API_FAILED":
+                raise
+        time.sleep(LIVE_READ_RETRY_WAIT_S)
+        return http(method, url, body, headers)
+    return call
+
+
+def _live_image(http: Http, project: str, region: str, name: str, kind: str) -> Optional[str]:
+    """What `name` runs now (typed Cloud Run reads, each retried once): a job's container image; a service's newest
+    Ready revision's digest. None when it does not exist or names no image (never guessed); a refused read raises
+    API_FAILED."""
+    http = _retry_read_once(http)
+    if kind == "job":
+        image = job_image(get_job(http, project, region, name) or {})
+        return image if isinstance(image, str) else None
+    latest = _dig(get_service(http, project, region, name), "status", "latestReadyRevisionName")
+    rev = get_revision(http, project, region, latest) if isinstance(latest, str) and latest else None
+    digest = _dig(rev, "status", "imageDigest")
+    return digest if isinstance(digest, str) else None
+
+
+def _pair_results(http: Http, project: str, region: str, deployed: Dict[str, Any], results: Dict[str, Any]) -> None:
+    """Compare both pairs on every check; a member that is not in `deployed` is read live (an update can leave a pair
+    split without touching both). Only a mismatch writes an entry, on the job; a consistent pair adds nothing."""
+    for job, service in PAIRS:
+        job_img = deployed[job].get("image") if job in deployed else _live_image(http, project, region, job, "job")
+        svc_img = (deployed[service].get("image") if service in deployed
+                   else _live_image(http, project, region, service, "service"))
+        if not _same_digest(job_img, svc_img):
+            results[job] = {"ok": False, "image": job_img, "reason": f"{job} does not run the {service} image"}
 
 
 def _same_digest(a: Any, b: Any) -> bool:
@@ -528,39 +583,100 @@ def terraform_ready(http_id: Callable[[str], Tuple[int, Any]], service_url: str,
     return {"state": "CHECK_FAILED", "reason": f"/validate/ready never answered ready ({last})"}
 
 
-def rollback_plan(http: Http, project: str, region: str, previous: Dict[str, Any]) -> Dict[str, Any]:
+def _split_pair_reasons(http: Http, project: str, region: str, targets: Dict[str, Any], job: str,
+                        service: str) -> Dict[str, str]:
+    """{targeted member: why} when rolling back `job` / `service` as planned would leave them on two images; {} when
+    they end on one image. Two targets: compared with each other, no read. One target: compared with what its partner
+    runs now (a tag, or a partner that does not exist, is not equal)."""
+    j, s = targets.get(job), targets.get(service)
+    if j is None and s is None:
+        return {}
+    if j is not None and s is not None:
+        typed = j.get("kind") == "job" and s.get("kind") == "service" and bool(s.get("revision"))
+        if typed and _same_digest(j.get("image"), s.get("image")):
+            return {}
+        return {job: f"its rollback image is not {service}'s", service: f"its rollback image is not {job}'s"}
+    name, partner, partner_kind = (service, job, "job") if j is None else (job, service, "service")
+    if _same_digest(targets[name].get("image"), _live_image(http, project, region, partner, partner_kind)):
+        return {}
+    return {name: f"{partner} has no valid rollback target and runs another image"}
+
+
+def _hold_split_pairs(http: Http, project: str, region: str, targets: Dict[str, Any],
+                      unavailable: Dict[str, str]) -> None:
+    """Never roll back half a pair: a targeted member whose pair would end on two images moves to `unavailable`
+    (ROLLBACK_UNAVAILABLE, before any update). Only removes targets. The reasons are fixed text."""
+    for job, service in PAIRS:
+        for name, why in _split_pair_reasons(http, project, region, targets, job, service).items():
+            del targets[name]
+            unavailable[name] = f"not rolled back: {why}, and the two run one image; {HELD_HINT}"
+
+
+def _recorded_reason(entry: Any) -> str:
+    """Why the snapshot recorded no target for a component (record text: capped; rollback.sh prints it as JSON)."""
+    reason = entry.get("reason") if isinstance(entry, dict) else None
+    return reason[:RECORD_TEXT_MAX] if isinstance(reason, str) and reason else "no rollback target was recorded"
+
+
+def _digest_in_registry(http: Http, image: str, component: str) -> bool:
+    """Whether the registry holds `component`'s recorded digest reference: True (it answers that digest) or False (404).
+    Any other answer, or none, is not an absence -> API_FAILED."""
+    repository, _, digest = image.partition("@")
+    host, _, path = repository.partition("/")
+    status, _, headers = http("HEAD", f"https://{host}/v2/{path}/manifests/{digest}", None,
+                              {"Accept": _MANIFEST_ACCEPT})
+    if status == 404:
+        return False
+    if status != 200 or headers.get("docker-content-digest") != digest:
+        raise StageError("API_FAILED", f"could not read the recorded image from Artifact Registry (HTTP {status})",
+                         component)
+    return True
+
+
+def rollback_plan(http: Http, project: str, region: str, previous: Dict[str, Any],
+                  components: List[Tuple[str, str]]) -> Dict[str, Any]:
     """Re-validate every rollback target against Cloud Run / Artifact Registry. The snapshot lives in the default
     Firestore database (writable by every agent identity), so it only NAMES a target; the image comes from Cloud Run
-    (services) or must be an existing digest in this project's registry (jobs)."""
-    targets, unavailable = {}, {}
+    (services) or must be an existing digest in this project's registry (jobs). `components` is the platform's own
+    (name, kind) list: it alone decides which names exist and how a target is checked, never the recorded kind."""
+    kinds = dict(components)
+    targets: Dict[str, Any] = {}
+    unavailable: Dict[str, str] = {}
+    unknown = 0
     for name, p in sorted(previous.items()):
-        if not isinstance(p, dict) or not p.get("available"):
-            unavailable[name] = (p or {}).get("reason") or "no rollback target was recorded"
+        kind = kinds.get(name)
+        if kind is None:   # not a platform component: never planned and never printed, only counted
+            unknown += 1
             continue
-        if p.get("kind") == "service":
+        if not isinstance(p, dict) or not p.get("available"):
+            unavailable[name] = _recorded_reason(p)
+            continue
+        if p.get("kind") != kind:
+            unavailable[name] = f"the recorded entry is not a {kind}"
+            continue
+        if kind == "service":
             revision = p.get("revision")
             rev = get_revision(http, project, region, revision) if isinstance(revision, str) and revision else None
             owner = _dig(rev, "metadata", "labels", "serving.knative.dev/service")
             digest = _dig(rev, "status", "imageDigest")
-            if rev is None or owner != name or not is_digest_ref(digest):
-                unavailable[name] = f"revision {revision!r} of {name} no longer exists or names no image"
+            # the answer must be the revision that was asked for (the recorded name is part of the URL)
+            if (rev is None or _dig(rev, "metadata", "name") != revision or owner != name
+                    or not is_digest_ref(digest)):
+                shown = repr(revision)[:RECORD_TEXT_MAX]
+                unavailable[name] = f"revision {shown} of {name} no longer exists or names no image"
                 continue
             targets[name] = {"kind": "service", "image": digest, "revision": revision}
-        elif p.get("kind") == "job":
+        else:
             image = p.get("image")
             if not is_digest_ref(image) or not in_project_registry(image, project, region):
                 unavailable[name] = f"the recorded image is not a digest in {AR_REPOSITORY} of this project"
                 continue
-            try:
-                if resolve_digest(http, image) != image:
-                    raise StageError("DIGEST_UNKNOWN", "digest mismatch")
-            except StageError:
-                unavailable[name] = f"{image} no longer exists in Artifact Registry"
+            if not _digest_in_registry(http, image, name):
+                unavailable[name] = f"{image[:RECORD_TEXT_MAX]} no longer exists in Artifact Registry"
                 continue
             targets[name] = {"kind": "job", "image": image}
-        else:
-            unavailable[name] = "unknown component kind"
-    return {"targets": targets, "unavailable": unavailable}
+    _hold_split_pairs(http, project, region, targets, unavailable)
+    return {"targets": targets, "unavailable": unavailable, "unknown_entries": unknown}
 
 
 # ------------------------------------------------------------------------------------------------ CLI
@@ -713,6 +829,7 @@ def main(argv: Optional[List[str]] = None, http_factory: Optional[Callable[[str]
     s = sub.add_parser("rollback-plan")
     for f in ("--project", "--region", "--previous", "--out"):
         s.add_argument(f, required=True)
+    s.add_argument("components", nargs="+")
     s = sub.add_parser("previous")
     for f in ("--project", "--request-id", "--out"):
         s.add_argument(f, required=True)
@@ -799,7 +916,8 @@ def main(argv: Optional[List[str]] = None, http_factory: Optional[Callable[[str]
                 previous = json.load(fh)
             if not isinstance(previous, dict):
                 raise StageError("ROLLBACK_UNAVAILABLE", "the previous snapshot is not an object")
-            _write(a.out, rollback_plan(http_factory(a.project), a.project, a.region, previous))
+            _write(a.out, rollback_plan(http_factory(a.project), a.project, a.region, previous,
+                                        parse_components(a.components)))
             return 0
         if a.cmd == "previous":
             if not (len(a.request_id) == 32 and set(a.request_id) <= _HEX):

@@ -864,7 +864,8 @@ def _architect_allocate(db, monkeypatch):
                                                         "primary_service": "order-processor", "edges": [],
                                                         "resources": []}}
     client = MagicMock()
-    client.models.generate_content.return_value = SimpleNamespace(text=_json.dumps(dag))
+    client.models.generate_content.return_value = SimpleNamespace(
+        text=_json.dumps(dag), candidates=[SimpleNamespace(finish_reason="STOP")])
     agent.genai_client = client
     agent.db = db
     rec = ipam_mod.CidrAllocationRecord(cidr_block="10.100.0.16/28", sanitized_id="10_100_0_16_28",

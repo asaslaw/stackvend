@@ -435,7 +435,8 @@ def _developer(enable_direct_iap):
     dev.genai_client = MagicMock()
     dev.fetch_existing_repo_files = lambda product_id: {}
     dev._plan_qa_repair = lambda *a, **k: None
-    access = SimpleNamespace(allow_unauthenticated=not enable_direct_iap, enable_direct_iap=enable_direct_iap,
+    access = SimpleNamespace(mode="PRIVATE_IAP" if enable_direct_iap else "PUBLIC_APP",
+                             allow_unauthenticated=not enable_direct_iap, enable_direct_iap=enable_direct_iap,
                              invoker_members=("user:op@example.com",),
                              # APP-ADMIN-DEFAULT: the verified submitter is the one exact user invoker
                              effective_app_admin_emails=("op@example.com",), app_admin_source="submitter")

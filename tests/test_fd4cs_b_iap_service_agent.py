@@ -68,8 +68,10 @@ def test_negative_without_the_addition_the_file_is_the_pre_fd4cs_b_module():
     from push_private_module_delta import pre_push_private   # PUSH-TO-PRIVATE (appended later): stripped first
     from iap_known_member_render import pre_iap_known_member   # IAP-GATE-KNOWN-MEMBER (appended later): stripped first
     from google_cloud_project_env_delta import pre_google_cloud_project_env   # CLOUDRUN-GOOGLE-CLOUD-PROJECT-ENV
+    from push_receiver_module_delta import pre_push_receiver   # PUSH-RECEIVER-INTERNAL: stripped first
     rel = "infra/modules/compute-cloudrun/main.tf"
-    text = pre_push_private(rel, pre_iap_known_member(rel, pre_google_cloud_project_env(rel, _text())))
+    text = pre_push_receiver(rel, _text())
+    text = pre_push_private(rel, pre_iap_known_member(rel, pre_google_cloud_project_env(rel, text)))
     assert text.count(ADDED_BLOCK) == 1 and text.count(ADDED_DEPENDS_ON) == 1
     before = text.replace(ADDED_BLOCK, "").replace(ADDED_DEPENDS_ON, "")
     from visible_rename_render import pre_visible_rename   # visible-rename-3: the header comment only

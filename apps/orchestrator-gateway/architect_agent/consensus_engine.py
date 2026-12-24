@@ -24,6 +24,7 @@ except ImportError:
         DualArchitectConsensusTelemetry,
     )
 
+import llm_cutoff   # CUTOFF-TYPED-END (gateway root module)
 import stage_deadline   # STAGE-DEADLINE (gateway root module)
 
 from .red_team_critic import RedTeamCritic
@@ -87,7 +88,8 @@ class DualArchitectConsensusEngine:
         if hasattr(architect_agent, "genai_client"):
             self.critic.genai_client = architect_agent.genai_client
 
-        # 2. Red-Team Critic Audit
+        # 2. Red-Team Critic Audit (an audit cut off on every model raises out of here: never a verdict)
+        self.critic.audit_records = []   # this consensus only: the first audit, then the re-audit if any
         t0 = time.time()
         critique: ArchitecturalCritique = self.critic.audit_plan(
             plan=plan,
@@ -228,8 +230,10 @@ class DualArchitectConsensusEngine:
             )
             return patched_plan, telemetry
 
-        except stage_deadline.STOP_ERRORS:
-            raise  # RT14-24: a stopped stage is not a failed remediation turn (never CRITIQUE_FAILED + the draft)
+        except (*stage_deadline.STOP_ERRORS, llm_cutoff.ModelOutputTruncatedError):
+            # RT14-24: a stopped stage is not a failed remediation turn (never CRITIQUE_FAILED + the draft).
+            # CUTOFF-TYPED-END: neither is a re-audit cut off on every model (`details.site` names the call).
+            raise
         except Exception as e:
             # Fault-tolerant circuit breaker
             logger.critical(f"ARCHITECT_REMEDIATION_FAILED for '{product_id}': {e}. Preserving draft plan.")
@@ -351,6 +355,7 @@ class DualArchitectConsensusEngine:
             remediation_brief=patch_brief,          # the critique, after the operator's guidance
             bypass_consensus=True,  # Crucial: Prevent infinite recursion!
             topology_gate=False,
+            **({"direct_iap": True} if ctx.direct_iap else {}),   # PUSH-RECEIVER-INTERNAL: the mode the outer call read
         )
 
         patched_plan = getattr(patched_result, "architecture_plan", patched_result)

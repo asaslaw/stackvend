@@ -9,7 +9,7 @@ Two kinds of platform handling, each tied to a facet:
 - LIMITATION: the platform does NOT meet it, and the workload cannot either: a documented platform limitation. Live
   case ex02-c1 (11-10): a Public app; the judge demanded that one Cloud Run service be callable only by the workload's
   service account. In a Public app every Cloud Run service is public; per-service access is not available yet (known
-  limitation "Cloud Run services cannot be made internal-only yet"; per-service access is planned). Facet
+  limitation "Cloud Run services cannot be made internal-only on request yet"; per-service access is planned). Facet
   PER_SERVICE_ACCESS. It applies only to a public workload whose commit deploys Cloud Run services; in a private mode
   the same finding is a real defect and still blocks.
 - IMAGE-BUILD-PLATFORM-FACT (live ex01-g13, 11-16; docs/handoff/ex01-g13-cloudbuild-plan-task-diagnosis.md): the plan
@@ -97,7 +97,7 @@ _FACT_TITLES = {FACET_BUDGET_CAP: "Budget cap", FACET_SANDBOX_LIFECYCLE: "Sandbo
                 FACET_IMAGE_BUILD: "Container image build", FACET_IAM_POLICY: "IAM policy"}
 
 # documentation/known-limitations.md section heading (a test pins that it exists).
-PER_SERVICE_ACCESS_LIMITATION = "Cloud Run services cannot be made internal-only yet"
+PER_SERVICE_ACCESS_LIMITATION = "Cloud Run services cannot be made internal-only on request yet"
 # GKE-NETWORK-PLATFORM-FACT: documentation/known-limitations.md section heading (a test pins that it exists).
 GKE_NETWORK_LIMITATION = "GKE clusters use the project's default network"
 # IAM-POLICY-PLATFORM-FACT: documentation/known-limitations.md section heading (a test pins that it exists).

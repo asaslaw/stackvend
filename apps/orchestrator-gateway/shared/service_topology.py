@@ -51,7 +51,8 @@ __all__ = [
     "MACHINE_TYPE_PATTERN", "worker_short_name", "FOUNDATION_PROVIDED", "CATALOG_NOTES", "MODULE_ONLY_ATTRIBUTES",
     "TYPED_IMPLIED_ATTRIBUTES", "MODULE_ONLY_ATTRIBUTE_NOTES", "MODULE_ONLY_ATTRIBUTE_NOTES_GCE_WORKER",
     "ATTRIBUTE_VALUE_NOTES", "EDGE_VALUE_NOTES", "PushEdge", "PUSH_PATH_PATTERN", "push_path_ok",
-    "PUSH_TOPIC_TYPE", "PUSH_CALLEE_KIND", "PUSH_CONTRACT_LINE",
+    "PUSH_TOPIC_TYPE", "PUSH_CALLEE_KIND", "PUSH_CONTRACT_LINE", "PUSH_RECEIVER_CONTRACT_LINE",
+    "PUSH_TARGET_BEHIND_IAP", "push_receiver_findings",
     "SECRET_RESOURCE_TYPE", "INITIAL_VALUE_RANDOM", "INITIAL_VALUE_OPERATOR", "INITIAL_VALUES", "INITIAL_VALUE_TYPES",
     "SECRET_CONTRACT_LINE", "GENERATED_SECRET_LENGTH", "GENERATED_SECRET_ATTRIBUTES", "DATABASE_PASSWORD_TYPES",
 ]
@@ -924,6 +925,15 @@ class ValidatedTopology:
         order; () when the topology declares none."""
         return tuple(self.intent.pushes)
 
+    def push_receivers(self) -> Tuple[str, ...]:
+        """PUSH-RECEIVER-INTERNAL (FD-281 option A): the cloudrun services that only receive Pub/Sub push: the target
+        of at least one push edge, not the `http_entrypoint` and not the callee of any `http` edge, in `names` order.
+        The one definition (the access advisories, the architect gate, the renderer and the prompts read it); whether
+        such a service renders as an internal receiver also depends on the run's access mode and IaC mode."""
+        callees = {e.callee for e in self.intent.edges if e.protocol == "http"}
+        targets = {p.service for p in self.intent.pushes} - callees - {self.http_entrypoint}
+        return tuple(n for n in self.names if n in targets and self.kind(n) == PUSH_CALLEE_KIND)
+
     def canonical_dict(self) -> Dict[str, Any]:
         return json.loads(canonical_topology_json(self.intent))
 
@@ -989,13 +999,56 @@ def validate_service_topology(
 
     names = [s.name for s in intent.services]
     kinds = {s.name: s.kind for s in intent.services}
+    _check_duplicate_services(names, add)
+
+    primary = intent.primary_service
+    _check_primary(intent, kinds, primary, expected_archetype, add)
+
+    _check_service_kinds(intent, kinds, primary, add)
+
+    # edges
+    graph: List[Tuple[str, str]] = []
+    callee_unsupported: List[int] = []   # AC-4: edges whose ONLY defect is the callee's kind (see the env-key pass)
+    _check_edges(intent, kinds, graph, callee_unsupported, add)
+
+    _check_worker_launches(intent, primary, graph, add)
+
+    _check_cycles(names, graph, add)
+
+    # resources
+    bindings: Dict[str, Dict[str, str]] = {}   # service -> env key -> origin
+    _check_resources(intent, kinds, bindings, add)
+
+    _check_pushes(intent, kinds, add)
+
+    # env keys: edges + bindings, per caller
+    edge_owner: Dict[Tuple[str, str], int] = {}   # (caller, key) -> index of the valid edge that bound it (AC-4)
+    _bind_edge_env_keys(intent, kinds, graph, bindings, edge_owner, add)
+    _check_callee_unsupported_env_keys(intent, callee_unsupported, bindings, edge_owner, add)
+    _check_consumer_env_keys(intent, bindings, add)
+    _check_reserved_env_keys(bindings, add)
+
+    # brownfield guard (developer): existing compute must survive unchanged
+    if existing:
+        _brownfield(intent, kinds, primary, product_id, list(existing), set(approved_removals),
+                    lambda code, msg, path="", **kw: add(code, msg, path, cls=B, **kw))
+
+    if any(d.severity == "error" for d in diags):
+        return None, _sorted(diags)
+    vt = ValidatedTopology(intent=intent, product_id=product_id, sha256=topology_sha256(intent), _token=_TOKEN)
+    return vt, _sorted(diags)
+
+
+def _check_duplicate_services(names: List[str], add: Any) -> None:
     seen: set = set()
     for i, n in enumerate(names):
         if n in seen:
             add("TOPOLOGY.DUPLICATE_SERVICE", f"service '{n}' is listed more than once", path=f"services[{i}].name")
         seen.add(n)
 
-    primary = intent.primary_service
+
+def _check_primary(intent: ServiceTopologyIntent, kinds: Mapping[str, str], primary: Optional[str],
+                   expected_archetype: Optional[str], add: Any) -> None:
     if not intent.services:
         if primary is not None:
             add("TOPOLOGY.PRIMARY_WITHOUT_SERVICES", f"primary_service '{primary}' is set but services is []",
@@ -1013,6 +1066,9 @@ def validate_service_topology(
                 path="primary_service", hint="compute_archetype must equal the primary service's kind "
                                              "('foundation-only' when services is []).")
 
+
+def _check_service_kinds(intent: ServiceTopologyIntent, kinds: Mapping[str, str], primary: Optional[str],
+                         add: Any) -> None:
     for i, s in enumerate(intent.services):
         cap = CAPABILITIES[s.kind]
         if s.name != primary and primary in kinds and not cap.allowed_as_secondary:
@@ -1043,10 +1099,10 @@ def validate_service_topology(
                 f"{count} services have kind '{kind}'; at most {cap.max_per_workload} per workload", path="services",
                 symbol=kind)
 
-    # edges
-    graph: List[Tuple[str, str]] = []
+
+def _check_edges(intent: ServiceTopologyIntent, kinds: Mapping[str, str], graph: List[Tuple[str, str]],
+                 callee_unsupported: List[int], add: Any) -> None:
     edge_keys: set = set()
-    callee_unsupported: List[int] = []   # AC-4: edges whose ONLY defect is the callee's kind (see the env-key pass)
     for i, e in enumerate(intent.edges):
         p = f"edges[{i}]"
         bad = False
@@ -1092,6 +1148,9 @@ def validate_service_topology(
             continue
         graph.append((e.caller, e.callee))
 
+
+def _check_worker_launches(intent: ServiceTopologyIntent, primary: Optional[str], graph: List[Tuple[str, str]],
+                           add: Any) -> None:
     launched = {e.callee for e in intent.edges if e.protocol == "launch" and (e.caller, e.callee) in graph}
     for i, s in enumerate(intent.services):
         if s.kind == "gce-worker" and s.name != primary and s.name not in launched:
@@ -1100,6 +1159,8 @@ def validate_service_topology(
                 path=f"services[{i}]", hint="Add an edge {caller: <cloudrun service>, callee: "
                                             f"'{s.name}', protocol: launch}}.")
 
+
+def _check_cycles(names: List[str], graph: List[Tuple[str, str]], add: Any) -> None:
     unique_names = list(dict.fromkeys(names))
     for comp in strongly_connected_components(unique_names, graph):
         if len(comp) > 1:
@@ -1108,9 +1169,10 @@ def validate_service_topology(
                 detail=json.dumps(path), hint="Route one direction through Pub/Sub (pubsub edge to the "
                                               "event-worker) or invert the call; Invariant 6 forbids A->B->A.")
 
-    # resources
+
+def _check_resources(intent: ServiceTopologyIntent, kinds: Mapping[str, str], bindings: Dict[str, Dict[str, str]],
+                     add: Any) -> None:
     res_keys: set = set()
-    bindings: Dict[str, Dict[str, str]] = {}   # service -> env key -> origin
     for i, r in enumerate(intent.resources):
         p = f"resources[{i}]"
         if (r.type, r.logical_name) in res_keys:
@@ -1162,6 +1224,8 @@ def validate_service_topology(
                     path=f"{cp}.attribute", severity="warning")
             bindings.setdefault(c.service, {}).setdefault(c.env_key, cp)
 
+
+def _check_pushes(intent: ServiceTopologyIntent, kinds: Mapping[str, str], add: Any) -> None:
     # PUSH-PLAN-CHECK: push edges (topic resource -> cloudrun service at a closed-grammar path), one per topic
     topic_types = {r.logical_name: r.type for r in intent.resources}
     pushed: Dict[str, int] = {}
@@ -1192,8 +1256,9 @@ def validate_service_topology(
                 "._~!&'()*+,;=/- only; no empty, \".\" or \"..\" segment)", path=f"{p}.path",
                 hint="Use the exact endpoint path of the service that receives the push, e.g. /api/v1/tasks/process.")
 
-    # env keys: edges + bindings, per caller
-    edge_owner: Dict[Tuple[str, str], int] = {}   # (caller, key) -> index of the valid edge that bound it (AC-4)
+
+def _bind_edge_env_keys(intent: ServiceTopologyIntent, kinds: Mapping[str, str], graph: List[Tuple[str, str]],
+                        bindings: Dict[str, Dict[str, str]], edge_owner: Dict[Tuple[str, str], int], add: Any) -> None:
     for i, e in enumerate(intent.edges):
         if (e.caller, e.callee) not in graph:
             continue
@@ -1208,6 +1273,11 @@ def validate_service_topology(
             else:
                 owner[key] = f"edges[{i}]"
                 edge_owner[(e.caller, key)] = i
+
+
+def _check_callee_unsupported_env_keys(intent: ServiceTopologyIntent, callee_unsupported: List[int],
+                                       bindings: Dict[str, Dict[str, str]], edge_owner: Dict[Tuple[str, str], int],
+                                       add: Any) -> None:
     # AC-4 (10-14 06-r1): an edge rejected only as EDGE_CALLEE_UNSUPPORTED still states its protocol, and that
     # protocol fixes the keys the caller would receive (the callee_outputs of the one kind serving it). A clash with
     # another binding of the caller is reported now, beside the kind defect, instead of after the kind is repaired.
@@ -1227,6 +1297,9 @@ def validate_service_topology(
                 add("TOPOLOGY.ENV_KEY_COLLISION",
                     f"'{e.caller}' would receive {key} twice ({at} and {other})", path=at,
                     symbol=key, hint=_EDGE_KEY_HINT[e.protocol].format(key=key, other=other))
+
+
+def _check_consumer_env_keys(intent: ServiceTopologyIntent, bindings: Dict[str, Dict[str, str]], add: Any) -> None:
     for i, r in enumerate(intent.resources):
         for j, c in enumerate(r.consumers):
             cp = f"resources[{i}].consumers[{j}]"
@@ -1235,6 +1308,9 @@ def validate_service_topology(
                 add("TOPOLOGY.ENV_KEY_COLLISION",
                     f"'{c.service}' would receive {c.env_key} twice ({owner[c.env_key]} and {cp})", path=cp,
                     symbol=c.env_key)
+
+
+def _check_reserved_env_keys(bindings: Dict[str, Dict[str, str]], add: Any) -> None:
     for svc, keys in bindings.items():
         for key, origin in keys.items():
             if key in RESERVED_ENV_KEYS:
@@ -1242,16 +1318,6 @@ def validate_service_topology(
                     symbol=key)
             elif not _env_key_ok(key):
                 add("TOPOLOGY.SCHEMA_INVALID", f"derived env key '{key}' on '{svc}' is not a valid name", path=origin)
-
-    # brownfield guard (developer): existing compute must survive unchanged
-    if existing:
-        _brownfield(intent, kinds, primary, product_id, list(existing), set(approved_removals),
-                    lambda code, msg, path="", **kw: add(code, msg, path, cls=B, **kw))
-
-    if any(d.severity == "error" for d in diags):
-        return None, _sorted(diags)
-    vt = ValidatedTopology(intent=intent, product_id=product_id, sha256=topology_sha256(intent), _token=_TOKEN)
-    return vt, _sorted(diags)
 
 
 def _env_key_ok(key: str) -> bool:
@@ -1327,6 +1393,39 @@ def _sorted(diags: List[Diagnostic]) -> List[Diagnostic]:
     return sorted(diags, key=lambda d: (d.code, d.block_address or "", d.symbol or "", d.message))
 
 
+# PUSH-RECEIVER-INTERNAL (FD-281 option A, owner 2026-12-17): in a Private (IAP) workload IAP refuses a push
+# subscription's sign-in, so a push must go to its own push-only service (ValidatedTopology.push_receivers).
+PUSH_TARGET_BEHIND_IAP = "TOPOLOGY.PUSH_TARGET_BEHIND_IAP"
+
+
+def push_receiver_findings(vt: ValidatedTopology, *, direct_iap: bool, file: str = "architect:service_topology",
+                           source: str = "architect") -> List[Diagnostic]:
+    """One error per push edge of a Private (IAP) workload (`direct_iap` exactly True) whose target is not a push
+    receiver (it is the HTTP entrypoint or an `http` callee, so IAP fronts it); [] for every other workload. Pure.
+    `validate_service_topology` stays mode-free: only the architect gate and the developer call this."""
+    if direct_iap is not True:
+        return []
+    receivers = frozenset(vt.push_receivers())
+    out: List[Diagnostic] = []
+    for i, p in enumerate(vt.pushes):
+        if p.service in receivers:
+            continue
+        role = ("the workload's HTTP entrypoint" if p.service == vt.http_entrypoint
+                else "called by another service over http")
+        used = [f"{r.type}.{r.logical_name}" for r in vt.intent.resources
+                if any(c.service == p.service for c in r.consumers)]
+        out.append(_diag(
+            PUSH_TARGET_BEHIND_IAP,
+            f"topic {p.topic!r} pushes to {p.service!r}, which is {role}: in a Private (IAP) workload IAP fronts it and "
+            f"refuses the push subscription's sign-in, so the messages are never delivered",
+            cls=ErrorClass.ARCHITECT_DEFECT, file=file, source=source, path=f"pushes[{i}].service", symbol=p.topic,
+            detail=(f"{p.service} consumes: " + (", ".join(used) or "no resource")),
+            hint=("In a Private (IAP) workload a push goes to its own cloudrun service that only receives pushes. Add "
+                  "one, point this push at it, and list it as a consumer of every resource its push handler reads. A "
+                  "pure consumer can instead be an event-worker (pull).")))
+    return _sorted(out)
+
+
 # ------------------------------------------------------------------------------------------------ record / review file
 TOPOLOGY_JSON_PATH = "infra/workload/topology.json"
 
@@ -1399,9 +1498,19 @@ SECRET_CONTRACT_LINE = (
     "list it.\n")
 
 
-def render_topology_contract() -> str:
+# PUSH-RECEIVER-INTERNAL (FD-281 option A): appended to the contract of a Private (IAP) workload only.
+PUSH_RECEIVER_CONTRACT_LINE = (
+    "   - This workload is Private (IAP): IAP refuses a Pub/Sub push, so every push in `pushes` goes to its own "
+    f"`{PUSH_CALLEE_KIND}` service that only receives pushes: never the primary or the first `{PUSH_CALLEE_KIND}` "
+    "service, and never the callee of an `http` edge. List that service as a consumer of every resource its push "
+    "handler reads or writes. The platform makes it internal-only. A service that users open in a browser never "
+    "receives a push; give the push its own service. A pure consumer can instead be an event-worker (pull).\n")
+
+
+def render_topology_contract(push_receiver: bool = False) -> str:
     """The architect's `service_topology` contract, rendered from the capability matrix and the catalog (data,
-    never hand-copied)."""
+    never hand-copied). `push_receiver` (PUSH-RECEIVER-INTERNAL): exactly True for a Private (IAP) workload, which adds
+    PUSH_RECEIVER_CONTRACT_LINE at the end; False = byte-identical to before."""
     rows = []
     for kind, cap in CAPABILITIES.items():
         role = ("primary or secondary" if cap.allowed_as_secondary else "primary only") if cap.allowed_as_primary \
@@ -1442,4 +1551,5 @@ def render_topology_contract() -> str:
         "else is described in a service's `purpose`. Resources are never services.\n"
         + SECRET_CONTRACT_LINE + PUSH_CONTRACT_LINE +
         "   - Single-service default: one `cloudrun` service named after `product_id`, no edges.\n"
+        + (PUSH_RECEIVER_CONTRACT_LINE if push_receiver is True else "")
     )

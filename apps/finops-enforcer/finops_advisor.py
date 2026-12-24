@@ -14,7 +14,8 @@ Outcome on the card (approval_requests/{approval_id}, merged):
   READY       -> finops_recommendation (text), finops_recommendation_model, finops_recommendation_usage (tokens + USD
                  cost from shared.token_accounting, the platform's pricing table)
   UNAVAILABLE -> finops_recommendation_note (a typed code below) and finops_recommendation_error (detail); the card is
-                 otherwise unchanged
+                 otherwise unchanged. An answer the model API reports as cut off at its output limit is never shown:
+                 its note is MODEL_OUTPUT_TRUNCATED and its detail gives the numbers and the setting that can help
 Model access: Vertex AI generateContent over REST with the job's own credentials (the platform's existing pattern:
 the enforcer job runs as an agent service account that already holds roles/aiplatform.user). No new IAM.
 """
@@ -25,7 +26,7 @@ import os
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Optional
 
-from shared.gemini_model_config import (Purpose, ThinkingControl, thinking_level_for,
+from shared.gemini_model_config import (THINKING_LEVELS, Purpose, ThinkingControl, thinking_level_for,
                                         max_output_tokens_for, resolve_model_family, vertex_location_for)
 from shared.settings import AgentModelSettings, get_platform_settings
 from shared.token_accounting import extract_token_usage
@@ -49,8 +50,13 @@ STATUS_UNAVAILABLE = "UNAVAILABLE"
 
 NOTE_CALL_FAILED = "FINOPS_MODEL_CALL_FAILED"        # transport error or timeout (no answer)
 NOTE_HTTP_ERROR = "FINOPS_MODEL_HTTP_ERROR"          # Vertex answered with an HTTP error status
-NOTE_EMPTY_ANSWER = "FINOPS_MODEL_EMPTY_ANSWER"      # an answer without text (blocked, or only thinking)
+NOTE_EMPTY_ANSWER = "FINOPS_MODEL_EMPTY_ANSWER"      # an answer without text (blocked, or only thinking; not cut off)
 NOTE_NOT_CONFIGURED = "FINOPS_MODEL_NOT_CONFIGURED"  # no usable platform project id / location / model id
+NOTE_TRUNCATED = "MODEL_OUTPUT_TRUNCATED"            # cut off at the output limit (the platform's one reason string)
+
+# The API's finish reason of a cut-off answer. This image has no copy of the gateway's llm_cutoff module; a test pins
+# that both readers and both constants agree.
+FINISH_MAX_TOKENS = "MAX_TOKENS"
 
 _LABEL_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789-")
 _MODEL_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789.-")
@@ -155,6 +161,38 @@ def answer_text(data: Any) -> str:
     return "".join(texts).strip()
 
 
+def finish_reason_name(data: Any) -> Optional[str]:
+    """Candidate 0's finishReason of a REST generateContent answer, exactly as sent; None when there is no candidate, no
+    finishReason or a value that is not a string. Never reads the answer's text, never raises."""
+    try:
+        reason = data["candidates"][0]["finishReason"]
+    except (KeyError, IndexError, TypeError):
+        return None
+    return reason if isinstance(reason, str) else None
+
+
+def truncation_detail(data: Any, config: Dict[str, Any]) -> str:
+    """What an operator needs about a cut-off answer: the bound sent (`config`, the request's generationConfig), the
+    tokens used, what set the room and what can help. Numbers only, never the answer's text; never raises."""
+    usage = data.get("usageMetadata") if isinstance(data, dict) else None
+
+    def count(source: Any, key: str) -> str:
+        value = source.get(key) if isinstance(source, dict) else None
+        return str(value) if isinstance(value, int) and not isinstance(value, bool) else "not reported"
+
+    head = (f"finish reason {FINISH_MAX_TOKENS} at maxOutputTokens {count(config, 'maxOutputTokens')} "
+            f"(thinking {count(usage, 'thoughtsTokenCount')}, answer {count(usage, 'candidatesTokenCount')}); "
+            f"room: {ADVISOR_ANSWER_TOKENS} answer tokens")
+    thinking = config.get("thinkingConfig")
+    if not isinstance(thinking, dict):
+        return f"{head}, fixed (budget-family model); no setting can help"
+    level = thinking.get("thinkingLevel")
+    room = f"{head} + the {level or 'not reported'} reserve of Thinking Levels > Other"
+    if level == THINKING_LEVELS[0]:
+        return f"{room}, already the lowest level; another FinOps Agent Model can help"
+    return f"{room}; lower Thinking Levels > Other (it also sets the QA judges, compliance and the assistant)"
+
+
 class FinopsAdvisor:
     """Writes one recommendation (or a typed note) onto a budget-breach card. `session` is an object with
     ``post(url, json=..., timeout=...)`` returning a response with ``status_code`` and ``json()`` (default: a
@@ -235,7 +273,9 @@ class FinopsAdvisor:
         usage = extract_token_usage(data, model_name=model)
         usage_doc = usage.model_dump() if usage is not None else None
         text = answer_text(data)
-        if not text:
+        if finish_reason_name(data) == FINISH_MAX_TOKENS:   # a cut-off sentence is never shown as advice
+            update = self._note(NOTE_TRUNCATED, truncation_detail(data, body["generationConfig"]))
+        elif not text:
             update = self._note(NOTE_EMPTY_ANSWER, "the answer had no text")
         else:
             update = {FIELD_STATUS: STATUS_READY, FIELD_TEXT: text[:RECOMMENDATION_MAX_CHARS]}

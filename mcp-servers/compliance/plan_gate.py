@@ -24,6 +24,9 @@ What is checked (and only this):
   * Ingress (from the stored compliance decision, any profile): Direct IAP on every Cloud Run v2 service when the
     decision enabled it; no `allUsers` invoker (and no `invoker_iam_disabled`) when unauthenticated access is not
     allowed; private ingress when the decision requires it.
+  * Push receivers (any decision, PUSH-RECEIVER-INTERNAL): a module call with `push_receiver = true` must have the
+    platform's shape, and its Cloud Run service must be internal, keep its invoker IAM check, and grant only
+    roles/run.invoker, only to this project's Pub/Sub push service accounts. Project-level roles are not checked.
 """
 
 from __future__ import annotations
@@ -81,12 +84,39 @@ AUDIT_ALL_SERVICES = "allServices"
 AUDIT_REQUIRED_LOG_TYPES = frozenset({"DATA_READ", "DATA_WRITE"})
 
 CLOUD_RUN_V2_SERVICE = "google_cloud_run_v2_service"
+CLOUD_RUN_SERVICE_TYPES = frozenset({CLOUD_RUN_V2_SERVICE, "google_cloud_run_service"})
 RUN_INVOKER_ROLE = "roles/run.invoker"
 PUBLIC_MEMBERS = frozenset({"allUsers"})
 RUN_IAM_MEMBER_TYPES = frozenset({"google_cloud_run_v2_service_iam_member", "google_cloud_run_service_iam_member"})
 RUN_IAM_BINDING_TYPES = frozenset({"google_cloud_run_v2_service_iam_binding", "google_cloud_run_service_iam_binding"})
 RUN_IAM_POLICY_TYPES = frozenset({"google_cloud_run_v2_service_iam_policy", "google_cloud_run_service_iam_policy"})
 PRIVATE_INGRESS_VALUES = frozenset({"INGRESS_TRAFFIC_INTERNAL_ONLY", "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER"})
+
+# PUSH-RECEIVER-INTERNAL (P10-FD281 option A): see "Push receivers" below.
+CHECK_PUSH_RECEIVER = "PUSH_RECEIVER"
+PUSH_RECEIVER_INPUT = "push_receiver"
+RECEIVER_INGRESS = "INGRESS_TRAFFIC_INTERNAL_ONLY"
+# A golden module's path as rendered into infra/workload/, and as the deploy step rewrites a .tf file's when it moves that
+# root to the workspace root (mcp-servers/terraform service._flattened_module_source): the same directory. Exact strings.
+RECEIVER_MODULE_SOURCES = ("../modules/compute-cloudrun", "./infra/modules/compute-cloudrun")
+PUSH_MODULE_SOURCES = ("../modules/messaging-pubsub", "./infra/modules/messaging-pubsub")
+RECEIVER_LABEL_PREFIX = "compute_"
+PUSH_SUBSCRIPTION = "google_pubsub_subscription"
+# The attribute that names a Cloud Run IAM resource's service, exact type -> attribute (v1 IAM works on a v2 service).
+RUN_IAM_PARENT_ATTRIBUTE: Dict[str, str] = {
+    "google_cloud_run_v2_service_iam_member": "name",
+    "google_cloud_run_v2_service_iam_binding": "name",
+    "google_cloud_run_v2_service_iam_policy": "name",
+    "google_cloud_run_service_iam_member": "service",
+    "google_cloud_run_service_iam_binding": "service",
+    "google_cloud_run_service_iam_policy": "service",
+}
+POLICY_KEYS = frozenset({"bindings", "auditConfigs", "etag", "version"})
+POLICY_BINDING_KEYS = frozenset({"role", "members", "condition"})
+# Mirrored by the terraform server (compliance_gate.GATE_NESTED_PATHS): the one nested attribute it sends besides CMEK.
+GATE_NESTED_PATHS: Dict[str, Tuple[Tuple[Any, ...], ...]] = {
+    PUSH_SUBSCRIPTION: (("push_config", 0, "oidc_token", 0, "service_account_email"),),
+}
 
 LOCATION_ATTRIBUTES = ("location", "region", "zone")
 NON_REGIONAL_LOCATIONS = frozenset({"global"})
@@ -583,7 +613,323 @@ def _members_of(res: PlannedResource) -> Tuple[List[Any], bool]:
     return [], False
 
 
-def _check_ingress(resources: Sequence[PlannedResource], ingress: Dict[str, Any]) -> Tuple[List[str], List[Violation]]:
+# --------------------------------------------------------------------------------------------------------------
+# Push receivers (PUSH-RECEIVER-INTERNAL, P10-FD281 option A)
+#
+# The platform renders a private workload's push-only service with the literal `push_receiver = true`. The literal is
+# not trusted: any repo edit can write it. It only exempts a service from "IAP must be on", and only when the call has
+# the platform's shape and the planned service is internal with push accounts as its only invokers. These checks run
+# whenever the plan has such a call, whatever the compliance decision says.
+# --------------------------------------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Receiver:
+    """A receiver's planned Cloud Run service (known name and project) that runs without IAP."""
+    address: str
+    name: str
+    project: str
+    location: Any
+
+
+def _is_segment(value: Any, extra: str = "") -> bool:
+    """A plain resource-name segment: lower-case ASCII letters, digits, `-` (and `extra`). A percent-escape, a
+    placeholder for a redacted value or an upper-case letter is not one."""
+    allowed = "abcdefghijklmnopqrstuvwxyz0123456789-" + extra
+    return isinstance(value, str) and bool(value) and all(ch in allowed for ch in value)
+
+
+def _is_project(value: Any) -> bool:
+    return _is_segment(value, ".:")   # domain-scoped project ids: "example.com:shop"
+
+
+def parse_run_service_parent(value: Any) -> Optional[Tuple[Optional[str], Optional[str], str]]:
+    """(project, location, service) of a Cloud Run IAM resource's `name` / `service`, by the provider's documented
+    forms: `{s}`, `{l}/{s}`, `{p}/{l}/{s}`, `projects/{p}/locations/{l}/services/{s}`. Any other value -> None."""
+    parts = value.split("/") if isinstance(value, str) else []
+    if len(parts) == 6:
+        if (parts[0], parts[2], parts[4]) != ("projects", "locations", "services"):
+            return None
+        parts = [parts[1], parts[3], parts[5]]
+    if not 1 <= len(parts) <= 3 or not all(_is_segment(p) for p in parts[-2:]):
+        return None
+    if len(parts) == 3 and not _is_project(parts[0]):
+        return None
+    return (parts[0] if len(parts) == 3 else None, parts[-2] if len(parts) > 1 else None, parts[-1])
+
+
+def _may_name(parent: Tuple[Optional[str], Optional[str], str], receiver: Receiver) -> bool:
+    """False only when the parent certainly is another service. A parent without a project matches by service name
+    alone; a project number may be the receiver's own project, so it never rules the receiver out."""
+    project, location, service = parent
+    if service != receiver.name:
+        return False
+    if project is None:
+        return True
+    other_project = project != receiver.project and not project.isdigit() and not receiver.project.isdigit()
+    other_location = _is_segment(receiver.location) and location != receiver.location
+    return not (other_project or other_location)
+
+
+def _module_calls(module: Any, path: Tuple[str, ...] = ()) -> List[Tuple[Tuple[str, ...], Dict[str, Any]]]:
+    """Every module call of the configuration, nested ones included, with its module path."""
+    out: List[Tuple[Tuple[str, ...], Dict[str, Any]]] = []
+    for name, call in ((module.get("module_calls") or {}) if isinstance(module, dict) else {}).items():
+        if isinstance(call, dict):
+            out.append((path + (name,), call))
+            out.extend(_module_calls(call.get("module"), path + (name,)))
+    return out
+
+
+def _expression_references(expr: Any) -> List[str]:
+    refs = expr.get("references") if isinstance(expr, dict) else None
+    return [r for r in refs if isinstance(r, str)] if isinstance(refs, list) else []
+
+
+def _push_endpoint_references(root: Any) -> frozenset:
+    """What the root module's push subscriptions point at: the references of a messaging-pubsub call's `push` and of a
+    google_pubsub_subscription's push_config.push_endpoint."""
+    refs: List[str] = []
+    if not isinstance(root, dict):
+        return frozenset()
+    for call in (root.get("module_calls") or {}).values():
+        if isinstance(call, dict) and call.get("source") in PUSH_MODULE_SOURCES:
+            refs.extend(_expression_references((call.get("expressions") or {}).get("push")))
+    for res in root.get("resources") or []:
+        if not isinstance(res, dict) or res.get("mode", "managed") != "managed" or res.get("type") != PUSH_SUBSCRIPTION:
+            continue
+        blocks = (res.get("expressions") or {}).get("push_config")
+        for block in blocks if isinstance(blocks, list) else [blocks]:
+            if isinstance(block, dict):
+                refs.extend(_expression_references(block.get("push_endpoint")))
+    return frozenset(refs)
+
+
+def _receiver_shape_problem(path: Tuple[str, ...], call: Dict[str, Any], pushed: frozenset) -> str:
+    """Why a `push_receiver = true` call is not the platform's receiver render ("" = it is)."""
+    label = path[-1]
+    if len(path) != 1:
+        return "only a root module call can be a push receiver"
+    if not label.startswith(RECEIVER_LABEL_PREFIX) or label == RECEIVER_LABEL_PREFIX:
+        return f"a push receiver's module is named {RECEIVER_LABEL_PREFIX}<service>; the primary service is never one"
+    if "count_expression" in call or "for_each_expression" in call:
+        return "a push receiver's module takes no count / for_each"
+    if call.get("source") not in RECEIVER_MODULE_SOURCES:
+        return f"a push receiver's module source is {' or '.join(RECEIVER_MODULE_SOURCES)}"
+    if f"module.{label}.service_uri" not in pushed:
+        return f"no Pub/Sub push subscription of this plan points at module.{label}.service_uri"
+    if not isinstance((call.get("expressions") or {}).get("push_service_accounts"), dict):
+        return "a push receiver's module sets push_service_accounts"
+    return ""
+
+
+def _receiver_calls(resources: Sequence[PlannedResource],
+                    config: ConfigIndex) -> Tuple[bool, List[PlannedResource], List[Violation]]:
+    """(any receiver call, the services of the well-formed ones, RECEIVER_CALL_INVALID violations). Only the literal
+    `false` means "not a receiver"."""
+    present, services, violations = False, [], []
+    pushed = _push_endpoint_references(config.root)
+    for path, call in _module_calls(config.root):
+        expressions = call.get("expressions")
+        if not isinstance(expressions, dict) or PUSH_RECEIVER_INPUT not in expressions:
+            continue
+        expr = expressions[PUSH_RECEIVER_INPUT]
+        literal = expr.get("constant_value") if isinstance(expr, dict) else None
+        if literal is False:
+            continue
+        present = True
+        address = ".".join(f"module.{name}" for name in path)
+        problem = (_receiver_shape_problem(path, call, pushed) if literal is True
+                   else "push_receiver must be the literal true or false")
+        own = [r for r in resources if r.rtype == CLOUD_RUN_V2_SERVICE and r.module_path == path]
+        if not problem and [r.address for r in own] != [f"{address}.{CLOUD_RUN_V2_SERVICE}.app"]:
+            problem = f"a push receiver plans exactly one Cloud Run service, {address}.{CLOUD_RUN_V2_SERVICE}.app"
+        if problem:
+            violations.append(Violation("RECEIVER_CALL_INVALID", address, PUSH_RECEIVER_INPUT, problem))
+        else:
+            services.extend(own)
+    return present, services, violations
+
+
+def _check_receiver_service(res: PlannedResource) -> Tuple[Optional[Receiver], List[Violation]]:
+    """The planned service's own properties; a Receiver when its grants can be resolved."""
+    violations: List[Violation] = []
+    unknown = res.after_unknown if isinstance(res.after_unknown, dict) else {}
+    if res.after.get("ingress") != RECEIVER_INGRESS:
+        violations.append(Violation("RECEIVER_NOT_INTERNAL", res.address, "ingress",
+                                    f"ingress {res.after.get('ingress')!r}; a push receiver is {RECEIVER_INGRESS}"))
+    disabled = res.after.get("invoker_iam_disabled")
+    if disabled is True:
+        violations.append(Violation("PUBLIC_INVOKER", res.address, "invoker_iam_disabled",
+                                    "invoker IAM check disabled on a push receiver"))
+    elif disabled not in (None, False) or _has_unknown(unknown.get("invoker_iam_disabled")):
+        violations.append(Violation("RECEIVER_INVOKER_UNVERIFIABLE", res.address, "invoker_iam_disabled",
+                                    "the invoker IAM check's state is not known at plan"))
+    name, project = res.after.get("name"), res.after.get("project")
+    if not _is_segment(name) or not _is_project(project):
+        violations.append(Violation("RECEIVER_INVOKER_UNVERIFIABLE", res.address, "name",
+                                    "the receiver's name and project must be known at plan to check its grants"))
+        return None, violations
+    return Receiver(res.address, name, project, res.after.get("location")), violations
+
+
+def _has_unknown(value: Any) -> bool:
+    """Any `true` inside an `after_unknown` value (a set or list may be unknown in part)."""
+    if isinstance(value, dict):
+        return any(_has_unknown(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_has_unknown(v) for v in value)
+    return value is True
+
+
+def _unique_object(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("duplicate key")
+    return out
+
+
+def _policy_grants(policy_data: Any) -> Optional[List[Tuple[Any, Any]]]:
+    """(role, members) of every binding, or None. The provider reads policy_data with a case-insensitive decoder, so a
+    key outside the exact documented set (e.g. "Bindings") or a repeated key is unverifiable, never ignored."""
+    try:
+        policy = json.loads(policy_data, object_pairs_hook=_unique_object)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(policy, dict) or not policy.keys() <= POLICY_KEYS:
+        return None
+    bindings = policy.get("bindings", [])
+    if not isinstance(bindings, list) or not all(
+            isinstance(b, dict) and b.keys() <= POLICY_BINDING_KEYS for b in bindings):
+        return None
+    return [(b.get("role"), b.get("members", [])) for b in bindings]
+
+
+def _run_iam_grants(res: PlannedResource) -> Optional[List[Tuple[str, List[str]]]]:
+    """Every (role, members) a Cloud Run IAM resource grants; None when any of it is not known at plan."""
+    unknown = res.after_unknown if isinstance(res.after_unknown, dict) else {}
+    if any(_has_unknown(unknown.get(attr)) for attr in ("role", "member", "members", "policy_data")):
+        return None
+    if res.rtype in RUN_IAM_MEMBER_TYPES:
+        grants: Optional[List[Tuple[Any, Any]]] = [(res.after.get("role"), [res.after.get("member")])]
+    elif res.rtype in RUN_IAM_BINDING_TYPES:
+        grants = [(res.after.get("role"), res.after.get("members"))]
+    else:
+        grants = _policy_grants(res.after.get("policy_data"))
+    if grants is None or not all(isinstance(role, str) and isinstance(members, list)
+                                 and all(isinstance(m, str) for m in members) for role, members in grants):
+        return None
+    return grants
+
+
+def _push_members(resources: Sequence[PlannedResource], receiver: Receiver) -> Tuple[frozenset, List[Violation]]:
+    """The members a receiver may have: the OIDC service accounts of its project's push subscriptions, when they are
+    that project's own accounts. An account not known at plan is a violation, never assumed."""
+    members, violations = set(), []
+    domain = f"{receiver.project}.iam.gserviceaccount.com"
+    for res in resources:
+        if res.rtype != PUSH_SUBSCRIPTION or res.after.get("project") not in (None, receiver.project):
+            continue
+        for path in GATE_NESTED_PATHS[PUSH_SUBSCRIPTION]:
+            for leaf in _walk(res.after, res.after_unknown, path):
+                if leaf.unknown:
+                    violations.append(Violation("RECEIVER_INVOKER_UNVERIFIABLE", res.address, _path_str(leaf.path),
+                                                "the push service account is known only after apply"))
+                elif isinstance(leaf.value, str) and res.after.get("project") == receiver.project:
+                    account, _, account_domain = leaf.value.rpartition("@")
+                    if account and account_domain == domain:
+                        members.add(f"serviceAccount:{leaf.value}")
+    return frozenset(members), violations
+
+
+def _grant_violations(res: PlannedResource, receiver: Receiver, allowed: frozenset) -> List[Violation]:
+    grants = _run_iam_grants(res)
+    if grants is None:
+        return [Violation("RECEIVER_INVOKER_UNVERIFIABLE", res.address, "member",
+                          f"roles and members on the push receiver {receiver.address} are not known at plan")]
+    out = []
+    for role, members in grants:
+        if role != RUN_INVOKER_ROLE:
+            out.append(Violation("RECEIVER_ROLE_NOT_ALLOWED", res.address, "role",
+                                 f"{role!r} on the push receiver {receiver.address}; only {RUN_INVOKER_ROLE} is allowed"))
+        elif not allowed.issuperset(members):
+            out.append(Violation("RECEIVER_INVOKER_NOT_PUSH_IDENTITY", res.address, "member",
+                                 f"{sorted(set(members) - allowed)} may not invoke the push receiver {receiver.address}; "
+                                 "only this project's Pub/Sub push service accounts may"))
+    return out
+
+
+def _check_receiver_service_is_single(resources: Sequence[PlannedResource],
+                                      receivers: Sequence[Receiver]) -> List[Violation]:
+    """No second resource manages a receiver's service (an imported one could reopen it after these checks). A sibling
+    service passes: its name is known and differs. Location and project are not compared, the safe direction."""
+    violations = []
+    for res in resources:
+        if res.rtype not in CLOUD_RUN_SERVICE_TYPES:
+            continue
+        name = res.after.get("name")
+        for receiver in receivers:
+            if res.address == receiver.address:
+                continue
+            if not _is_segment(name):
+                violations.append(Violation("RECEIVER_SERVICE_UNVERIFIABLE", res.address, "name",
+                                            f"cannot tell at plan that this is not the push receiver {receiver.address}"))
+            elif name == receiver.name:
+                violations.append(Violation("RECEIVER_SERVICE_NOT_SINGLE", res.address, "name",
+                                            f"a second resource manages the push receiver {receiver.address}"))
+    return violations
+
+
+def _check_receiver_grants(resources: Sequence[PlannedResource], receivers: Sequence[Receiver]) -> List[Violation]:
+    """Who may invoke the receivers, over every Cloud Run service IAM resource of the plan, in any module."""
+    violations: List[Violation] = []
+    allowed: Dict[str, frozenset] = {}
+    for receiver in receivers:
+        allowed[receiver.address], unverifiable = _push_members(resources, receiver)
+        violations.extend(unverifiable)
+        if not allowed[receiver.address] and not unverifiable:
+            violations.append(Violation("RECEIVER_NO_PUSH_IDENTITY", receiver.address, "push_service_accounts",
+                                        "no push subscription of this project signs with one of its service accounts"))
+    for res in resources:
+        attribute = RUN_IAM_PARENT_ATTRIBUTE.get(res.rtype)
+        if attribute is None or not receivers:
+            continue
+        parent = parse_run_service_parent(res.after.get(attribute))
+        if parent is None:
+            violations.append(Violation("RECEIVER_INVOKER_UNVERIFIABLE", res.address, attribute,
+                                        "cannot tell at plan which Cloud Run service this grant is on"))
+            continue
+        for receiver in receivers:
+            if _may_name(parent, receiver):
+                violations.extend(_grant_violations(res, receiver, allowed[receiver.address]))
+    return violations
+
+
+def _check_push_receivers(resources: Sequence[PlannedResource],
+                          config: ConfigIndex) -> Tuple[List[str], List[Violation], frozenset]:
+    """(checks run, violations, addresses of the services these checks cover instead of the decision's)."""
+    present, services, violations = _receiver_calls(resources, config)
+    if not present:
+        return [], [], frozenset()
+    receivers: List[Receiver] = []
+    covered = set()
+    for res in services:
+        if res.after.get("iap_enabled") is True:
+            continue   # behind IAP: an ordinary private service, checked as one
+        covered.add(res.address)
+        receiver, service_violations = _check_receiver_service(res)
+        violations.extend(service_violations)
+        if receiver is not None:
+            receivers.append(receiver)
+    violations.extend(_check_receiver_service_is_single(resources, receivers))
+    for violation in _check_receiver_grants(resources, receivers):
+        if violation not in violations:   # one unknown push account, several receivers
+            violations.append(violation)
+    return [CHECK_PUSH_RECEIVER], violations, frozenset(covered)
+
+
+def _check_ingress(resources: Sequence[PlannedResource], ingress: Dict[str, Any],
+                   receivers: frozenset = frozenset()) -> Tuple[List[str], List[Violation]]:
+    """The compliance decision's checks. `receivers`: services `_check_push_receivers` covers (stricter than these)."""
     checks: List[str] = []
     violations: List[Violation] = []
     want_iap = ingress.get("enable_direct_iap") is True
@@ -596,7 +942,7 @@ def _check_ingress(resources: Sequence[PlannedResource], ingress: Dict[str, Any]
     if want_private:
         checks.append("PRIVATE_INGRESS")
     for res in resources:
-        if res.rtype == CLOUD_RUN_V2_SERVICE:
+        if res.rtype == CLOUD_RUN_V2_SERVICE and res.address not in receivers:
             if want_iap and res.after.get("iap_enabled") is not True:
                 violations.append(Violation("IAP_NOT_ENABLED", res.address, "iap_enabled",
                                             "the compliance decision enabled Direct IAP"))
@@ -661,9 +1007,10 @@ def _evaluate_resources(
         result.checks_run.append("REGIONS")
         for res in resources:
             result.violations.extend(_check_regions(res, config, allowed))
-    checks, ingress_violations = _check_ingress(resources, ingress)
-    result.checks_run.extend(checks)
-    result.violations.extend(ingress_violations)
+    receiver_checks, receiver_violations, receivers = _check_push_receivers(resources, config)
+    checks, ingress_violations = _check_ingress(resources, ingress, receivers)
+    result.checks_run.extend(checks + receiver_checks)
+    result.violations.extend(ingress_violations + receiver_violations)
     if result.violations:
         result.decision, result.error_class = DECISION_VIOLATION, ERROR_COMPLIANCE_VIOLATION
         result.detail = f"{len(result.violations)} compliance violation(s) for profile {profile}"

@@ -63,6 +63,7 @@ _EMBEDDED_MODULE_CONTRACTS: Dict[str, Dict[str, List[str]]] = {
             "product_id",
             "project_id",
             "project_number",
+            "push_receiver",
             "push_service_accounts",
             "region",
             "service_account_email",
@@ -487,6 +488,8 @@ _EMBEDDED_MODULE_CONTRACTS: Dict[str, Dict[str, List[str]]] = {
 # platform's own render forwards it while the switch is off, tf-applier supplies it).
 # PUSH-TO-PRIVATE: compute-cloudrun push_service_accounts (the platform renders it from the typed intent's push
 # subscriptions into its own module calls; generated code never sets it).
+# PUSH-RECEIVER-INTERNAL: compute-cloudrun push_receiver (the platform renders it on a private workload's push-only
+# service; the apply-time gate refuses it on any other call).
 # IAP-GATE-KNOWN-MEMBER: compute-cloudrun project_number (the platform's render passes it; generated code never sets it).
 # PUSH-SUB-RENDER: messaging-pubsub push (the platform renders it from the typed intent's closed `push` form; the
 # classic HCL prompt is unchanged, so it is not advertised there either).
@@ -495,7 +498,7 @@ _EMBEDDED_MODULE_CONTRACTS: Dict[str, Dict[str, List[str]]] = {
 _PLATFORM_ONLY_INPUTS: Dict[str, frozenset] = {
     "workload-foundation/base": frozenset({"github_repository_id", "github_default_branch",
                                            "enable_github_actions_deploy"}),
-    "compute-cloudrun": frozenset({"push_service_accounts", "project_number"}),
+    "compute-cloudrun": frozenset({"push_receiver", "push_service_accounts", "project_number"}),
     "messaging-pubsub": frozenset({"push"}),
     "security-secret": frozenset({"generate_initial_version"}),
 }

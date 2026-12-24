@@ -250,7 +250,8 @@ def test_compliance_rewriter_uses_the_architect_cascade_with_each_models_rules(m
                 calls.append({"model": model, "config": config})
                 if model == PRIMARY:
                     raise RuntimeError("503 UNAVAILABLE")
-                return SimpleNamespace(text="# Remediated plan\n" + "Private VMs with Cloud NAT. " * 5)
+                return SimpleNamespace(text="# Remediated plan\n" + "Private VMs with Cloud NAT. " * 5,
+                                   candidates=[SimpleNamespace(finish_reason="STOP")])
 
     agent.genai_client = Client()
     plan, _dag = agent.remediate_conflicts(["Folder enforces constraints/compute.vmExternalIpAccess."],
@@ -671,7 +672,8 @@ def test_compliance_legacy_call_uses_one_model_read_for_the_call_and_its_tokens(
             built.append(name)
 
         def generate_content(self, prompt):
-            return SimpleNamespace(text="# Remediated plan\n" + "Private VMs with Cloud NAT. " * 5)
+            return SimpleNamespace(text="# Remediated plan\n" + "Private VMs with Cloud NAT. " * 5,
+                                   candidates=[SimpleNamespace(finish_reason="STOP")])
 
     agent.genai_client = None
     agent.model = ch._PerCallLegacyModel(agent, Model)

@@ -11,7 +11,8 @@ import logging
 import random
 import re
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from collections import Counter
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 from google.cloud import firestore
 
 try:
@@ -38,11 +39,13 @@ except ImportError:  # pragma: no cover
     from ..shared.diagnostics import Diagnostic, ErrorClass, StageError, ValidationReport  # type: ignore
 
 try:  # Argon compat (owner 10-14): per-model-family request rules; identity for Gemini <= 3.x
-    from shared.gemini_model_config import (Purpose, adapt_generate_config_kwargs, max_output_tokens_for,
-                                            thinking_config_for)
+    from shared.gemini_model_config import (THINKING_RESERVE_TOKENS, Purpose, ThinkingControl,
+                                            adapt_generate_config_kwargs, max_output_tokens_for,
+                                            resolve_model_family, thinking_config_for, thinking_level_for)
 except ImportError:  # pragma: no cover
-    from ..shared.gemini_model_config import (Purpose, adapt_generate_config_kwargs,  # type: ignore
-                                              max_output_tokens_for, thinking_config_for)
+    from ..shared.gemini_model_config import (THINKING_RESERVE_TOKENS, Purpose, ThinkingControl,  # type: ignore
+                                              adapt_generate_config_kwargs, max_output_tokens_for,
+                                              resolve_model_family, thinking_config_for, thinking_level_for)
 
 try:
     from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_random_exponential
@@ -60,11 +63,14 @@ except ImportError:
         return None
 
 from .errors import LLM_UNAVAILABLE, DeveloperStageError
+from gate_errors import GateError
+import llm_cutoff   # CUTOFF-TYPED-END (gateway root module): a cut-off answer is never used
 import stage_deadline   # STAGE-DEADLINE (gateway root module)
 from .juniors.prompt_registry import resolve_junior_prompt
 from .prompt import with_app_auth_rule
 from .contract_registry import rerender_service_inits   # SCHEMAS-COLLISION
 from .iac_intent_contract import intent_response_json_schema, normalize_intent_envelope   # TI-3
+from .platform_owned_paths import is_platform_owned   # JUNIOR-FILES-COMPLETE
 from .topology_wiring import value_notes_prompt_block
 
 # Repair-call transport retry (R3c, 10-13): provider statuses that are transient, and the backoff before each retry.
@@ -146,19 +152,89 @@ JSON_OUTPUT_TRUNCATED = "JSON.OUTPUT_TRUNCATED"
 
 
 class JuniorOutputTruncated(Exception):
-    """TI5-TRUNC (owner 10-25): the IaC-intent junior's answer stopped at the output token cap, as the API's own finish
-    reason says (FinishReason.MAX_TOKENS), detected before any JSON parse. Carries the cap actually sent and, when the
-    response has them, the thinking / answer token counts (Vertex counts both inside max_output_tokens)."""
+    """TI5-TRUNC (owner 10-25), every junior since JUNIOR-FILES-COMPLETE: the answer stopped at the output token cap, as
+    the API's own finish reason says (llm_cutoff.is_cut_off), detected before any JSON parse. Carries the cap actually
+    sent, the thinking / answer token counts when the response has them (Vertex counts both inside max_output_tokens),
+    the Developer token limit the request was built from, and the attempt `record` of the shared cut-off error."""
 
     code = JSON_OUTPUT_TRUNCATED
 
-    def __init__(self, cap: int, developer_limit: int, thoughts: Optional[int] = None, answer: Optional[int] = None):
+    def __init__(self, cap: int, developer_limit: int, thoughts: Optional[int] = None, answer: Optional[int] = None, *,
+                 settings_limit: int, record: Dict[str, Any]):
         self.cap, self.developer_limit, self.thoughts, self.answer = int(cap), int(developer_limit), thoughts, answer
+        self.settings_limit, self.record = settings_limit, record
         super().__init__(f"{JSON_OUTPUT_TRUNCATED}: the answer stopped at the output token cap {self.cap} (finish "
                          f"reason MAX_TOKENS; thinking tokens {thoughts}, answer tokens {answer})")
 
 
-# TI5-TRUNC: the one re-ask after a truncated IaC-intent answer names the actual failure (never the JSON-escape note).
+class IntentCall(NamedTuple):
+    """The output limits of one typed-infrastructure junior call to one model."""
+    developer_bound: int   # the model's Developer bound at the Settings token limit
+    intent_cap: int        # the run's intent output limit, or the re-ask's raised one
+    intent_bound: int      # the intent's own bound on the call
+    cap: int               # the max_output_tokens sent: the smaller bound
+
+
+def _intent_call_cap(m: str, settings_limit: int, base_cap: int, *, thinking_budget: int, reask: bool) -> IntentCall:
+    """The one sizing rule of the typed-infrastructure junior, for its request, its one re-ask after a cut-off and the
+    question "would a higher Developer token limit have sent a larger cap?". `base_cap` and `thinking_budget` are the
+    run's IntentRun values; `reask` doubles the intent limit, within the model's Developer bound.
+
+    INTENT-JUNIOR-ROOM: the intent limit is answer room plus `thinking_budget`. A model that takes a thinking level
+    gets the level's reserve in place of that budget (it counts its thinking inside the limit), so the answer keeps
+    its room at every level; a model that takes the budget keeps the intent limit. A budget larger than the reserve
+    never takes the bound below the intent limit itself."""
+    developer_bound = int(max_output_tokens_for(m, settings_limit, Purpose.DEVELOPER))
+    intent_cap = min(developer_bound, 2 * base_cap) if reask else base_cap
+    intent_bound = max(intent_cap, int(max_output_tokens_for(m, intent_cap, Purpose.DEVELOPER,
+                                                             reserved_thinking_tokens=thinking_budget)))
+    return IntentCall(developer_bound, intent_cap, intent_bound, min(developer_bound, intent_bound))
+
+
+def _intent_room(m: str, call: IntentCall, thinking_budget: int) -> Dict[str, Any]:
+    """The parts of a cut-off intent call's limit, for its attempt record: every number is the one the call used.
+    Empty when the model's family cannot be read: the parts are advice, the cut-off is recorded without them."""
+    try:
+        family = resolve_model_family(m)
+        thinking = f"budget {thinking_budget}"
+        if family is not None and family.thinking is ThinkingControl.LEVEL:
+            level = thinking_level_for(Purpose.DEVELOPER)
+            thinking = f"level {level} (reserve {THINKING_RESERVE_TOKENS[level]})"
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"Intent limit parts unavailable for junior model '{m}' ({type(e).__name__})")
+        return {}
+    binding = "both"
+    if call.developer_bound != call.intent_bound:
+        binding = "developer" if call.developer_bound < call.intent_bound else "intent"
+    return {"intent_cap": call.intent_cap, "intent_thinking_budget": thinking_budget,
+            "developer_bound": call.developer_bound, "intent_bound": call.intent_bound, "binding_term": binding,
+            "thinking": thinking}
+
+
+def _limit_max(field: str) -> int:
+    """The Settings maximum of a token-limit field (its declared `le` bound); 0 when it declares none, so a remedy
+    never proposes a limit that is not known to be accepted (the lead's and the critic's rule)."""
+    from shared.settings import AgentModelSettings
+    bounds = [getattr(m, "le", None) for m in AgentModelSettings.model_fields[field].metadata]
+    return max((b for b in bounds if isinstance(b, int)), default=0)
+
+
+def _cut_off_attempt(model: str, response: Any, config: Any, settings_limit: int,
+                     cap_at: Callable[[int], int]) -> Dict[str, Any]:
+    """CUTOFF-TYPED-END: the record of one cut-off junior answer, with the two Settings facts its remedy needs: the
+    thinking level this request sent (None when it sent none) and whether a higher Developer token limit is both
+    allowed and able to raise the cap. `cap_at(limit)` is the cap this same call would send at that limit."""
+    try:
+        level = thinking_level_for(Purpose.DEVELOPER) if llm_cutoff.config_has_thinking_level(config) else None
+        raises_cap = (settings_limit < _limit_max("developer_max_output_tokens")
+                      and cap_at(settings_limit + 1) > cap_at(settings_limit))
+    except Exception as e:  # noqa: BLE001 - the remedy facts are advice: losing them never loses the cut-off itself
+        logger.warning(f"Cut-off remedy facts unavailable for junior model '{model}' ({type(e).__name__})")
+        level, raises_cap = None, False
+    return llm_cutoff.cut_off_record(model, response, config, thinking_level=level, limit_raises_cap=raises_cap)
+
+
+# TI5-TRUNC: the re-ask after a truncated answer names the actual failure (never the JSON-escape note).
 TRUNCATION_REASK = ("\n\nERROR JSON.OUTPUT_TRUNCATED: the previous attempt ran out of output tokens before it finished "
                     "the JSON object (finish reason MAX_TOKENS), so nothing of it could be used. Answer with the "
                     "complete JSON object these instructions ask for, and nothing else.")
@@ -188,21 +264,6 @@ def _token_count(usage: Any, field_name: str) -> Optional[int]:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-def json_output_truncated_error(task_id: str, persona: str, err: "JuniorOutputTruncated", attempts: int,
-                                reasked: bool) -> StageError:
-    """TI5-TRUNC: typed CODE_DEFECT for an IaC-intent junior whose answer was cut off at the token cap again after
-    the one re-ask with the raised cap (`reasked`), or on its last attempt (no attempt left for the re-ask)."""
-    why = "after the one truncation re-ask" if reasked else "on its last attempt"
-    diag = Diagnostic(tool="schema", code=JSON_OUTPUT_TRUNCATED, severity="error", file=f"<junior:{task_id}>",
-                      symbol=str(persona), source="precommit",
-                      message=f"junior task {task_id!r} ({persona}) stopped at the output token cap {why} (attempt "
-                              f"{attempts}; cap sent {err.cap}; thinking tokens {err.thoughts}, answer tokens "
-                              f"{err.answer})")
-    report = ValidationReport(status="FAIL", source="precommit", artifact_hash="", diagnostics=[diag],
-                              error_class=ErrorClass.CODE_DEFECT)
-    return StageError(report, f"{JSON_OUTPUT_TRUNCATED}: junior task {task_id} ({persona}) after {attempts} attempts")
-
-
 JSON_REASK = ("\n\nERROR JSON.OUTPUT_INVALID: your previous response was not valid JSON ({error}). Resend the same "
               "files as ONE valid JSON object {{\"files\": {{\"<path>\": \"<content>\"}}}}: inside JSON strings escape "
               "every backslash as \\\\ and every newline as \\n; no text outside the JSON object.")
@@ -219,15 +280,85 @@ FILES_REASK_PREVIOUS_ATTEMPT = (
     "string. Every value in \"files\" is ONE JSON string holding the whole file text.")
 
 
-def json_output_invalid_error(task_id: str, persona: str, error: str, attempts: int) -> StageError:
-    """Typed CODE_DEFECT for a junior whose every attempt returned invalid JSON (never a silent drop, HS-61)."""
+_OTHER_OUTCOMES = {llm_cutoff.OUTCOME_TRUNCATED: "cut off at the output token cap",
+                   "FILES_MISSING": "without every assigned file", "TRANSPORT": "ended by a call error"}
+
+
+def json_output_invalid_error(task_id: str, persona: str, error: str, walked: List[Dict[str, Any]]) -> StageError:
+    """Typed CODE_DEFECT for a junior whose last answer finished as invalid JSON (never a silent drop, HS-61). `walked`
+    = every attempt's record: the message says how many returned invalid JSON and how the others ended."""
+    outcomes = Counter(a["outcome"] for a in walked)
+    attempts, invalid = len(walked), outcomes.pop("INVALID_JSON", 0)
+    count = f"all {attempts}" if invalid == attempts else f"{invalid} of {attempts}"
+    also = "; ".join(f"{n} {_OTHER_OUTCOMES.get(o, o)}" for o, n in outcomes.items())
+    also = f" (the others: {also})" if also else ""
     diag = Diagnostic(tool="schema", code="JSON.OUTPUT_INVALID", severity="error", file=f"<junior:{task_id}>",
                       symbol=str(persona), source="precommit",
-                      message=f"junior task {task_id!r} ({persona}) returned invalid JSON on all {attempts} attempts; "
+                      message=f"junior task {task_id!r} ({persona}) returned invalid JSON on {count} attempts{also}; "
                               f"last parser error: {error}")
     report = ValidationReport(status="FAIL", source="precommit", artifact_hash="", diagnostics=[diag],
                               error_class=ErrorClass.CODE_DEFECT)
     return StageError(report, f"JSON.OUTPUT_INVALID: junior task {task_id} ({persona}) after {attempts} attempts")
+
+
+JUNIOR_FILES_MISSING = "SWARM.JUNIOR_FILES_MISSING"
+UNEXPECTED_PATHS_SHOWN = 20
+
+
+def junior_files_missing_error(task: JuniorTaskAssignment, missing: List[str], files: Dict[str, str],
+                               attempts: List[Dict[str, Any]]) -> StageError:
+    """JUNIOR-FILES-COMPLETE: typed CODE_DEFECT for a junior whose last answer finished (its finish reason is anything
+    but MAX_TOKENS) without every assigned file the platform does not write itself. Names paths, models and finish
+    reasons, never answer text; the answer's unexpected paths show a misspelled one."""
+    persona, n = task.persona.value, len(attempts)
+    walked = "; ".join(f"attempt {i}: {a['model']} {a['outcome']} (finish reason "
+                       f"{a.get('finish_reason') or 'not reported'})" for i, a in enumerate(attempts, 1))
+    unexpected = sorted(set(files) - set(task.assigned_files))[:UNEXPECTED_PATHS_SHOWN]
+    diag = Diagnostic(tool="schema", code=JUNIOR_FILES_MISSING, severity="error", file=f"<junior:{task.task_id}>",
+                      symbol=persona, source="precommit",
+                      message=f"junior task {task.task_id!r} ({persona}) did not return {len(missing)} assigned file(s) "
+                              f"after {n} attempts: {', '.join(missing)}. {walked}",
+                      detail=json.dumps({"missing": missing, "unexpected": unexpected}))
+    report = ValidationReport(status="FAIL", source="precommit", artifact_hash="", diagnostics=[diag],
+                              error_class=ErrorClass.CODE_DEFECT)
+    return StageError(report, f"{JUNIOR_FILES_MISSING}: junior task {task.task_id} ({persona}) after {n} attempts")
+
+
+def _finished_answer_end(task: JuniorTaskAssignment, finished: Dict[str, Any], attempts: List[Dict[str, Any]],
+                         cause: Optional[BaseException] = None) -> JuniorExecutionResult:
+    """The end of a junior whose last answer finished (was not cut off) and was not complete. `finished` holds either
+    its `missing` files and the `files` it had, or its JSON parser `error`: a typed error. The one exception is a
+    `result`: only extra files of the typed-infrastructure task are missing (a kept lead plan), so it succeeds and
+    names them."""
+    if finished.get("result") is not None:
+        logger.warning(f"Junior task {task.task_id} did not return {finished['missing']} in {len(attempts)} attempts; "
+                       f"its typed IaC intent is used and the build goes on without them.")
+        return finished["result"]
+    if "missing" in finished:
+        raise junior_files_missing_error(task, finished["missing"], finished["files"], attempts) from cause
+    raise json_output_invalid_error(task.task_id, task.persona.value, finished["error"], attempts) from cause
+
+
+# What stops the developer stage as it is (the handler re-raises each of them); any other error of a swarm task makes
+# the handler build with one single call instead.
+TYPED_STOPS = (*stage_deadline.STOP_ERRORS, GateError, StageError, DeveloperStageError)
+
+
+def _typed_stop_first(results: List[Any]) -> List[Any]:
+    """A wave's results with the first typed stop moved to the front. The wave raises the first error it meets, and an
+    untyped error of one task must never hide the typed stop of another. Without a typed stop: `results`, unchanged."""
+    stop = next((r for r in results if isinstance(r, TYPED_STOPS)), None)
+    return results if stop is None else [stop, *(r for r in results if r is not stop)]
+
+
+def _failure_code(exc: BaseException) -> str:
+    """What the swarm card's record says about a failed task: the typed code or reason, else the exception class.
+    Never message text."""
+    if isinstance(exc, StageError) and exc.report.diagnostics:
+        return exc.report.diagnostics[0].code
+    if isinstance(exc, (GateError, DeveloperStageError)):
+        return getattr(exc, "reason", None) or getattr(exc, "error_class", None) or type(exc).__name__
+    return type(exc).__name__
 
 
 def envelope_check(clean_json: str) -> Dict[str, Any]:
@@ -271,8 +402,9 @@ class SwarmDispatcher:
         self._state_lock = asyncio.Lock()
         # Lane 19 (27a): True once any junior model call returned a response (LLM_OUTPUT_INVALID vs LLM_UNAVAILABLE).
         self.any_model_answered = False
+        self.product_id: Optional[str] = None   # the workload of the running swarm (execute_phased_junior_swarm)
         self.envelope_checks: List[Dict[str, Any]] = []   # V6 results of every junior response (Step 1 S1-B)
-        # every typed JSON re-ask (S2-A A1, code RT F4): {kind, task_id, persona, attempt, model, files, error}; the
+        # every typed re-ask (S2-A A1, code RT F4): {kind, task_id, persona, attempt, model, files, error[, code]}; the
         # handler records them as repair_events entries (bounded by the junior's retries, not the repair budget)
         self.junior_reasks: List[Dict[str, Any]] = []
         self._repair_sleep = time.sleep                   # injectable (tests): repair transport backoff
@@ -339,7 +471,17 @@ class SwarmDispatcher:
     ) -> JuniorExecutionResult:
         """
         Executes a single Junior subagent in its isolated context window.
-        Includes bounded self-healing (up to 2 retries) before escalating to the Lead.
+        Includes bounded self-healing (up to 3 retries) before escalating to the Lead.
+
+        JUNIOR-FILES-COMPLETE: the last finished answer decides ("finished" = not cut off). It SUCCEEDS only with
+        every assigned file the platform does not write itself; without one it is SWARM.JUNIOR_FILES_MISSING. A
+        cut-off answer is never used: it is asked again, and when no finished answer follows the end is the shared
+        ModelOutputTruncatedError, never the untyped escalation. A call that failed gave no answer, so it never
+        decides a run that had a cut-off.
+
+        One exception: on a lead plan kept with extra files in the typed-infrastructure task
+        (lead_orchestrator._keep_plan) that junior is asked for them in the same attempts, and an answer that has
+        everything but them SUCCEEDS at the end, with the missing ones in `unreturned_files`.
         """
         system_instruction = resolve_junior_prompt(task.persona.value, db=self.db)
         intent_task = self.iac_intent is not None and task.persona == JuniorPersona.IAC_ENGINEER
@@ -402,17 +544,48 @@ class SwarmDispatcher:
         cascade_pos = 0
         body = prompt          # the task prompt plus any omitted-file notes
         reask = ""             # the current JSON re-ask note ("" when the last answer was valid JSON)
-        # TI5-TRUNC: the raised IaC-intent output cap once a truncated answer was re-asked (None: the first-attempt
-        # cap, IntentRun.max_output_tokens); it stays raised for the task's remaining attempts. Only intent tasks.
-        raised_cap: Optional[int] = None
+        # TI5-TRUNC: True once a truncated IaC-intent answer was re-asked with a raised output cap; it stays raised for
+        # the task's remaining attempts. Only intent tasks.
+        raised = False
         truncated_attempts = 0
+        required = [f for f in task.assigned_files if not is_platform_owned(f)]
+        may_be_missing = getattr(plan, "_intent_extra_files", frozenset()) if intent_task else frozenset()
+        finished: Optional[Dict[str, Any]] = None   # why the last answer is unusable; None when it was cut off
+        attempts: List[Dict[str, Any]] = []   # every unusable answer, for the typed ends
+
+        def record_attempt(model: str, outcome: str, **facts: Any) -> None:
+            attempts.append({"model": model, "outcome": outcome, **facts,
+                             "task_id": task.task_id, "persona": task.persona.value})
+
+        def result_of(files: Dict[str, str], tokens: int, prov: Dict[str, Any],
+                      unreturned: List[str]) -> JuniorExecutionResult:
+            return JuniorExecutionResult(
+                task_id=task.task_id,
+                persona=task.persona,
+                wave=task.wave,
+                files=files,
+                consumed_tokens=tokens,
+                duration_seconds=round(time.time() - start_time, 2),
+                status="SUCCEEDED",
+                rendered_prompt=prompt,
+                model=prov.get("model") or chosen_model,
+                model_fallback_reason=(prov.get("fallback_reason")
+                                       or (llm_cutoff.OUTCOME_TRUNCATED if truncated_attempts else None)),
+                model_attempts=list(prov.get("attempts") or []),
+                unreturned_files=unreturned,
+            )
+
+        def record_reask(attempt: int, model: str, error: str, files: List[str], **facts: Any) -> None:
+            self.junior_reasks.append({
+                "kind": "junior_reask", "task_id": task.task_id, "persona": task.persona.value,
+                "attempt": attempt + 1, "model": model, "files": list(files), "error": error[:500], **facts})
 
         for attempt in range(max_retries + 1):
             chosen_model = worker_models[min(cascade_pos, len(worker_models) - 1)]
             prompt = body + reask
             call_kwargs: Dict[str, Any] = {"intent_task": True} if intent_task else {}   # TI-3
-            if raised_cap is not None:
-                call_kwargs["intent_max_output_tokens"] = raised_cap
+            if raised:
+                call_kwargs["reask"] = True
             # SLOW-CALL-FALLBACK: a too-slow or transient answer walks down this task's cascade after the chosen model
             chosen_pos = worker_models.index(chosen_model)
             call_ctx: Dict[str, Any] = {"fallbacks": tuple(worker_models[chosen_pos + 1:]), "provenance": {}}
@@ -432,69 +605,81 @@ class SwarmDispatcher:
                                                   "fallback": False, "fallback_reason": None, "attempts": []}
                 reask = ""
 
-                # Check that at least one of assigned_files was produced
-                missing = [f for f in task.assigned_files if f not in files]
-                if missing and attempt < max_retries:
+                # Every assigned file the platform does not write itself: the path's presence, never its content
+                missing = [f for f in required if f not in files]
+                if missing:
+                    finish = call_ctx.get("finish_reason")
+                    record_attempt(chosen_model, "FILES_MISSING", finish_reason=finish)
+                    finished = {"missing": missing, "files": files}
+                    if may_be_missing.issuperset(missing):
+                        finished["result"] = result_of(files, consumed_tokens, prov, missing)
+                    if attempt == max_retries:
+                        break   # raised after the loop: `except Exception` retries here
+                    record_reask(attempt, chosen_model, f"{len(missing)} assigned file(s) missing; finish reason "
+                                                        f"{finish or 'not reported'}", missing,
+                                 code=JUNIOR_FILES_MISSING)
                     logger.warning(f"Task {task.task_id} omitted files {missing} on attempt {attempt + 1}. Retrying...")
                     body += f"\n\nERROR: You omitted the following required files: {missing}. Generate ALL assigned files."
                     cascade_pos += 1
                     continue
 
-                duration = time.time() - start_time
-                return JuniorExecutionResult(
-                    task_id=task.task_id,
-                    persona=task.persona,
-                    wave=task.wave,
-                    files=files,
-                    consumed_tokens=consumed_tokens,
-                    duration_seconds=round(duration, 2),
-                    status="SUCCEEDED",
-                    rendered_prompt=prompt,
-                    model=prov.get("model") or chosen_model,
-                    model_fallback_reason=prov.get("fallback_reason"),
-                    model_attempts=list(prov.get("attempts") or []),
-                )
+                return result_of(files, consumed_tokens, prov, [])
             except JuniorOutputTruncated as e:
-                # TI5-TRUNC (owner 10-25): a cut-off IaC-intent answer is re-asked ONCE, to the same model, with the
-                # output cap raised to min(developer limit, 2 x intent cap) and a note naming the truncation (not the
-                # JSON-escape note). A second truncation, or one with no attempt left, is a typed stop.
+                # A cut-off answer is asked again with a note naming the truncation (not the JSON-escape note). The
+                # IaC-intent junior (TI5-TRUNC, owner 10-25): ONCE, the same model, its output cap raised. Any other
+                # junior already sends its model's own bound: the next model of the cascade (the last one again when
+                # there is none), within the existing retries. Split on the task, never on self.iac_intent alone.
                 last_error = str(e)
+                finished = None
                 truncated_attempts += 1
+                attempts.append({**e.record, "task_id": task.task_id, "persona": task.persona.value})
                 logger.warning(f"Junior task {task.task_id} answer was cut off at the output token cap on attempt "
                                f"{attempt + 1}/{max_retries + 1} with model '{chosen_model}': {e}")
-                if raised_cap is None and attempt < max_retries:
-                    raised_cap = min(e.developer_limit, 2 * int(self.iac_intent.max_output_tokens))
-                    reask = TRUNCATION_REASK
-                    self.junior_reasks.append({
-                        "kind": "junior_reask", "task_id": task.task_id, "persona": task.persona.value,
-                        "attempt": attempt + 1, "model": chosen_model, "files": list(task.assigned_files),
-                        "error": str(e)[:500], "code": JSON_OUTPUT_TRUNCATED, "max_output_tokens": raised_cap})
+                if attempt == max_retries or raised:
+                    raise self._junior_cutoff_error(attempts, trace_id) from e
+                reask = TRUNCATION_REASK
+                if intent_task:
+                    raised = True
+                    new_cap = self._intent_call(chosen_model, e.settings_limit, reask=True).cap
+                    record_reask(attempt, chosen_model, str(e), task.assigned_files, code=JSON_OUTPUT_TRUNCATED,
+                                 max_output_tokens=new_cap)
                     logger.warning(f"{JSON_OUTPUT_TRUNCATED}: re-asking junior task {task.task_id} once with output "
-                                   f"cap {raised_cap} (was {e.cap})")
-                    continue
-                raise json_output_truncated_error(task.task_id, task.persona.value, e, attempt + 1,
-                                                  reasked=raised_cap is not None)
+                                   f"cap {new_cap} (was {e.cap})")
+                else:
+                    cascade_pos += 1
+                    record_reask(attempt, chosen_model, str(e), task.assigned_files, code=JSON_OUTPUT_TRUNCATED,
+                                 cap_hit=e.cap)
             except JuniorEnvelopeInvalid as e:
                 # S2-A A1 (register HS-61): a V6 failure is re-asked WITH the parser's message, to the same model
                 # (cascade_pos is not advanced), not re-sent blindly; it is not transient, so there is no backoff.
                 last_error = str(e)
+                finished = {"error": last_error}
                 invalid_json_attempts += 1
+                record_attempt(chosen_model, "INVALID_JSON", finish_reason=call_ctx.get("finish_reason"))
                 logger.warning(f"Junior task {task.task_id} returned invalid JSON on attempt {attempt + 1}/"
                                f"{max_retries + 1} with model '{chosen_model}': {e}")
                 if attempt < max_retries:
                     reask = JSON_REASK.format(error=e.error[:500])
-                    self.junior_reasks.append({
-                        "kind": "junior_reask", "task_id": task.task_id, "persona": task.persona.value,
-                        "attempt": attempt + 1, "model": chosen_model, "files": list(task.assigned_files),
-                        "error": e.error[:500]})
+                    record_reask(attempt, chosen_model, e.error, task.assigned_files)
                     continue
                 break
+            except LlmFallbackExhausted as e:
+                if not truncated_attempts:
+                    raise
+                # no model of this attempt answered, after a cut-off: the last answer decides, as after the loop
+                record_attempt(e.attempts[-1].model if e.attempts else chosen_model, "TRANSPORT",
+                               walk=[a.outcome for a in e.attempts])
+                if finished is not None:
+                    return _finished_answer_end(task, finished, attempts, e)
+                raise self._junior_cutoff_error(attempts, trace_id) from e
             except DeveloperStageError:
                 raise  # lane 19 (27a): no LLM -> fail loudly on the first attempt; never retried or re-wrapped
             except stage_deadline.STOP_ERRORS:
                 raise  # STAGE-DEADLINE: a stopped stage is never retried or escalated
             except Exception as e:
                 last_error = str(e)
+                record_attempt(chosen_model, "TRANSPORT", finish_reason=call_ctx.get("finish_reason"),
+                               error_type=type(e).__name__)
                 logger.warning(f"Junior task {task.task_id} failed attempt {attempt + 1}/{max_retries + 1} with model '{chosen_model}': {e}")
                 if attempt < max_retries:
                     if is_transient_vertex_error(e):
@@ -513,16 +698,29 @@ class SwarmDispatcher:
                 else:
                     break
 
-        if invalid_json_attempts + truncated_attempts == max_retries + 1:
-            # every attempt was invalid JSON (TI5-TRUNC: or the one re-asked truncation): a typed CODE_DEFECT, never
-            # a silent drop of the swarm (HS-61)
-            raise json_output_invalid_error(task.task_id, task.persona.value, last_error or "", max_retries + 1)
+        # The last answer decides. Without a cut-off two ends are typed, as before: the last attempt missed files, or
+        # every attempt was invalid JSON (never a silent drop of the swarm, HS-61); any other mix escalates.
+        if finished is not None and (truncated_attempts or attempts[-1]["outcome"] == "FILES_MISSING"
+                                     or invalid_json_attempts == max_retries + 1):
+            return _finished_answer_end(task, finished, attempts)
+        if truncated_attempts:   # a cut-off never reaches the untyped escalation (the single-call build)
+            raise self._junior_cutoff_error(attempts, trace_id)
         # If retries failed, escalate to Lead Developer
         logger.error(f"Task {task.task_id} exhausted {max_retries} retries. Escalating to Staff Lead Developer.")
         raise PoisonedContractEscalationError(
             f"Task '{task.task_id}' ({task.persona}) failed repeatedly: {last_error}. "
             "Escalated to Staff Lead Developer for contract amendment."
         )
+
+    def _junior_cutoff_error(self, attempts: List[Dict[str, Any]],
+                             trace_id: Optional[str]) -> llm_cutoff.ModelOutputTruncatedError:
+        return llm_cutoff.ModelOutputTruncatedError(site="swarm_junior", stage="developer", settings_role="Developer",
+                                                    attempts=attempts, product_id=self.product_id, trace_id=trace_id)
+
+    def _intent_call(self, m: str, settings_limit: int, *, reask: bool) -> IntentCall:
+        """`_intent_call_cap` with this dispatch's IntentRun values."""
+        return _intent_call_cap(m, settings_limit, int(self.iac_intent.max_output_tokens),
+                                thinking_budget=int(self.iac_intent.thinking_budget), reask=reask)
 
     async def _call_gemini_with_backoff(
         self,
@@ -531,12 +729,12 @@ class SwarmDispatcher:
         model_name: str,
         trace_id: Optional[str] = None,
         intent_task: bool = False,
-        intent_max_output_tokens: Optional[int] = None,
+        reask: bool = False,
     ) -> tuple[Dict[str, str], int]:
         """Calls Gemini API with rate-limiting and error recovery. TI-3: `intent_task` = the IaC persona on the
-        typed-intent path (response_json_schema when the setting asks for it). TI5-TRUNC: `intent_max_output_tokens`
-        = the raised intent cap of the one truncation re-ask (None: IntentRun.max_output_tokens); an intent answer
-        whose finish reason is MAX_TOKENS raises JuniorOutputTruncated before any JSON parse.
+        typed-intent path (response_json_schema when the setting asks for it). TI5-TRUNC: `reask` = the intent call
+        after the one truncation re-ask (a raised output cap, `_intent_call_cap`). Any junior's answer whose finish
+        reason is MAX_TOKENS raises JuniorOutputTruncated before any JSON parse.
 
         SLOW-CALL-FALLBACK (owner 11-13): the call walks `model_name` then the task's fallback models (`_JUNIOR_CALL`,
         set by invoke_junior_worker; a direct caller walks `model_name` alone) through
@@ -572,11 +770,11 @@ class SwarmDispatcher:
                 temperature=0.2,
                 max_output_tokens=limit,
             )
+            sized: Optional[IntentCall] = None
             if intent_call:
                 # TI-3 cost (smoke diagnosis 10-20): a bounded thinking budget and output bound for the IaC intent call
-                intent_cap = (self.iac_intent.max_output_tokens if intent_max_output_tokens is None
-                              else intent_max_output_tokens)   # TI5-TRUNC: the raised cap of the truncation re-ask
-                config_kwargs["max_output_tokens"] = min(int(limit), int(intent_cap))
+                sized = self._intent_call(m, settings_token_limit, reask=reask)
+                config_kwargs["max_output_tokens"] = sized.cap
                 tc = thinking_config_for(m, int(self.iac_intent.thinking_budget), Purpose.DEVELOPER, types=types)
                 if tc is not None:
                     config_kwargs["thinking_config"] = tc
@@ -588,7 +786,7 @@ class SwarmDispatcher:
                     config_kwargs["thinking_config"] = tc
             cfg = types.GenerateContentConfig(**adapt_generate_config_kwargs(m, Purpose.DEVELOPER, config_kwargs,
                                                                              types=types))
-            built[m] = {"limit": limit, "kwargs": config_kwargs, "config": cfg}
+            built[m] = {"limit": limit, "kwargs": config_kwargs, "config": cfg, "intent": sized}
             return cfg
 
         # SLOW-CALL-FALLBACK (owner 11-13): each attempt is bounded by its purpose's timeout (and the stage deadline);
@@ -657,6 +855,8 @@ class SwarmDispatcher:
         config_kwargs = built[model_name]["kwargs"]
         genai_config = built[model_name]["config"]
         self.any_model_answered = True
+        if call_ctx is not None:   # for the attempt records: a name, or None when the answer reports none
+            call_ctx["finish_reason"] = llm_cutoff.finish_reason_name(response)
 
         if trace_id and self.db:
             try:
@@ -666,25 +866,31 @@ class SwarmDispatcher:
             except Exception as t_err:
                 logger.debug(f"Failed to record developer swarm tokens: {t_err}")
 
-        if response and hasattr(response, "candidates") and response.candidates:
-            candidate = response.candidates[0]
-            finish_reason = getattr(candidate, "finish_reason", None)
-            # TI5-TRUNC: the API's typed finish reason (a str enum: a recorded "MAX_TOKENS" compares equal), exact
-            # equality; the log prints the cap actually sent, not the developer limit.
-            if isinstance(finish_reason, str) and finish_reason == types.FinishReason.MAX_TOKENS:
-                usage = getattr(response, "usage_metadata", None)
-                thoughts = _token_count(usage, "thoughts_token_count")
-                answer = _token_count(usage, "candidates_token_count")
-                sent_cap = getattr(genai_config, "max_output_tokens", None) or config_kwargs["max_output_tokens"]
-                logger.critical(
-                    f"TOKEN_LIMIT_EXCEEDED: Swarm worker model '{model_name}' reached output token limit ({sent_cap}; "
-                    f"thinking tokens {thoughts}, answer tokens {answer}). File generation truncated."
-                )
+        if llm_cutoff.is_cut_off(response):   # the API's typed finish reason, exact; never the answer's text
+            usage = getattr(response, "usage_metadata", None)
+            thoughts = _token_count(usage, "thoughts_token_count")
+            answer = _token_count(usage, "candidates_token_count")
+            # the log prints the cap actually sent, not the developer limit
+            sent_cap = getattr(genai_config, "max_output_tokens", None) or config_kwargs["max_output_tokens"]
+            logger.critical(
+                f"TOKEN_LIMIT_EXCEEDED: Swarm worker model '{model_name}' reached output token limit ({sent_cap}; "
+                f"thinking tokens {thoughts}, answer tokens {answer}). File generation truncated."
+            )
+            # measured like every junior response (Step 1 S1-B V6), without parsing the cut-off text
+            self.envelope_checks.append({"ok": False, "error": f"{JSON_OUTPUT_TRUNCATED}: finish reason "
+                                                              f"MAX_TOKENS at cap {sent_cap}"})
+
+            def cap_at(settings_limit: int) -> int:
                 if intent_call:
-                    # measured like every junior response (Step 1 S1-B V6), without parsing the cut-off text
-                    self.envelope_checks.append({"ok": False, "error": f"{JSON_OUTPUT_TRUNCATED}: finish reason "
-                                                                      f"MAX_TOKENS at cap {sent_cap}"})
-                    raise JuniorOutputTruncated(sent_cap, developer_token_limit, thoughts, answer)
+                    return self._intent_call(model_name, settings_limit, reask=reask).cap
+                return max_output_tokens_for(model_name, settings_limit, Purpose.DEVELOPER)
+
+            record = _cut_off_attempt(model_name, response, genai_config, settings_token_limit, cap_at)
+            if intent_call:   # the intent's own budget, never the platform's `thinking_budget` above
+                record.update(_intent_room(model_name, built[model_name]["intent"],
+                                           int(self.iac_intent.thinking_budget)))
+            raise JuniorOutputTruncated(sent_cap, developer_token_limit, thoughts, answer,
+                                        settings_limit=settings_token_limit, record=record)
 
         tokens = 3000
         if hasattr(response, "usage_metadata") and response.usage_metadata:
@@ -888,6 +1094,7 @@ class SwarmDispatcher:
         6. Persists individual junior traces to stage_traces for Glass Pane inspection.
         7. Meters tokens against the FinOps envelope.
         """
+        self.product_id = product_id
         staged_repository_tree: Dict[str, str] = {}
         cumulative_tokens = 0
 
@@ -1000,9 +1207,18 @@ class SwarmDispatcher:
                     if deps and self.read_view is not None:   # COMMITTED-READ-VIEW: what the commit will hold
                         deps = await self._committed_deps(task, deps)
                     try:
-                        result = await self.invoke_junior_worker(task, plan, deps, model_name, trace_id=trace_id)
-                    except TypeError:
-                        result = await self.invoke_junior_worker(task, plan, deps, model_name)
+                        try:
+                            result = await self.invoke_junior_worker(task, plan, deps, model_name, trace_id=trace_id)
+                        except TypeError:
+                            result = await self.invoke_junior_worker(task, plan, deps, model_name)
+                    except stage_deadline.STOP_ERRORS:
+                        raise
+                    except Exception as task_err:   # the swarm card shows the failed task; the error is unchanged
+                        async with self._state_lock:
+                            self._update_task_state(swarm_state, wave_idx, task.task_id, "FAILED",
+                                                    error_message=_failure_code(task_err))
+                            self._persist_swarm_state(trace_id, swarm_state)
+                        raise
 
                     # Update task status to SUCCEEDED under state lock
                     async with self._state_lock:
@@ -1019,7 +1235,9 @@ class SwarmDispatcher:
                             "model": getattr(result, "model", None) or model_name,
                             "primary_model": model_name,
                             "fallback": bool(getattr(result, "model", None)) and result.model != model_name,
-                            "fallback_reason": getattr(result, "model_fallback_reason", None)})
+                            "fallback_reason": getattr(result, "model_fallback_reason", None),
+                            **({"unreturned_files": list(result.unreturned_files)}
+                               if getattr(result, "unreturned_files", None) else {})})
                     self._persist_junior_stage_trace(trace_id, task, result)
                     stage_deadline.mark("developer.junior_done", task_completed=task.task_id,
                                         seconds=result.duration_seconds)
@@ -1027,9 +1245,12 @@ class SwarmDispatcher:
 
             wave_results = await asyncio.gather(*[_run_task(t) for t in current_tasks], return_exceptions=True)
 
-            for item in wave_results:
+            for item in _typed_stop_first(wave_results):
                 if isinstance(item, Exception):
                     logger.error(f"Wave {wave_num} encountered fatal error: {item}")
+                    for other in wave_results:
+                        if isinstance(other, Exception) and other is not item:
+                            logger.error(f"Wave {wave_num}: another task failed too: {type(other).__name__}: {other}")
                     if wave_idx < len(swarm_state["waves"]):
                         swarm_state["waves"][wave_idx]["status"] = "FAILED"
                     self._persist_swarm_state(trace_id, swarm_state)
@@ -1096,6 +1317,7 @@ class SwarmDispatcher:
         elapsed: float = 0.0,
         model: Optional[str] = None,
         fallback_reason: Optional[str] = None,
+        error_message: Optional[str] = None,
     ) -> None:
         if wave_idx < len(swarm_state.get("waves", [])):
             for t in swarm_state["waves"][wave_idx].get("tasks", []):
@@ -1108,6 +1330,8 @@ class SwarmDispatcher:
                     if model:   # SLOW-CALL-FALLBACK: the model that wrote the task's files
                         t["model"] = model
                         t["fallback_reason"] = fallback_reason
+                    if error_message:
+                        t["error_message"] = error_message
                     break
 
     def _persist_swarm_state(self, trace_id: Optional[str], swarm_state: Dict[str, Any]) -> None:
@@ -1154,6 +1378,7 @@ class SwarmDispatcher:
                 "model": getattr(res, "model", None),
                 "model_fallback_reason": getattr(res, "model_fallback_reason", None),
                 "model_attempts": list(getattr(res, "model_attempts", None) or []),
+                "unreturned_files": list(getattr(res, "unreturned_files", None) or []),
             }
             traces = self.db.collection("pipeline_executions").document(trace_id).collection("stage_traces")
             # STAGE-TRACE-BY-TASK (owner 11-13): one record per task, so two tasks of one persona (11-13 ex08: wave 1

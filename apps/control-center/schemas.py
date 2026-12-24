@@ -936,6 +936,7 @@ class WorkloadDetailsResponse(BaseModel):
     iac_intent_warnings: List[Dict[str, Any]] = Field(default_factory=list, description="TI-3i: typed IaC intent entries the last generate-mode build removed as not expressible (IAC.TYPE_NOT_ALLOWED / IAC.MODULE_UNKNOWN)")
     runtime_env_advisories: List[Dict[str, Any]] = Field(default_factory=list, description="RUNTIME-ENV-CONTRACT-CHECK: environment variables a service's code reads that the platform does not set on it (ENV.READ_NOT_PROVIDED), or services whose platform-set variables are not known (ENV.PROVIDED_SET_UNKNOWN); warnings from the last passing build, never block")
     runtime_env_advisories_total: int = Field(default=0, description="RUNTIME-ENV-CONTRACT-CHECK: the number of findings of the last passing build (the list keeps at most 50)")
+    push_receiver_advisories: List[Dict[str, Any]] = Field(default_factory=list, description="PUSH-RECEIVER-INTERNAL: services the last full build made internal push receivers, so the app's users can no longer call them (ACCESS.PUSH_RECEIVER_NARROWED: code, service, message); information only, never blocks")
     # --- Autonomous Sandbox Lifespan Fields ---
     is_sandbox: bool = Field(default=False, description="True if workload is an ephemeral sandbox")
     sandbox_ttl_days: Optional[int] = Field(default=30, description="Configured sandbox lifespan in days")

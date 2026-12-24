@@ -199,6 +199,9 @@ PRE_AC3_PERSONA_SHA = {   # origin/main 30270c8
     "FRONTEND_ENGINEER": "2e78cb269dffd933b80eefa599b67c537ae306681bfc22661f2907177d56d8ab",
     "IAC_ENGINEER": "9e1f9c976b9a29cfface57737798408c803dae9fb95e31208e462aa6bf16c1ef",
 }
+# PUSH-RECEIVER-INTERNAL (owner 2026-12-17): the backend persona's one line about a push receiver's route
+PUSH_RECEIVER_BACKEND_LINE = ("     - When the dispatch names a push receiver service, its push route goes in that "
+                              "service's code.\n")
 AC3_RULE = ("   - Python 3.13: write several context managers in one `with` inside parentheses, e.g. "
             "`with (patch(a) as x, patch(b) as y):`, or as nested `with` blocks; a `with` line never ends with a "
             "comma.\n")
@@ -222,7 +225,9 @@ def test_ac3_other_persona_prompts_are_byte_identical():
     assert prompt_registry.LOCAL_PROMPTS_MAP["BACKEND_ENGINEER"].count(SCHEMAS_BACKEND_NEW) == 1
     # OVERBROAD-SECRET-GRANT (owner 11-14): the IaC persona differs from the pin only by its one scoped-grant edit
     assert prompt_registry.LOCAL_PROMPTS_MAP["IAC_ENGINEER"].count(OVERBROAD_IAC_NEW) == 1
-    got = {k: _sha(v.replace(SCHEMAS_BACKEND_NEW, SCHEMAS_BACKEND_OLD).replace(OVERBROAD_IAC_NEW, OVERBROAD_IAC_OLD))
+    assert prompt_registry.LOCAL_PROMPTS_MAP["BACKEND_ENGINEER"].count(PUSH_RECEIVER_BACKEND_LINE) == 1
+    got = {k: _sha(v.replace(SCHEMAS_BACKEND_NEW, SCHEMAS_BACKEND_OLD).replace(OVERBROAD_IAC_NEW, OVERBROAD_IAC_OLD)
+                   .replace(PUSH_RECEIVER_BACKEND_LINE, ""))
            for k, v in prompt_registry.LOCAL_PROMPTS_MAP.items() if k != "TEST_ENGINEER"}
     assert got == PRE_AC3_PERSONA_SHA
 

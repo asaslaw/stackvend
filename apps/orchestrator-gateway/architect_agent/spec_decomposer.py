@@ -44,6 +44,25 @@ from gate_errors import OperatorActionRequiredError
 logger = logging.getLogger("castor-spec-decomposer")
 
 
+MAX_RECORDED_TITLE_CHARS = 120   # a domain title is a heading of the specification, of any length
+
+
+def _cut_off_attempt(model: str, response: Any, config: Any, domain_title: str) -> Dict[str, Any]:
+    """CUTOFF-TYPED-END: the record of one cut-off domain answer, with its domain and the thinking level this request
+    sent (None when it sent none). The call sends no output bound, so no token limit can raise one."""
+    import llm_cutoff
+    level = None
+    try:
+        from shared.gemini_model_config import Purpose, thinking_level_for
+        if llm_cutoff.config_has_thinking_level(config):
+            level = "unknown"   # a level was sent: lowering it can help even when its name cannot be read
+            level = thinking_level_for(Purpose.AUXILIARY)
+    except Exception as e:  # noqa: BLE001 - the level is advice: losing it never loses the cut-off itself
+        logger.warning(f"Thinking level unavailable for domain map model '{model}' ({type(e).__name__})")
+    return {**llm_cutoff.cut_off_record(model, response, config, thinking_level=level, limit_raises_cap=False),
+            "domain": domain_title[:MAX_RECORDED_TITLE_CHARS]}
+
+
 class SpecTooLargeError(OperatorActionRequiredError):
     """RT14-06: the specification splits into more domain chunks than MAX_DOMAIN_CHUNKS, so map-reduce would make an
     unbounded number of model calls. Typed (OPERATOR_ACTION_REQUIRED, 409, reason ARCHITECT_SPEC_TOO_LARGE): the
@@ -146,10 +165,14 @@ class ChunkedSpecDecomposer:
         product_id: str,
         global_context_summary: str,
         context: Optional[ArchitectContext] = None,
+        trace_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Maps a single architectural domain chunk into concrete services, infra, and code tasks. `context` (RT14-06):
         the run's ArchitectContext; its blocks (organization policies, operator REWORK guidance, current topology,
-        quota) are in every map prompt, exactly as the single-turn path renders them."""
+        quota) are in every map prompt, exactly as the single-turn path renders them.
+
+        CUTOFF-TYPED-END: an answer cut off at the model's output limit raises ModelOutputTruncatedError (it is never
+        read, and never replaced by the fallback sub-plan); `trace_id` is for that error's details."""
         domain_title = domain_chunk.get("domain_title", "General Domain")
         content = domain_chunk.get("content", "")
 
@@ -179,24 +202,36 @@ class ChunkedSpecDecomposer:
         if not self.genai_client:
             return self._fallback_domain_subplan(domain_title, product_id)
 
+        import llm_cutoff   # CUTOFF-TYPED-END (gateway root module)
         import stage_deadline   # STAGE-DEADLINE (gateway root module)
         stage_deadline.checkpoint("architect.domain_map")   # outside the try: a stop is never a fallback sub-plan
         try:
             from google.genai import types
             from shared.gemini_model_config import Purpose, adapt_generate_config_kwargs  # Argon compat 10-14
+            cfg = types.GenerateContentConfig(**adapt_generate_config_kwargs(
+                self.model_name, Purpose.AUXILIARY, dict(response_mime_type="application/json", temperature=0.1),
+                types=types))
             response = self.genai_client.models.generate_content(
                 model=self.model_name,
                 contents=prompt,
-                config=stage_deadline.bound_llm_config(types.GenerateContentConfig(**adapt_generate_config_kwargs(
-                    self.model_name, Purpose.AUXILIARY, dict(response_mime_type="application/json", temperature=0.1),
-                    types=types)), "architect.domain_map", types=types),
+                config=stage_deadline.bound_llm_config(cfg, "architect.domain_map", types=types),
             )
+            finish = llm_cutoff.finish_reason_name(response)
+            if finish == llm_cutoff.FINISH_MAX_TOKENS:   # one model, no cascade: the stage stops, no later domain call
+                raise llm_cutoff.ModelOutputTruncatedError(
+                    site="architect.domain_map", stage="architect", settings_role="Other",
+                    attempts=[_cut_off_attempt(self.model_name, response, cfg, domain_title)],
+                    product_id=product_id, trace_id=trace_id)
+            if finish != llm_cutoff.FINISH_STOP:   # only a finished answer is read
+                logger.warning(f"Domain map for '{domain_title}' did not finish (finish reason {finish}); "
+                               f"using deterministic fallback subplan.")
+                return self._fallback_domain_subplan(domain_title, product_id)
             raw = response.text.strip() if response and response.text else "{}"
             raw = re.sub(r"^```json\s*", "", raw)
             raw = re.sub(r"\s*```$", "", raw)
             subplan = json.loads(raw)
             return subplan
-        except stage_deadline.STOP_ERRORS:
+        except (*stage_deadline.STOP_ERRORS, llm_cutoff.ModelOutputTruncatedError):
             raise
         except Exception as e:
             logger.warning(f"Domain map failed for '{domain_title}' ({e}); using deterministic fallback subplan.")
@@ -432,9 +467,10 @@ class ChunkedSpecDecomposer:
         spec_text: str,
         product_id: str,
         context: Optional[ArchitectContext] = None,
+        trace_id: Optional[str] = None,
     ) -> ArchitecturePlanDAG:
         """Master Map-Reduce orchestrator for enterprise specifications. `context` (RT14-06): the run's
-        ArchitectContext, rendered into every map prompt."""
+        ArchitectContext, rendered into every map prompt. `trace_id`: for a typed error's details only."""
         logger.info(f"Initiating Map-Reduce decomposition for '{product_id}' ({len(spec_text):,} characters)...")
 
         # 1. Chunking
@@ -452,7 +488,7 @@ class ChunkedSpecDecomposer:
         # 2. Mapping
         subplans = []
         for chunk in domain_chunks:
-            sp = self.map_domain_subplan(chunk, product_id, global_summary, context=context)
+            sp = self.map_domain_subplan(chunk, product_id, global_summary, context=context, trace_id=trace_id)
             subplans.append(sp)
 
         # 3. Reducing
