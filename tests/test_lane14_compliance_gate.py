@@ -810,13 +810,15 @@ def test_rt_f5_projection_tables_mirror_the_server(tf, compliance):
     assert cg.CMEK_ATTRIBUTE_PATHS == pg.CMEK_ATTRIBUTE_PATHS
     assert tuple(cg.PROJECTED_LOCATION_ATTRIBUTES) == tuple(pg.LOCATION_ATTRIBUTES)
     assert cg.PROJECTED_TYPE_ATTRIBUTES[pg.AUDIT_CONFIG_TYPE] == ("service", "audit_log_config")
-    for t in pg.RUN_IAM_MEMBER_TYPES:
-        assert set(cg.PROJECTED_TYPE_ATTRIBUTES[t]) == {"role", "member"}
-    for t in pg.RUN_IAM_BINDING_TYPES:
-        assert set(cg.PROJECTED_TYPE_ATTRIBUTES[t]) == {"role", "members"}
-    for t in pg.RUN_IAM_POLICY_TYPES:
-        assert cg.PROJECTED_TYPE_ATTRIBUTES[t] == ("policy_data",)
-    assert set(cg.PROJECTED_TYPE_ATTRIBUTES[pg.CLOUD_RUN_V2_SERVICE]) == {"iap_enabled", "invoker_iam_disabled", "ingress"}
+    # PUSH-RECEIVER-INTERNAL: each Cloud Run IAM type also sends its parent (v2 `name`, v1 `service`) and its project.
+    for types, read in ((pg.RUN_IAM_MEMBER_TYPES, {"role", "member"}), (pg.RUN_IAM_BINDING_TYPES, {"role", "members"}),
+                        (pg.RUN_IAM_POLICY_TYPES, {"policy_data"})):
+        for t in types:
+            assert set(cg.PROJECTED_TYPE_ATTRIBUTES[t]) == read | {pg.RUN_IAM_PARENT_ATTRIBUTE[t], "project"}
+    assert set(cg.PROJECTED_TYPE_ATTRIBUTES[pg.CLOUD_RUN_V2_SERVICE]) == {"iap_enabled", "invoker_iam_disabled",
+                                                                          "ingress", "name", "project"}
+    assert cg.PROJECTED_TYPE_ATTRIBUTES[pg.PUSH_SUBSCRIPTION] == ("project",)
+    assert cg.GATE_NESTED_PATHS == pg.GATE_NESTED_PATHS
 
 
 def test_rt_f5_only_read_attributes_leave_the_runner_and_decisions_are_unchanged(monkeypatch, tf, compliance):

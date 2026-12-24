@@ -292,12 +292,14 @@ def test_private_iam_and_no_record_read_nothing_and_report_none(monkeypatch, mod
     assert persisted[0]["args"][0]["access_mode_basis"] == mode   # FD-281 §7.5: the mode read is recorded
 
 
-def test_private_iap_reports_every_push_target(monkeypatch):
-    """FD-281 step 1 (flipped from r1's miss): a PRIVATE_IAP record under a public decision deploys behind IAP, so
-    example 06's push worker is named with the push-into-IAP code; one compute-record read."""
-    res, persisted, db = _audit(monkeypatch, mode="PRIVATE_IAP")
+@pytest.mark.parametrize("raw, named", [(EX06, []), (HTTP_CALLEE, ["internal-core"])], ids=["receiver", "http callee"])
+def test_private_iap_reports_every_push_target_iap_fronts(monkeypatch, raw, named):
+    """FD-281 step 1 (flipped from r1's miss): a PRIVATE_IAP record under a public decision deploys behind IAP, so a
+    push target is named with the push-into-IAP code; one compute-record read. Option A: example 06's push-only worker
+    is rendered as an internal receiver without IAP, so it is not named any more."""
+    res, persisted, db = _audit(monkeypatch, mode="PRIVATE_IAP", raw=raw)
     assert [(a["code"], a["service"]) for a in res.access_advisories] == [
-        ("ACCESS.PUSH_UNDELIVERED_IAP", "warehouse-fulfillment")]
+        ("ACCESS.PUSH_UNDELIVERED_IAP", s) for s in named]
     assert db.reads == 1 and persisted[0]["args"][0]["access_advisories"] == res.access_advisories
     assert persisted[0]["args"][0]["access_mode_basis"] == "PRIVATE_IAP"
 

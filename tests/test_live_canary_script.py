@@ -24,7 +24,8 @@ forge a RESULT line).
 FD-281 (--push-checks / --expect-push, opt-in): every verdict from the committed live fixture
 (tests/fixtures/fd281_push), the host set from every confirmed service (both run.app forms), look-alike endpoints
 counted and never contacted, refused names, permission and unavailable reads (exit 5, never a verdict), paging, the
-re-read, the window, exit 7 and the precedence 4 > 5 > 7 > 6 > 0, the wrapper flags; the default run makes no push read.
+re-read, the window, every verdict but PUSH_DELIVERED is exit 4 with --expect-push (never 7), the precedence
+4 > 5 > 6 > 0, the wrapper flags; the default run makes no push read.
 """
 import hermetic_guard  # noqa: F401,E402  (must stay the first import: tests/hermetic_guard.py)
 
@@ -1890,14 +1891,14 @@ class TestPushChecks(_Harness):
         self.assertTrue(r.stdout.rstrip("\n").splitlines()[-1].startswith("RESULT: "), r.stdout)
 
     # ------------------------------------------------------------------------------------------- the verdicts
-    def test_iap_limit_from_the_fixture_exits_7_with_expect_push(self):
+    def test_iap_limit_from_the_fixture_fails_with_expect_push(self):
         r = self.run_push(push_routes(), "--push-checks", "--expect-push")
-        self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
         self.assertIn(f"canary-svc  subscription {SUB}: PUSH_REFUSED_IAP_LIMIT  {IAP_PAIR_LINE}", r.stdout)
         self.assertIn("window ", r.stdout)
         self.assertIn("(no completed_at on the run record: the last 60 minutes)", r.stdout)
         [result] = self.result_lines(r.stdout)
-        self.assertTrue(result.startswith("RESULT: DEPLOYED, PUSH_REFUSED_IAP_LIMIT, health DEPLOYED, "
+        self.assertTrue(result.startswith("RESULT: FAIL (PUSH_REFUSED_IAP_LIMIT), health DEPLOYED, "
                                           "HEALTH_NOT_PROBED_PRIVATE_IAP ("), result)
         self.assertRegex(r.stdout, r"\n  push +PUSH_REFUSED_IAP_LIMIT\n")
         self.assertEqual(len([c for c in self.push_reads() if SUBS_READ in c["url"]]), 1)
@@ -1974,7 +1975,7 @@ class TestPushChecks(_Harness):
         series = {"timeSeries": [ts for sid in ("sub-uri-form", "sub-urls-form", "sub-upper-case")
                                  for ts in fixture_series(sub_id=sid)["timeSeries"]]}
         r = self.run_push(push_routes(subs=[200, subs], series=[200, series]), "--expect-push")
-        self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
         for sid in ("sub-uri-form", "sub-urls-form", "sub-upper-case"):
             self.assertIn(f"canary-svc  subscription {sid}: PUSH_REFUSED_IAP_LIMIT  {IAP_PAIR_LINE}", r.stdout)
         self.assertNotIn("PUSH_ENDPOINT_OUTSIDE_WORKLOAD", r.stdout)
@@ -2075,7 +2076,7 @@ class TestPushChecks(_Harness):
         s_page1 = {"timeSeries": [], "nextPageToken": "s2"}
         extra = [("pageToken=p%2F2", [[200, page2]]), ("pageToken=s2", [[200, fixture_series()]])]
         r = self.run_push(push_routes(subs=[200, page1], series=[200, s_page1], extra=extra), "--expect-push")
-        self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
         subs = [c["url"] for c in self.push_reads() if SUBS_READ in c["url"]]
         self.assertEqual(len(subs), 2)
         self.assertTrue(subs[1].endswith("&pageToken=p%2F2"))
@@ -2128,14 +2129,14 @@ class TestPushChecks(_Harness):
         run = run_doc("SUCCEEDED", "COMPLETE", stages, outputs={"service_url": SERVICE_URL},
                       completed_at=done.strftime("%Y-%m-%dT%H:%M:%SZ"))
         r = self.run_push([("documents:runQuery", [[200, run]])] + push_routes(), "--expect-push")
-        self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
         start = (done - datetime.timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
         self.assertIn(f"window {start} .. now  (one minute before the run record's completed_at)", r.stdout)
         [series] = [c["url"] for c in self.push_reads() if SERIES_READ in c["url"]]
         self.assertRegex(series, r"aggregation\.alignmentPeriod=18[0-9]{2}s")
         r = self.run_push([("documents:runQuery", [[200, run]])] + push_routes(), "--expect-push",
                           "--push-window-min", "15")
-        self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
         self.assertIn("(--push-window-min 15)", r.stdout)
         [series] = [c["url"] for c in self.push_reads() if SERIES_READ in c["url"]]
         self.assertIn("aggregation.alignmentPeriod=900s", series)
@@ -2146,7 +2147,7 @@ class TestPushChecks(_Harness):
         subs = {"subscriptions": [fixture_subscription(sub_id=i) for i in ids]}
         series = {"timeSeries": [ts for i in ids for ts in fixture_series(sub_id=i)["timeSeries"]]}
         r = self.run_push(push_routes(subs=[200, subs], series=[200, series]), "--expect-push")
-        self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
         self.assertEqual(r.stdout.count(": PUSH_REFUSED_IAP_LIMIT  remote_server_4xx"), 20)
         self.assertRegex(r.stdout, r"Z  push +and 3 more\n")
 
@@ -2154,12 +2155,12 @@ class TestPushChecks(_Harness):
         stages = dict(DONE, push={"status": "PUSH_DELIVERED"}, qa={"status": "SUCCESS"})
         run = run_doc("SUCCEEDED", "COMPLETE", stages, outputs={"service_url": SERVICE_URL})
         r = self.run_push([("documents:runQuery", [[200, run]])] + push_routes(), "--expect-push")
-        self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
         self.assertRegex(r.stdout, r"\n  stage:push +PUSH_DELIVERED\n")
         self.assertRegex(r.stdout, r"\n  push +PUSH_REFUSED_IAP_LIMIT\n")
 
     def test_a_push_result_never_lowers_a_worse_exit(self):
-        # health 4 (public app refused) + IAP limit 7 -> 4
+        # health 4 (public app refused) + IAP limit 4 -> 4, health first
         r = self.run_push(push_routes(mode="PUBLIC_APP", health=[[403, "no"]]), "--expect-push")
         self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
         self.assertIn("RESULT: FAIL (health probe), PUSH_REFUSED_IAP_LIMIT", r.stdout)
@@ -2167,10 +2168,10 @@ class TestPushChecks(_Harness):
         r = self.run_push(push_routes(mode="PUBLIC_APP", health=[[403, "no"]], subs=[403, "x"]), "--expect-push")
         self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
         self.assertIn("RESULT: FAIL (health probe), ERROR (push: permission denied)", r.stdout)
-        # health 0 + IAP limit (service iapEnabled, public record) -> 7
+        # health 0 + IAP limit (service iapEnabled, public record) -> 4
         r = self.run_push(push_routes(mode="PUBLIC_APP", health=[[200, "ok"]]), "--expect-push")
-        self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
-        self.assertIn("RESULT: DEPLOYED, PUSH_REFUSED_IAP_LIMIT, health PASS\n", r.stdout)
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn("RESULT: FAIL (PUSH_REFUSED_IAP_LIMIT), health PASS\n", r.stdout)
 
     def test_the_default_run_makes_no_push_read(self):
         r = self.run_push(push_routes())
@@ -2304,7 +2305,8 @@ class TestPushChecks(_Harness):
         self.assertEqual(r.returncode, 0, r.stderr)
         for flag in ("[--push-checks] [--expect-push] [--push-window-min N]", "--push-checks        opt-in",
                      "--expect-push        gate runs", "roles/pubsub.viewer + roles/monitoring.viewer",
-                     "7 deployed, a documented limitation measured"):
+                     "every verdict but PUSH_DELIVERED exits 4", "exit: 4 > 5 > 6 > 0",
+                     "7 is reserved"):
             self.assertIn(flag, r.stdout)
         self.assertEqual(r.stdout.count("[--push-checks] [--expect-push] [--push-window-min N]"), 2)
         r = self.run_push(push_routes(), "--push-checks", "--push-window-min", "0030")
@@ -2370,7 +2372,7 @@ class TestPushDecisionLogic(unittest.TestCase):
 
     def test_exit_precedence_is_pinned(self):
         m = self.m
-        order = [4, 5, 7, 6, 0]
+        order = [4, 5, 6, 0]
         self.assertEqual(list(m.EXIT_PRECEDENCE), order)
         for i, worse in enumerate(order):
             for better in order[i:]:
@@ -2398,24 +2400,41 @@ class TestPushDecisionLogic(unittest.TestCase):
 
     def test_push_exit_codes(self):
         m = self.m
-        for verdict, plain, gate in ((m.PUSH_DELIVERED, 0, 0), (m.PUSH_REFUSED_IAP_LIMIT, 0, 7),
+        for verdict, plain, gate in ((m.PUSH_DELIVERED, 0, 0), (m.PUSH_REFUSED_IAP_LIMIT, 0, 4),
                                      (m.PUSH_FAILING, 4, 4), (m.PUSH_NO_TRAFFIC, 0, 4), (m.PUSH_NOT_CHECKED, 0, 4)):
             self.assertEqual(m.push_exit(verdict, False), plain, verdict)
             self.assertEqual(m.push_exit(verdict, True), gate, verdict)
+
+    def test_no_push_verdict_gives_the_known_limitation_exit(self):
+        """7 stays defined but reserved: no verdict, and no combination with a health exit, ends with it."""
+        m = self.m
+        verdicts = {getattr(m, name) for name in dir(m) if name.startswith("PUSH_") and isinstance(
+            getattr(m, name), str) and getattr(m, name) == name}
+        self.assertEqual(set(m.PUSH_RANK), verdicts & set(m.PUSH_RANK))
+        self.assertEqual(len(m.PUSH_RANK), 5)
+        for verdict in m.PUSH_RANK:
+            for expect in (False, True):
+                code = m.push_exit(verdict, expect)
+                self.assertIn(code, (m.EXIT_PASS, m.EXIT_PROBE), verdict)
+                for health in (0, 4, 5, 6):
+                    self.assertNotEqual(m.worse_exit(health, code), m.EXIT_KNOWN_LIMITATION)
+            self.assertEqual(m.push_exit(verdict, True) == m.EXIT_PASS, verdict == m.PUSH_DELIVERED, verdict)
+        self.assertNotIn(m.EXIT_KNOWN_LIMITATION, m.EXIT_PRECEDENCE)
 
     def test_combined_result(self):
         m = self.m
         self.assertEqual(m.combined_result("PASS", 0, "PUSH_DELIVERED", 0), "PASS, PUSH_DELIVERED")
         self.assertEqual(m.combined_result("PASS", 0, "PUSH_FAILING", 4), "FAIL (PUSH_FAILING), health PASS")
         self.assertEqual(m.combined_result("X", 6, "ERROR (push: Y)", 5), "ERROR (push: Y), health X")
-        self.assertEqual(m.combined_result("PASS", 0, "PUSH_REFUSED_IAP_LIMIT", 7),
-                         "DEPLOYED, PUSH_REFUSED_IAP_LIMIT, health PASS")
-        self.assertEqual(m.combined_result("DEPLOYED, H (r)", 6, "PUSH_REFUSED_IAP_LIMIT", 7),
-                         "DEPLOYED, PUSH_REFUSED_IAP_LIMIT, health DEPLOYED, H (r)")
-        self.assertEqual(m.combined_result("X", 5, "PUSH_REFUSED_IAP_LIMIT", 7), "X, PUSH_REFUSED_IAP_LIMIT")
+        self.assertEqual(m.combined_result("PASS", 0, "PUSH_REFUSED_IAP_LIMIT", 4),
+                         "FAIL (PUSH_REFUSED_IAP_LIMIT), health PASS")
+        self.assertEqual(m.combined_result("DEPLOYED, H (r)", 6, "PUSH_REFUSED_IAP_LIMIT", 4),
+                         "FAIL (PUSH_REFUSED_IAP_LIMIT), health DEPLOYED, H (r)")
+        self.assertEqual(m.combined_result("X", 5, "PUSH_REFUSED_IAP_LIMIT", 4),
+                         "FAIL (PUSH_REFUSED_IAP_LIMIT), health X")
         self.assertEqual(m.combined_result("PASS", 0, "PUSH_REFUSED_IAP_LIMIT", 0), "PASS, PUSH_REFUSED_IAP_LIMIT")
         for health_code in (0, 6):          # no RESULT that starts with PASS has a non-zero exit
-            for push, code in (("PUSH_FAILING", 4), ("ERROR (push: Y)", 5), ("PUSH_REFUSED_IAP_LIMIT", 7)):
+            for push, code in (("PUSH_FAILING", 4), ("ERROR (push: Y)", 5), ("PUSH_REFUSED_IAP_LIMIT", 4)):
                 text = m.combined_result("PASS", health_code, push, code)
                 self.assertFalse(text.startswith("PASS"), text)
         self.assertEqual(m.combined_result("FAIL (health probe)", 4, "PUSH_FAILING", 4),
@@ -2509,7 +2528,7 @@ class TestPushDecisionLogic(unittest.TestCase):
             verdict, code = f.push_check(deadline=m.time.time() + 3600, spacing=0)
         finally:
             m.time.sleep = orig
-        self.assertEqual((verdict, code), (m.PUSH_REFUSED_IAP_LIMIT, m.EXIT_KNOWN_LIMITATION))
+        self.assertEqual((verdict, code), (m.PUSH_REFUSED_IAP_LIMIT, m.EXIT_PROBE))
         self.assertEqual(slept, [300.0])
         self.assertEqual(len(reads), 2)
         self.assertIn("one re-read in 300 s", f.out.getvalue())

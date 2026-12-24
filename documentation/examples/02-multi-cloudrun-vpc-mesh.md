@@ -34,7 +34,7 @@ flowchart TD
    * Ingress: `all` (Public API with Google IAM or API token validation).
 2. **Cloud Run Service B (Internal Core Service)**:
    * CPU: `1 vCPU`, Memory: `512 MiB`, `min_instances = 0`, `max_instances = 2`
-   * Ingress: `all`. This release cannot make a single Cloud Run service unreachable from the internet (see [Known limitations](../known-limitations.md#cloud-run-services-cannot-be-made-internal-only-yet)); Service B is protected by caller authentication, not by the network.
+   * Ingress: `all`. This release cannot make a Cloud Run service of a Public app unreachable from the internet (see [Known limitations](../known-limitations.md#cloud-run-services-cannot-be-made-internal-only-on-request-yet)); Service B is protected by caller authentication, not by the network.
    * Authentication: every `/internal/` request needs a valid Google-signed OIDC identity token with the fixed audience `https://service-b.orders.example`, from the workload's service account (verified in the service; anything else gets HTTP 401 or 403).
 3. **Google Secret Manager**:
    * Single secret: `order-signing-secret` (Free tier: 6 active secret versions).

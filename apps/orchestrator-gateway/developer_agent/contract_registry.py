@@ -160,8 +160,8 @@ def init_services(paths: Iterable[str]) -> List[str]:
 
 def rerender_service_inits(tree: Dict[str, str], wave0_files: Iterable[str], assigned_files: Iterable[str]) -> None:
     """SCHEMAS-COLLISION review F1: after the swarm, each Wave 0 `schemas/__init__.py` in `tree` is rendered again from
-    the assigned schema modules the juniors actually produced (a junior may omit an assigned file on its last attempt),
-    so the init never imports an absent module. Every module produced -> the same text as the Wave 0 render."""
+    the assigned schema modules the juniors actually produced (a platform-owned path is not required of a junior), so the
+    init never imports an absent module. Every module produced -> the same text as the Wave 0 render."""
     produced = [f for f in assigned_files if f in tree]
     for svc in init_services(wave0_files):
         path = service_init_path(svc)

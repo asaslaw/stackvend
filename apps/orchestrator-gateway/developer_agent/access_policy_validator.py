@@ -22,6 +22,11 @@ Step 1 ``Diagnostic`` field names; ``disposition`` is lane 19's ask (a) to lane 
   root variable files as ``tfvars``). ``attribute_path`` names the exact place (``members[0]``,
   ``bindings["viewer"][1]``, ``member_roles["allUsers"]``). Expressions (``toset([...])``, templates, function calls) are not judged,
   as everywhere in this validator.
+* ``POLICY.PUSH_RECEIVER_NOT_PLATFORM`` (PUSH-RECEIVER-INTERNAL; ``push_receiver_calls``, any workload): a ``module``
+  call sets the ``push_receiver`` argument, whatever its value, and is not one of the calls the platform rendered as a
+  push receiver (exact label). Only the platform decides which service has no IAP in front. REPAIR (iac) in an AI file,
+  OPERATOR in a person's file; there a rendered receiver's own label is refused too (an override file would change the
+  platform's call).
 
 Rules (AGENTS.md invariants 1 and 2): exact values on parsed attributes, never substring or regex matching on text;
 platform-owned files are excluded by provenance (the caller passes the exact paths); input dicts/strings are never
@@ -53,12 +58,17 @@ __all__ = [
     "PRIVATE_MODES",
     "PUBLIC_MEMBERS",
     "PUBLIC_PREDEFINED_ACLS",
+    "PUSH_RECEIVER_ARGUMENT",
+    "PUSH_RECEIVER_CODE",
+    "push_receiver_calls",
     "validate",
 ]
 
 PUBLIC_MEMBERS = frozenset({"allUsers", "allAuthenticatedUsers"})   # == shared.module_exposure.PUBLIC_MEMBERS (pinned)
 PRIVATE_MODES = ("PRIVATE_IAP", "PRIVATE_IAM")
 MODULE_PUBLIC_PRINCIPAL_CODE = "POLICY.PUBLIC_PRINCIPAL_IN_MODULE_CALL"   # FD-4CX-b
+PUSH_RECEIVER_CODE = "POLICY.PUSH_RECEIVER_NOT_PLATFORM"   # PUSH-RECEIVER-INTERNAL (FD-281 option A)
+PUSH_RECEIVER_ARGUMENT = "push_receiver"                     # the compute-cloudrun module's input
 PUBLIC_PREDEFINED_ACLS = frozenset({"publicRead", "publicReadWrite", "authenticatedRead"})
 STORAGE_ACL_TYPES = frozenset({
     "google_storage_bucket_acl", "google_storage_default_object_acl", "google_storage_object_acl",
@@ -190,6 +200,33 @@ def _mode_value(access: Any) -> str:
 def _google_mode_value(access: Any) -> str:
     g = getattr(getattr(access, "sign_in", None), "google", None)
     return getattr(g, "value", g)
+
+
+# ------------------------------------------------------------------------------------------------ push receivers
+def push_receiver_calls(files: Mapping[str, str], rendered_labels: Iterable[str],
+                        human_paths: Iterable[str] = ()) -> List[Dict[str, Any]]:
+    """PUSH-RECEIVER-INTERNAL: every ``module`` call in ``files`` that sets ``push_receiver`` and is not the platform's
+    (``rendered_labels``: the labels the engine rendered as push receivers this run; ``human_paths``: the files a person
+    owns). Parsed blocks and exact labels only. A file that does not parse gives nothing here: it fails the parse and
+    tofu validate checks, and the deploy's plan gate judges the planned services themselves."""
+    rendered, human = frozenset(rendered_labels), frozenset(human_paths)
+    out: List[Dict[str, Any]] = []
+    for path in sorted(files):
+        try:
+            doc = _parse(path, files[path])
+        except HclUnavailable:
+            raise
+        except Exception:  # noqa: BLE001 - reported by the parse checks (docstring)
+            continue
+        for (label,), body in _labelled_blocks(doc, "module", 1):
+            if PUSH_RECEIVER_ARGUMENT not in body or (label in rendered and path not in human):
+                continue
+            out.append(_diag(
+                PUSH_RECEIVER_CODE, path, f"module.{label}",
+                f"module.{label} sets push_receiver; only the platform decides which Cloud Run service is an internal "
+                f"push receiver (from the plan's push edges), because such a service has no IAP in front",
+                "OPERATOR" if path in human else "REPAIR", attribute_path=PUSH_RECEIVER_ARGUMENT))
+    return out
 
 
 # ------------------------------------------------------------------------------------------------ validate

@@ -69,8 +69,11 @@ except ImportError:
 # gates (e.g. sanitizers -> identity, scan_firestore_queries -> []), so a broken import silently disabled the
 # pre-flight gates; a missing module now crashes the import. FD-55 W4: the HCL pre-flight / naming / sweep fixers
 # imported here are deleted (preflight_validator tombstone).
-from .prompt import DEVELOPER_SYSTEM_PROMPT, build_developer_system_prompt, direct_iap_auth_rule, with_app_auth_rule
+from .prompt import DEVELOPER_SYSTEM_PROMPT, build_developer_system_prompt, direct_iap_auth_rule, receiver_rule, with_app_auth_rule
+from . import push_receiver   # PUSH-RECEIVER-INTERNAL (FD-281 option A)
 from . import app_provenance   # SAT-49 F4: app-code provenance and unchanged orphan files
+from .workload_test_layout import is_multi_service, service_tests_dir, services   # ROOT-CONFTEST-SPLIT-CLEANUP
+from .platform_owned_paths import CLOUDBUILD_PATH, is_platform_owned
 from . import plan_targets   # PLAN-TARGET-FILES / MANIFEST-PATH-DEFERS-TO-DAG: the DAG's exact target paths
 from .preflight_validator import (
     ManifestHydrationError,
@@ -227,6 +230,7 @@ except ImportError:
 # which skipped every pre-commit gate). Typed gate outcomes come from the gateway's gate_errors (same sys.path root).
 from gatekeeper_agent.verifier import SynthesisVerifierAgent
 from gate_errors import GateError, GateFailedError, GateUnavailableError, MainMovedError, PlatformDefectError
+import llm_cutoff   # CUTOFF-TYPED-END (gateway root module)
 import stage_deadline   # STAGE-DEADLINE: cooperative stop, per-call bound, orphan guard (gateway root module)
 
 try:
@@ -1114,8 +1118,13 @@ class DeveloperAgent:
             decision = {"status": state.get("status") or app_provenance.STATUS_OFF, "deleted": [], "kept": {},
                         "carry": {}, "blocked_by": None, "error": state.get("error")}
         else:
-            decision = app_provenance.find_orphans(prior, inputs.existing_files or {}, tree,
-                                                   tree_complete=run.get("app_tree_complete") is True)
+            intent = getattr(inputs, "compute_intent", None)   # ROOT-CONFTEST-SPLIT-CLEANUP: the typed services
+            names = getattr(intent, "service_names", None)
+            split = is_multi_service(names)
+            decision = app_provenance.find_orphans(
+                prior, inputs.existing_files or {}, tree, tree_complete=run.get("app_tree_complete") is True,
+                split_services=split,
+                service_dirs=tuple(posixpath.dirname(service_tests_dir(n)) for n in services(names)) if split else ())
             decision["error"] = None
         if prior and run.get("app_full_build") is not True:   # INCREMENTAL-CHANGE-NO-ORPHAN-DELETE (owner 11-14)
             decision = app_provenance.incremental_decision(decision)
@@ -1944,6 +1953,9 @@ class DeveloperAgent:
         # recorded plan fields and the repository's pinned compute -- never from spec prose. Resolved before any LLM call.
         compute_intent = self._resolve_compute_intent(product_id, trace_id, architect_compute_intent,
                                                       existing_files, target_compute_services)
+        # PUSH-RECEIVER-INTERNAL: the plan's pushes against this run's resolved access, before any LLM call (after the
+        # basis stop above: one stop for one cause)
+        push_receiver.refuse_push_behind_iap(product_id, compute_intent.topology, run_access.mode)
         # Lane 10: the developer / lead prompt contract (services, code dirs, exact env keys); "" = unchanged prompts
         # MANIFEST-PATH-DEFERS-TO-DAG: a gke service's manifests at the paths the DAG names ({}: k8s/<svc>.yaml)
         manifest_paths = dag_manifest_paths(task_dag, compute_intent.topology)
@@ -1953,8 +1965,9 @@ class DeveloperAgent:
         # DIRECT-IAP-SKILL-VERIFY: the one rule value of this dispatch (every prompt and repair); after the compute intent
         # because an existing repository can re-pin the archetype, and only Cloud Run services have Direct IAP
         app_auth_rule = direct_iap_auth_rule(enable_direct_iap, allow_unauthenticated,
-                                             cloudrun_probe_services(compute_intent),
-                                             non_cloudrun_services(compute_intent))
+                                             *push_receiver.iap_front_split(   # PUSH-RECEIVER-INTERNAL
+                                                 compute_intent.topology, cloudrun_probe_services(compute_intent),
+                                                 non_cloudrun_services(compute_intent)))
         # APP-ADMIN-IAP-CONTRACT: the admin list the IaC renders, under exactly the rule's gate (the rule tells the code
         # writers about the env); None = no variable, no env (byte-identical renders)
         app_admin_emails = tuple(run_access.effective_app_admin_emails) if app_auth_rule else None
@@ -1973,7 +1986,14 @@ class DeveloperAgent:
         self._record_stack(trace_id, app_carried_deletions=list(qa_repair.recorded_paths(
             kwargs.get("qa_feedback"), qa_repair.ORPHAN_DELETIONS_FIELD)) if qa_plan is not None else [])
         # TI-3: the typed IaC intent contract (sticky per workload), resolved before any LLM call; None = mode "off"
-        intent_run = self._resolve_intent_run(compute_intent, existing_files, stack_gate)
+        not_typed: List[str] = []
+        intent_run = self._resolve_intent_run(compute_intent, existing_files, stack_gate, why_out=not_typed)
+        # PUSH-RECEIVER-INTERNAL: a Private (IAP) receiver the platform cannot render stops here, before any LLM call;
+        # where one is rendered, the code writers get its rule next to the Direct IAP rule (same channel, repairs too)
+        push_receiver.refuse_unrenderable_receivers(product_id, compute_intent.topology, run_access.mode, intent_run,
+                                                    not_typed[0] if not_typed else "", existing_files)
+        app_auth_rule = push_receiver.joined_app_rule(app_auth_rule, receiver_rule(push_receiver.receiver_paths(
+            compute_intent.topology, allow_unauthenticated=allow_unauthenticated, typed_iac=intent_run is not None)))
         if intent_run is not None:   # SECRET-INITIAL-VERSION: the slot lines name this dispatch's generated secrets
             wiring_contract = topology_contract_rule(compute_intent.topology, iac_intent=True,
                                                      generated_secrets=intent_run.generated_secrets,
@@ -2116,7 +2136,7 @@ class DeveloperAgent:
 
                     if swarm_files and isinstance(swarm_files, dict) and len(swarm_files) > 0:
                         files = swarm_files
-                        files.pop("cloudbuild.yaml", None)
+                        files.pop(CLOUDBUILD_PATH, None)
                         swarm_attribution = dict(getattr(dispatcher, "last_file_attribution", None) or {})
                         self._last_envelope_checks = list(getattr(dispatcher, "envelope_checks", []) or [])
                         self._last_junior_reasks = list(getattr(dispatcher, "junior_reasks", []) or [])
@@ -2138,6 +2158,15 @@ class DeveloperAgent:
                 raise  # lane 19 (27a): a swarm-level LLM outage is not masked by a second (solo) attempt
             except stage_deadline.STOP_ERRORS:
                 raise  # STAGE-DEADLINE: a stopped stage never falls back to the single-turn path
+            except llm_cutoff.ModelOutputTruncatedError:
+                # Above GateError (its base): a junior's cut-off end keeps its re-asks in the stack run, as the typed
+                # StageError does. The lead's cut-off comes here too, before there is a dispatcher: empty lists.
+                self._last_junior_reasks = list(getattr(dispatcher, "junior_reasks", []) or [])
+                self._record_stack(trace_id, repair_events=self._junior_reask_events(trace_id, product_id),
+                                   envelope_checks=list(getattr(dispatcher, "envelope_checks", []) or []))
+                raise
+            except GateError:
+                raise  # CUTOFF-TYPED-END: a typed gate outcome never falls back to the single-turn path
             except Exception as swarm_err:
                 self._last_junior_reasks = list(getattr(dispatcher, "junior_reasks", []) or [])
                 logger.warning(f"Developer Swarm execution notice ({swarm_err}); falling back to standard pipeline path.")
@@ -2303,7 +2332,7 @@ class DeveloperAgent:
                             clean_pid = product_id.lower().replace("_", "-")
 
                             # Remove legacy cloudbuild.yaml if present in files
-                            files.pop("cloudbuild.yaml", None)
+                            files.pop(CLOUDBUILD_PATH, None)
                             not_text = sorted(p for p, c in files.items() if not isinstance(c, str))
                             if not_text:   # TI-5-G2: typed re-ask (next model of the cascade), never a crash
                                 logger.warning(f"Model '{m}' files content is not text for {not_text[:5]}; "
@@ -2768,8 +2797,10 @@ class DeveloperAgent:
                           f"{budget:.0f}s)")
 
     def _resolve_intent_run(self, compute_intent: Any, existing_files: Optional[Dict[str, str]],
-                            stack_gate: Optional[Dict[str, Any]]) -> Any:
+                            stack_gate: Optional[Dict[str, Any]], why_out: Optional[List[str]] = None) -> Any:
         """TI-3 (register TI-3a/TI-3e): the dispatch's typed-intent run, or None (mode "off": nothing changes).
+        `why_out` (PUSH-RECEIVER-INTERNAL; a list the caller owns) receives the typed reason code of a None answer
+        ("" = the setting is off); None = nothing recorded.
         Mode = HallucinationStackSettings.iac_intent_mode for a new typed-topology workload; a repository that already
         holds iac_intent.json stays on the intent path. Fail-closed before any LLM call (GATE_UNAVAILABLE): no
         hallucination stack (the intent gate is one of its validators), no typed topology for a sticky workload, an
@@ -2779,7 +2810,9 @@ class DeveloperAgent:
         topology = compute_intent.topology
         mode, why = intent_contract.iac_intent_mode_decision(
             getattr(settings, "iac_intent_mode", intent_contract.MODE_OFF), existing_files, topology)
+        reasons = why_out if why_out is not None else []
         if mode != intent_contract.MODE_GENERATE:
+            reasons.append(why)
             if why:   # RT F2 / F7: logged only; the dispatch runs the legacy contract unchanged
                 logger.warning(f"Typed IaC intent not used for this dispatch: {why}")
             return None
@@ -2815,11 +2848,13 @@ class DeveloperAgent:
         if unwired:
             logger.warning(f"Typed IaC intent not used for this dispatch: {intent_contract.NOT_WIRED_YET} "
                            f"(topology resources {unwired} need a module the intent path does not wire yet)")
+            reasons.append(intent_contract.NOT_WIRED_YET)
             return None
         bound = intent_contract.network_bound_slots(topology, art, facts=intent_contract.intent_path_facts())
         if bound and why != intent_contract.STICKY:
             logger.warning(f"Typed IaC intent not used for this dispatch: {intent_contract.NETWORK_FACT_UNAVAILABLE} "
                            f"(topology resources {bound} need a network / zone the platform cannot express yet)")
+            reasons.append(intent_contract.NETWORK_FACT_UNAVAILABLE)
             return None
         return intent_contract.build_intent_run(
             topology, existing_files, artifacts=art,
@@ -3028,6 +3063,7 @@ class DeveloperAgent:
         typed_planned = planned_cloud_run_services(inputs.compute_intent.archetype, product_id,
                                                    inputs.compute_intent.service_names, inputs.compute_intent.topology)
         planned_holder: List[str] = list(typed_planned)
+        receivers_holder: List[str] = []   # PUSH-RECEIVER-INTERNAL: the module labels this iteration rendered as one
 
         def assemble(d: Dict[str, str]) -> Assembled:
             resolve_facts(d)
@@ -3035,6 +3071,7 @@ class DeveloperAgent:
             tree, meta = self._assemble_tree_typed(d, replace(inputs, network_facts=holder.facts,
                                                               defer_k8s_unresolved=True))
             planned_holder[:] = list(dict.fromkeys(list(typed_planned) + list(meta.get("planned_services") or ())))
+            receivers_holder[:] = list(meta.get("push_receivers_rendered") or ())
             return Assembled(tree=tree, record=meta["assembly_record"], platform_files=meta["platform_files"],
                              vendored_before_restore=meta["vendored_before_restore"],
                              assembled_root=meta["assembled_root"],
@@ -3115,6 +3152,7 @@ class DeveloperAgent:
                                   validate_ready_wait_s=float(getattr(rt.settings, "validate_ready_wait_s", 0) or 0),
                                   plan_targets=required_targets,   # PLAN-TARGET-FILES: V-PLAN-TARGETS
                                   manifest_paths=manifest_paths or None,   # MANIFEST-PATH-DEFERS-TO-DAG: V3c-k8s
+                                  push_receivers=receivers_holder,   # PUSH-RECEIVER-INTERNAL: V2l, V-IAC-PUSH-ID
                                   **({"iac_intent": inputs.iac_intent} if inputs.iac_intent is not None else {}))
         ctx = LoopContext(trace_id=trace, product_id=product_id, assemble=assemble, stack=stack,
                           ledger_store=rt.ledger_store, settings=rt.settings,
@@ -3168,6 +3206,8 @@ class DeveloperAgent:
                            llm_draft_paths=sorted(set(llm_paths) - unchanged_lent))
         self._persist_stack_outcome(inputs.trace_id, report, events)
         self._runtime_env_outcome(inputs, tree, stack)   # RUNTIME-ENV-CONTRACT-CHECK: visibility only
+        self._push_receiver_outcome(inputs, receivers_holder,   # PUSH-RECEIVER-INTERNAL: records only
+                                    repair=qa_plan is not None or deploy_plan is not None)
         self._decide_app_orphans(inputs, tree)   # SAT-49 F4: the earlier build's unchanged orphans this commit deletes
         return tree
 
@@ -3266,6 +3306,47 @@ class DeveloperAgent:
             except Exception as we:  # noqa: BLE001 - visibility only; logged, never changes the outcome
                 logger.warning(f"APP_ADMIN_RECORD_FAILED '{product_id}': the app administrator record was not stored "
                                f"on the workload record ({type(we).__name__}: {we})")
+
+    def _push_receiver_outcome(self, inputs: "AssemblyInputs", rendered: List[str], *, repair: bool = False) -> None:
+        """PUSH-RECEIVER-INTERNAL (FD-281 option A): two typed records of a passing build with a service topology.
+        - `pipeline_executions/{trace}.push_receivers_rendered`: the module labels rendered as push receivers ([] =
+          none), the QA judges' fact;
+        - `workloads/{pid}.push_receiver_advisories` (+ `_trace_id`): `ACCESS.PUSH_RECEIVER_NARROWED`, one entry
+          {code, service, message} per service a Private (IAM) rebuild turns into a receiver (plan §13 decision 1);
+          replaced on every such build, [] clears, null = unknown (the earlier services.tf could not be read).
+          Record only: never a pause. `repair` (a QA or deploy repair): the repository already holds this run's earlier
+          services.tf, so finding nothing to narrow says nothing about the deployed app; the earlier record stays.
+        A failed read or write is logged (PUSH_RECEIVER_RECORD_FAILED) and never changes the build: without the fact a
+        judge may ask for per-service access, it never approves something because of the failure."""
+        topology = inputs.compute_intent.topology
+        if topology is None:
+            return
+        labels, trace = list(rendered), inputs.trace_id or ""
+        narrowed: Optional[List[Dict[str, str]]] = None
+        try:
+            narrowed = push_receiver.narrowed_advisories(topology, getattr(inputs.run_access, "mode", None), labels,
+                                                         inputs.existing_files)
+        except (ValueError, push_receiver.HclUnavailable) as e:
+            logger.warning(f"{push_receiver.RECORD_FAILED} '{inputs.product_id}': which services became receivers is "
+                           f"unknown: {type(e).__name__}: {e}")
+        for adv in narrowed or ():
+            logger.warning(f"{adv['code']} '{inputs.product_id}' (trace {trace or '-'}): {adv['message']}")
+        self._record_stack(inputs.trace_id, **{push_receiver.RENDERED_FIELD: labels,
+                                               push_receiver.NARROWED_FIELD: narrowed})
+        self._merge_push_receiver_record("pipeline_executions", trace, {push_receiver.RENDERED_FIELD: labels})
+        if repair and not narrowed:
+            return
+        field = push_receiver.NARROWED_FIELD
+        self._merge_push_receiver_record("workloads", inputs.product_id, {field: narrowed, f"{field}_trace_id": trace})
+
+    def _merge_push_receiver_record(self, collection: str, doc_id: str, payload: Dict[str, Any]) -> None:
+        db = getattr(self, "db", None)
+        if db is None or not doc_id:
+            return
+        try:
+            db.collection(collection).document(doc_id).set(payload, merge=True)
+        except Exception as we:  # noqa: BLE001 - a record only; logged, never changes the outcome
+            logger.warning(f"{push_receiver.RECORD_FAILED} {collection}/{doc_id}: {type(we).__name__}: {we}")
 
     def _runtime_env_outcome(self, inputs: "AssemblyInputs", tree: Mapping[str, str], stack: Any) -> None:
         """RUNTIME-ENV-CONTRACT-CHECK (owner 11-10, warning-only for launch): V-ENV's findings on the validated tree
@@ -3545,13 +3626,11 @@ class DeveloperAgent:
         # Lane 10 (FD-51): the validated per-service topology (None on the legacy record path). Its review file
         # infra/workload/topology.json is platform-owned: an LLM-authored one is never kept (rendered below).
         vt = intent.topology
-        files.pop(TOPOLOGY_JSON_PATH, None)
 
         # 2. Enforce deterministic golden CI/CD workflow generation:
-        # Purge any LLM-authored .github/workflows/ or cloudbuild.yaml entries to eliminate hallucinated syntax bugs
-        for k in list(files.keys()):
-            if k.startswith(".github/workflows/") or k == "cloudbuild.yaml":
-                del files[k]
+        # Purge any LLM-authored platform-owned file (CI workflows, cloudbuild.yaml, the topology review file)
+        for k in [k for k in files if is_platform_owned(k)]:
+            del files[k]
 
         # Resolve dynamic container sizing profile from requirements and spec intent
         sizing = apply_platform_container_baseline(resolve_workload_sizing(files, spec_text=spec_text),
@@ -3693,6 +3772,7 @@ class DeveloperAgent:
 
         # Reconcile multi-service microservice definitions across main.tf and custom.tf
         planned_services: List[str] = []   # FD-55 W5 RT F2: filled by HB-04 with the Cloud Run services it renders
+        receivers_rendered: List[str] = []   # PUSH-RECEIVER-INTERNAL: filled with the module labels rendered as one
         if archetype not in ("foundation-only", "none", "empty"):
             reconcile_multi_service_declarations(
                 files=files,
@@ -3719,7 +3799,10 @@ class DeveloperAgent:
                 # RT14-12: a Cloud Run service the repository's custom.tf declares is kept, never replaced
                 repository_keys=repository_custom_tf_keys(existing_files),
                 app_admin_emails=inputs.app_admin_emails,   # APP-ADMIN-IAP-CONTRACT: None = byte-identical
+                receivers_out=receivers_rendered,   # PUSH-RECEIVER-INTERNAL
             )
+        push_receiver.refuse_unrendered_receivers(product_id, vt, enable_direct_iap=enable_direct_iap,
+                                                  typed_iac=inputs.iac_intent is not None, rendered=receivers_rendered)
         # S1-B attribution only: the root module as the S1-A contract + HB-04/HB-01 left it (before the R-class
         # healers below). The AI's relocated draft files (still keyed for today's detection inputs until the golden
         # render) are excluded. V2c does NOT use this snapshot (Step 1 code RT F1): it checks the final root module.
@@ -4008,6 +4091,7 @@ Isolated to `{product_id}` namespace.
         self._record_stack(trace_id, assembled_tree=dict(final))
         return final, {
             "planned_services": tuple(planned_services),   # FD-55 W5 RT F2 (V3c-planned)
+            "push_receivers_rendered": tuple(receivers_rendered),   # PUSH-RECEIVER-INTERNAL
             "platform_files": dict(platform_files), "archetype": archetype, "assembly_record": assembly.record,
             "assembled_root": assembled_root, "assembled_root_pre_healers": assembled_root_pre_healers,
             "vendored_before_restore": vendored_before_restore,

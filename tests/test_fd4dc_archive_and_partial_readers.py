@@ -469,6 +469,39 @@ def test_drift_view_refuses_a_partial_tree_and_keeps_the_cache(monkeypatch):
     assert store.updates == []                                        # the cached summary is not overwritten
 
 
+@pytest.mark.parametrize("where", ["read", "provider"])
+def test_drift_view_refuses_an_unreadable_repository_and_keeps_the_cache(monkeypatch, where):
+    """Any other failed repository read is a typed 502, never "no modules" next to the cached counters."""
+    import shared.vcs_provider as vp
+
+    def _fail(*a, **k):
+        raise RuntimeError("token ghp_SECRET expired")
+
+    wl = _cc_routes(monkeypatch)
+    store = _Store(dict(WORKLOAD, iac_drift_detected=True, iac_drift_count=2))
+    monkeypatch.setattr(wl, "get_db", lambda: store)
+    provider = _UpgradeProvider({})
+    provider.fetch_file_tree = _fail
+    _use_provider(monkeypatch, wl, provider)
+    if where == "provider":
+        monkeypatch.setattr(vp.VCSProviderFactory, "get_provider", staticmethod(_fail))
+    with pytest.raises(wl.HTTPException) as ei:
+        wl.get_workload_iac_drift_status("app", MagicMock())
+    assert ei.value.status_code == 502
+    assert ei.value.detail == ("VCS_TREE_UNREADABLE: RuntimeError. Drift was not inspected and the cached drift "
+                               "summary was not changed.")            # the class only: workload users see it
+    assert store.updates == []
+
+
+def test_drift_view_of_a_workload_without_a_repository_is_unchanged(monkeypatch):
+    wl = _cc_routes(monkeypatch)
+    store = _Store({"product_id": "app"})
+    monkeypatch.setattr(wl, "get_db", lambda: store)
+    resp = wl.get_workload_iac_drift_status("app", MagicMock())
+    assert (resp.drift_detected, resp.modules, resp.total_modules, resp.outdated_modules) == (False, [], 0, 0)
+    assert store.updates == []
+
+
 def test_drift_view_on_a_complete_tree_is_unchanged(monkeypatch):
     wl = _cc_routes(monkeypatch)
     store = _Store(dict(WORKLOAD))

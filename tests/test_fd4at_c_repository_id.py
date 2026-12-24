@@ -314,11 +314,13 @@ def test_platform_only_inputs_hide_nothing_else():
     workload-foundation/base github_default_branch (platform-rendered from the workload record); GHA-DEPLOY-SWITCH
     adds workload-foundation/base enable_github_actions_deploy (the record's switch, platform-rendered);
     IAP-GATE-KNOWN-MEMBER adds compute-cloudrun project_number (platform-rendered for Direct IAP);
-    SECRET-INITIAL-VERSION adds security-secret generate_initial_version (rendered from the architect's topology)."""
+    SECRET-INITIAL-VERSION adds security-secret generate_initial_version (rendered from the architect's topology);
+    PUSH-RECEIVER-INTERNAL adds compute-cloudrun push_receiver (platform-rendered on a push-only service)."""
     from developer_agent import contract_inspector as ci
     assert ci._PLATFORM_ONLY_INPUTS == {"workload-foundation/base": frozenset({"github_repository_id",
                                                                              "github_default_branch",
                                                                              "enable_github_actions_deploy"}),
-                                        "compute-cloudrun": frozenset({"push_service_accounts", "project_number"}),
+                                        "compute-cloudrun": frozenset({"push_receiver", "push_service_accounts",
+                                                                       "project_number"}),
                                         "messaging-pubsub": frozenset({"push"}),
                                         "security-secret": frozenset({"generate_initial_version"})}

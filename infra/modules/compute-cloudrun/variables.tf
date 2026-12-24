@@ -171,3 +171,9 @@ variable "push_service_accounts" {
     error_message = "push_service_accounts values must be bare service account emails (no member prefix)."
   }
 }
+
+variable "push_receiver" {
+  description = "PUSH-RECEIVER-INTERNAL: true for a private workload's push-only service. The service is then internal (INGRESS_TRAFFIC_INTERNAL_ONLY), has no IAP and no authorized_invoker_members, and its only invokers are push_service_accounts; any other combination fails at plan. false changes nothing. Rendered by the platform from the typed topology."
+  type        = bool
+  default     = false
+}

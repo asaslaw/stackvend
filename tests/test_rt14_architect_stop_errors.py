@@ -213,7 +213,8 @@ class _Client:
         self.calls.append(contents)
         if self.on_call:
             self.on_call()
-        return SimpleNamespace(text=json.dumps(self.plan), candidates=[], usage_metadata=None)
+        return SimpleNamespace(text=json.dumps(self.plan),
+                               candidates=[SimpleNamespace(finish_reason="STOP")], usage_metadata=None)
 
 
 class _DB:
@@ -231,7 +232,7 @@ class _DB:
                 db.writes.append((c, self.d, payload, merge))
 
             def get(self):
-                return SimpleNamespace(exists=False, to_dict=lambda: {})
+                return SimpleNamespace(exists=c == "workloads", to_dict=lambda: {})
 
             def collection(self, sub):
                 return SimpleNamespace(document=lambda d2: _Doc(f"{self.d}/{sub}/{d2}"))

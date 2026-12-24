@@ -433,7 +433,7 @@ def test_ex02_public_app_per_service_access_is_a_typed_advisory_not_blocking(gw,
     assert lens["missed_directives"] == [] and lens["platform_satisfied_directives"] == []
     (a,) = lens["platform_limitation_advisories"]
     assert (a["directive"], a["facet"], a["task_id"]) == (EX02_MSG, "PER_SERVICE_ACCESS", "INFRA-03")
-    assert a["known_limitation"] == "Cloud Run services cannot be made internal-only yet"
+    assert a["known_limitation"] == "Cloud Run services cannot be made internal-only on request yet"
     assert a["access_advisory_services"] == ["core-processor"]
     # score handling: the judge's 0.85 is kept, not applied, and recorded as waived
     assert lens["instruction_adherence_score"] == 0.85 and lens["adherence_score_waived"] is True

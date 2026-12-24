@@ -226,10 +226,13 @@ def test_negative_module_without_the_addition_is_the_previous_module():
     """Do No Harm: the addition is appended; removing it gives the pre-PUSH-TO-PRIVATE files (the other byte pins
     strip it with push_private_module_delta.pre_push_private)."""
     from push_private_module_delta import ADDED_MAIN, ADDED_VARIABLES, pre_push_private
+    from push_receiver_module_delta import pre_push_receiver   # PUSH-RECEIVER-INTERNAL: stripped first
     for fn, added in (("main.tf", ADDED_MAIN), ("variables.tf", ADDED_VARIABLES)):
         with open(os.path.join(MODULE, fn), encoding="utf-8") as f:
             text = f.read()
-        before = pre_push_private(f"infra/modules/compute-cloudrun/{fn}", text)
+        rel = f"infra/modules/compute-cloudrun/{fn}"
+        text = pre_push_receiver(rel, text)
+        before = pre_push_private(rel, text)
         assert "push_service_accounts" not in before and before + added == text
 
 

@@ -86,6 +86,18 @@ KEPT_NAMED_IN_STRING = "NAMED_IN_A_STRING"          # a remaining file names it 
 KEPT_MIGRATION = "ALEMBIC_MIGRATION"               # under an Alembic script location
 KEPT_RUN_SKIPPED = "RUN_SKIPPED"                    # this run removes nothing (the status says why)
 
+# ROOT-CONFTEST-SPLIT-CLEANUP (owner 2026-12-21): a build whose typed plan has more than one service keeps no root
+# tests/ (QA's PY.TEST_LAYOUT); the platform's own unchanged root conftest is then deleted with the last file beside it
+ROOT_CONFTEST = "tests/conftest.py"
+# With several services root tests/ is never on pytest's import path (QA refuses it as a test root), so the root conftest
+# is importable and nameable only from the repository root: `tests.conftest` / `tests/conftest.py`. A bare `conftest`
+# (`from conftest import x` in apps/<svc>/tests/, resolved by pytest to that directory's own conftest) is not it.
+# Nor is `tests.conftest` imported from inside a service whose own tests/ is a package with a conftest (live ex01-p9d
+# rebuild 12-22: `from tests.conftest import TEST_TOPIC_ID` in apps/ex01-p9d/tests/): QA runs each service's pytest from
+# the service directory (`python -m pytest`, cwd on sys.path), where that regular package wins over a root tests/ that
+# has no __init__.py, and the root conftest is only deleted when nothing else, so no root tests/__init__.py, stays there.
+ROOT_CONFTEST_MODULE = "tests.conftest"
+
 # exact call names of Python's dynamic import machinery (an `ast.Call` whose function is this Name or Attribute)
 # PROVENANCE-CONSTANT-DYNAMIC-IMPORT: the two of them whose one constant argument names the module exactly
 CONSTANT_IMPORT_CALLS: FrozenSet[str] = frozenset({"__import__", "import_module"})
@@ -461,12 +473,23 @@ def migration_dirs(contents: Mapping[str, str]) -> Set[str]:
 
 # ------------------------------------------------------------------------------------------------------- orphans
 def find_orphans(record: Mapping[str, Mapping[str, Any]], existing_files: Mapping[str, Any],
-                 tree: Mapping[str, Any], *, tree_complete: bool) -> Dict[str, Any]:
+                 tree: Mapping[str, Any], *, tree_complete: bool, split_services: bool = False,
+                 service_dirs: Iterable[str] = ()) -> Dict[str, Any]:
     """The removal decision of one run: {"status", "deleted", "kept", "carry", "blocked_by"}.
 
     `existing_files` = the repository the run started from (`tree_complete`: it was read completely); `tree` = the
     tree it validated and commits. `carry` = the recorded entries of platform-written files that stay outside the
     tree (kept; informational since PROVENANCE-HISTORY, which keeps every entry anyway).
+    `split_services` (ROOT-CONFTEST-SPLIT-CLEANUP; the caller's typed fact: the plan has more than one service): the
+    root `tests/conftest.py`, when it is an unchanged platform-written file outside the tree, is a candidate like any
+    other recorded Python file (kept when a staying file imports `tests.conftest` or holds a whole token
+    `tests.conftest`, `tests/conftest.py` or `./tests/conftest.py`; a bare `conftest` and a path that only ends in
+    `tests/conftest.py` are a service's own conftest, and so is an import (not a string) of `tests.conftest` by a file
+    under one of the typed `service_dirs` whose `tests/__init__.py` and `tests/conftest.py` stay; known limit: a
+    platform-written root `tests/__init__.py` is still kept by such an import, and keeps the conftest with it), and is
+    kept (PYTEST_CONFTEST) as soon
+    as any other file stays under root `tests/`; decided inside the fixpoint, so what a kept conftest uses is kept
+    too. Any other conftest, and this one without `split_services`, is kept (PYTEST_CONFTEST).
     """
     unchanged = {p: e for p, e in record.items() if p not in tree and platform_written(e, existing_files.get(p))}
     if tree_complete is not True:
@@ -479,7 +502,7 @@ def find_orphans(record: Mapping[str, Mapping[str, Any]], existing_files: Mappin
     for p in unchanged:
         if not p.endswith(".py"):
             kept[p] = KEPT_NOT_PYTHON
-        elif posixpath.basename(p) == "conftest.py":
+        elif posixpath.basename(p) == "conftest.py" and not (split_services and p == ROOT_CONFTEST):
             kept[p] = KEPT_CONFTEST
         elif any(d == "" or p.startswith(d + "/") for d in migrations):
             kept[p] = KEPT_MIGRATION
@@ -506,12 +529,19 @@ def find_orphans(record: Mapping[str, Mapping[str, Any]], existing_files: Mappin
         return _decision(status, [], dict(kept, **{c: KEPT_RUN_SKIPPED for c in candidates}), unchanged,
                          blocked_by=blocker)
 
+    service_dirs = tuple(d for d in service_dirs if isinstance(d, str) and d)
     while True:
         remaining = [p for p in contents if p not in candidates]
         names: Set[str] = set()
         paths: Set[str] = set()
         strings: Set[str] = set(config_tokens)
         prefixes: Set[str] = set()
+        # ROOT-CONFTEST-SPLIT-CLEANUP: the services whose own tests/ package answers `tests.conftest` from inside them
+        own_tests = tuple(d for d in service_dirs
+                          if all(f"{d}/tests/{f}" in contents and f"{d}/tests/{f}" not in candidates
+                                 for f in ("__init__.py", "conftest.py")))
+        root_names: Set[str] = set()
+        root_prefixes: Set[str] = set()
         for p in remaining:
             if not p.endswith(".py"):
                 continue
@@ -524,11 +554,25 @@ def find_orphans(record: Mapping[str, Mapping[str, Any]], existing_files: Mappin
             paths |= got[1]
             strings |= got[2]
             prefixes |= got[4]
+            if not any(p.startswith(d + "/") for d in own_tests):
+                root_names |= got[0]
+                root_prefixes |= got[4]
         words: Set[str] = set()
         for w in strings:
             words |= path_suffixes(w)
         newly: Dict[str, str] = {}
         for c in candidates:
+            if c == ROOT_CONFTEST:   # ROOT-CONFTEST-SPLIT-CLEANUP: a candidate only with split_services
+                if c in paths or ROOT_CONFTEST_MODULE in root_names or any(
+                        ROOT_CONFTEST_MODULE.startswith(pre) or pre.startswith(ROOT_CONFTEST_MODULE + ".")
+                        for pre in root_prefixes):
+                    newly[c] = KEPT_IMPORTED
+                elif {ROOT_CONFTEST_MODULE, ROOT_CONFTEST, "./" + ROOT_CONFTEST} & strings:   # whole tokens only:
+                    # every path suffix would also match a service's apps/<svc>/tests/conftest.py
+                    newly[c] = KEPT_NAMED_IN_STRING
+                elif any(r != c and r.startswith("tests/") for r in remaining):
+                    newly[c] = KEPT_CONFTEST   # something else stays in root tests/
+                continue
             if c in paths or module_names(c) & names or (prefixes and reachable_by_prefix(c, prefixes)):
                 newly[c] = KEPT_IMPORTED
             elif _named(c, words):

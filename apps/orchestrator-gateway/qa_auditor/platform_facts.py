@@ -51,7 +51,7 @@ def build_platform_facts(vcs_provider: Optional[str], iac_mode: str, task_dag: O
                          platform_handled: Optional[Mapping[str, PlatformHandling]] = None,
                          test_layout_services: Any = None, committed_paths: Iterable[Any] = (),
                          app_admin_count: Optional[int] = None,
-                         topology: Optional[Any] = None) -> PlatformFacts:
+                         topology: Optional[Any] = None, push_receivers: Sequence[str] = ()) -> PlatformFacts:
     """The one facts object of a Stage 2 run (the arguments are those of judge_input.platform_facts_text, plus the
     committed tree (path to content, so the runtime pin is checked by content) for `platform_rendered_paths`, the one
     ownership predicate of PLATFORM-RENDERED-FINDING; none = an empty set, so no limitation finding is handled)."""
@@ -60,7 +60,7 @@ def build_platform_facts(vcs_provider: Optional[str], iac_mode: str, task_dag: O
                                direct_iap_cloud_run=direct_iap_cloud_run, platform_handled=handled,
                                test_layout_services=test_layout_services,
                                app_admin_count=app_admin_count,   # APP-ADMIN-IAP-CONTRACT
-                               topology=topology)
+                               topology=topology, push_receivers=push_receivers)   # PUSH-RECEIVER-INTERNAL
     return PlatformFacts(text=text, handled=handled, platform_rendered_paths=platform_rendered_paths(committed_paths))
 
 

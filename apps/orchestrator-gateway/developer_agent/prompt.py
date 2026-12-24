@@ -3,7 +3,7 @@ Project Castor: Developer Agent Prompts
 Directs Gemini to implement robust, enterprise Python & Terraform application code.
 """
 
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Mapping, Optional, Sequence
 
 # DIRECT-IAP-SKILL-VERIFY (invariant 8, the FD-4F A9 hard-import pattern in handler.py): no stand-in exists. An image
 # without the rules crashes at import, so it never reaches a build instead of failing or dropping them at run time.
@@ -195,6 +195,25 @@ def direct_iap_auth_rule(enable_direct_iap: Any, allow_unauthenticated: Any, clo
             f"{', '.join(f'`{s}`' for s in fronted)}; for their code this is STRICT and overrides any other auth detail "
             f"in the task. No IAP sits in front of {', '.join(f'`{s}`' for s in others)}: never apply these rules to "
             "them):\n" + DIRECT_IAP_VERIFICATION_RULES + DIRECT_IAP_APP_ADMIN_RULES)
+
+
+def receiver_rule(paths_by_service: Mapping[str, Sequence[str]]) -> str:
+    """PUSH-RECEIVER-INTERNAL (FD-281 option A): the app rule of the services the platform renders as internal push
+    receivers ({service: its push paths}, typed facts of the plan; developer_agent.push_receiver.receiver_paths). ""
+    without one: the prompts stay byte-identical. No in-app token check is asked for: Cloud Run IAM admits only the
+    workload's push identity before the request reaches the code."""
+    if not paths_by_service:
+        return ""
+    from .topology_wiring import health_path   # the platform's one probe path (local: topology_wiring is heavier)
+
+    health = health_path()
+    rows = [
+        (f"- `{svc}` receives only Pub/Sub push behind Cloud Run IAM, with no IAP in front: its push route does not "
+         f"read the IAP header. Treat the message data as untrusted input and validate it against its schema; process "
+         f"idempotently on `message.messageId` (delivery is at least once); answer 2xx only after the work is durable. "
+         f"Its routes are the push path(s) {', '.join(f'`{p}`' for p in paths)} and `{health}`.\n")
+        for svc, paths in paths_by_service.items()]
+    return "PUB/SUB PUSH RECEIVERS (only for the code of the named services):\n" + "".join(rows)
 
 
 def with_app_auth_rule(system_instruction: str, app_auth_rule: str, persona: Any) -> str:

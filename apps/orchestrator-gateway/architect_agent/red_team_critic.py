@@ -41,6 +41,7 @@ except ImportError:
 
 from .cycle_detector import validate_dual_layer_dag
 
+import llm_cutoff   # CUTOFF-TYPED-END (gateway root module): a cut-off answer is never a review
 import stage_deadline   # STAGE-DEADLINE (gateway root module); module level so every `except` below can name it
 
 logger = logging.getLogger("castor-red-team-critic")
@@ -55,10 +56,11 @@ except ImportError:
             return [os.getenv("GEMINI_MODEL") or "gemini-4-neon", "gemini-4-hydrogen"]
 
 try:  # Argon compat (owner 10-14): per-model-family request rules; identity for Gemini <= 3.x
-    from shared.gemini_model_config import Purpose, adapt_generate_config_kwargs, max_output_tokens_for
+    from shared.gemini_model_config import (Purpose, adapt_generate_config_kwargs, max_output_tokens_for,
+                                            thinking_level_for)
 except ImportError:  # pragma: no cover
     from ..shared.gemini_model_config import (Purpose, adapt_generate_config_kwargs,  # type: ignore
-                                              max_output_tokens_for)
+                                              max_output_tokens_for, thinking_level_for)
 
 try:  # FD-4AM-c: the golden-module set the developer stage vends (== infra/modules: tests/test_lane8_payload_parity.py)
     from shared.builtin_modules_payload import BUILTIN_MODULE_FILES as _BUILTIN_MODULE_FILES
@@ -87,6 +89,49 @@ CANONICAL_GOLDEN_MODULES: List[str] = sorted(set(_BUILTIN_MODULE_FILES) - HOST_P
 FALLBACK_NOT_CHECKED = "Not checked (LLM critic unavailable)"
 
 
+def _limit_max(field: str) -> int:
+    """The Settings maximum of a token-limit field (its declared `le` bound); 0 when it declares none, so a remedy
+    never proposes a limit that is not known to be accepted."""
+    from shared.settings import AgentModelSettings
+    bounds = [getattr(m, "le", None) for m in AgentModelSettings.model_fields[field].metadata]
+    return max((b for b in bounds if isinstance(b, int)), default=0)
+
+
+def _cut_off_attempt(model: str, response: Any, config: Any, token_limit: int) -> Dict[str, Any]:
+    """CUTOFF-TYPED-END: the record of one cut-off critic answer, with the two Settings facts its remedy needs: the
+    thinking level this request sent (None when it sent none) and whether a higher Architect token limit is both
+    allowed and able to raise the cap sent."""
+    level: Optional[str] = None
+    raises_cap: Optional[bool] = None   # None: unknown
+    try:
+        level = thinking_level_for(Purpose.ARCHITECT) if llm_cutoff.config_has_thinking_level(config) else None
+        cap = max_output_tokens_for(model, token_limit, Purpose.ARCHITECT)
+        raises_cap = (token_limit < _limit_max("architect_max_output_tokens")
+                      and max_output_tokens_for(model, token_limit + 1, Purpose.ARCHITECT) > cap)
+    except Exception as e:  # noqa: BLE001 - the remedy facts are advice: losing them never loses the cut-off itself
+        logger.warning(f"Cut-off remedy facts unavailable for critic model '{model}' ({type(e).__name__})")
+    record = llm_cutoff.cut_off_record(model, response, config, thinking_level=level,
+                                       limit_raises_cap=bool(raises_cap))
+    return record if raises_cap is not None else {**record, "limit_raises_cap": None}
+
+
+def _cut_off_error(attempts: List[Dict[str, Any]], product_id: Optional[str],
+                   trace_id: Optional[str]) -> llm_cutoff.ModelOutputTruncatedError:
+    """The typed stop of this site. When the Settings facts of a cut-off attempt could not be read, the message says
+    that it is unknown whether a setting can help, instead of naming one or saying that none can."""
+    err = llm_cutoff.ModelOutputTruncatedError(
+        site="red_team_critic", stage="architect", settings_role="Architect", attempts=attempts,
+        product_id=product_id, trace_id=trace_id)
+    cut = [a.get("cut_off") or a for a in attempts if a.get("outcome") == llm_cutoff.OUTCOME_TRUNCATED]
+    if any(c.get("limit_raises_cap") is None for c in cut):
+        err.message = (f"{llm_cutoff.MODEL_OUTPUT_TRUNCATED}: red_team_critic got no usable answer; {len(cut)} of "
+                       f"{len(attempts)} model attempt(s) cut off at the output limit. The settings could not be "
+                       f"read, so it is unknown whether a setting can help; the details list every attempt with its "
+                       f"numbers.")
+        err.args = (err.message,)
+    return err
+
+
 class RedTeamCritic:
     """
     Adversarial reviewer evaluating Architect 1's draft plan against
@@ -101,6 +146,9 @@ class RedTeamCritic:
         self.genai_client = genai_client
         self.model_name = model_name
         self.last_audit_used_llm = False
+        # One record per LLM audit: {"answered_model", "attempts"}: every model tried with its outcome, and the model
+        # whose review was used. The consensus engine resets it per consensus; the architect stage trace stores it.
+        self.audit_records: List[Dict[str, Any]] = []
 
     def audit_plan(
         self,
@@ -212,10 +260,17 @@ class RedTeamCritic:
 
         ``trace_id`` / ``db`` come from ``audit_plan`` (FD-4AH: they were referenced here but never passed) and are
         used only for token accounting.
+
+        CUTOFF-TYPED-END: only an answer that finished normally (STOP) is read as a review. When no model gives one
+        and at least one answer was cut off at its output limit, `llm_cutoff.ModelOutputTruncatedError` is raised
+        (the architect stage stops); without a cut-off the answer is None (the deterministic fallback) as before.
         """
         if not self.genai_client:
             return None
 
+        attempts: List[Dict[str, Any]] = []
+        record: Dict[str, Any] = {"answered_model": None, "attempts": attempts}
+        self.audit_records.append(record)
         try:
             # Format plan as serialized JSON
             if hasattr(plan, "model_dump_json"):
@@ -265,16 +320,17 @@ class RedTeamCritic:
                 # STAGE-DEADLINE: checkpoint outside the per-model try; the outer `except` re-raises it (RT14-24)
                 stage_deadline.checkpoint("architect.red_team")
                 try:
+                    cfg = adapt_generate_config_kwargs(m_name, Purpose.ARCHITECT, {
+                        "system_instruction": critic_prompt,
+                        "response_mime_type": "application/json",
+                        "response_schema": ArchitecturalCritique,
+                        "temperature": 0.1,
+                        "max_output_tokens": max_output_tokens_for(m_name, token_limit, Purpose.ARCHITECT),
+                    }, types=genai_types)
                     response = self.genai_client.models.generate_content(
                         model=m_name,
                         contents=user_content,
-                        config=stage_deadline.bound_llm_config(adapt_generate_config_kwargs(m_name, Purpose.ARCHITECT, {
-                            "system_instruction": critic_prompt,
-                            "response_mime_type": "application/json",
-                            "response_schema": ArchitecturalCritique,
-                            "temperature": 0.1,
-                            "max_output_tokens": max_output_tokens_for(m_name, token_limit, Purpose.ARCHITECT),
-                        }, types=genai_types), "architect.red_team", types=genai_types),
+                        config=stage_deadline.bound_llm_config(cfg, "architect.red_team", types=genai_types),
                     )
 
                     # Token Accounting: Extract and record critic tokens
@@ -295,21 +351,27 @@ class RedTeamCritic:
                     except Exception as tok_err:
                         logger.debug(f"Critic token accounting notice: {tok_err}")
 
-                    if response and hasattr(response, "candidates") and response.candidates:
-                        candidate = response.candidates[0]
-                        finish_reason = getattr(candidate, "finish_reason", None)
-                        if "MAX_TOKENS" in str(finish_reason).upper():
-                            logger.warning(
-                                f"TOKEN_LIMIT_EXCEEDED: Critic model '{m_name}' reached max_output_tokens ({token_limit}). Cascading..."
-                            )
-                            continue
-
-                    if response and response.text:
-                        data = json.loads(response.text.strip())
-                        return ArchitecturalCritique(**data)
+                    finish = llm_cutoff.finish_reason_name(response)
+                    if finish == llm_cutoff.FINISH_MAX_TOKENS:   # CUTOFF-TYPED-END: the text is never read
+                        cut = _cut_off_attempt(m_name, response, cfg, token_limit)
+                        attempts.append(cut)
+                        logger.warning(f"TOKEN_LIMIT_EXCEEDED: Critic model '{m_name}' answer cut off at the cap sent "
+                                       f"({cut['cap_sent']}; thinking {cut['thoughts_tokens']}, answer "
+                                       f"{cut['answer_tokens']}). Cascading...")
+                        continue
+                    if finish != llm_cutoff.FINISH_STOP or not response.text:   # a gate parses only a finished answer
+                        attempts.append({"model": m_name, "outcome": llm_cutoff.OUTCOME_NO_ANSWER,
+                                         "finish_reason": finish})
+                        continue
+                    critique = ArchitecturalCritique(**json.loads(response.text.strip()))
+                    attempts.append({"model": m_name, "outcome": "OK"})
+                    record["answered_model"] = m_name
+                    return critique
                 except stage_deadline.STOP_ERRORS:
                     raise  # RT14-24: a stopped stage is never a critic error (bound_llm_config checkpoints here)
                 except Exception as m_err:
+                    # the type name only: a ValidationError's text holds the model's answer
+                    attempts.append({"model": m_name, "outcome": "ERROR", "error_type": type(m_err).__name__})
                     logger.debug(f"Critic call failed on model {m_name}: {m_err}")
 
         except stage_deadline.STOP_ERRORS:
@@ -317,6 +379,9 @@ class RedTeamCritic:
         except Exception as e:
             logger.warning(f"Failed to execute LLM critic audit: {e}")
 
+        if any(a["outcome"] == llm_cutoff.OUTCOME_TRUNCATED for a in attempts):
+            # CUTOFF-TYPED-END: outside the `try`, so nothing above can turn it into the deterministic fallback
+            raise _cut_off_error(attempts, getattr(plan, "product_id", None), trace_id)
         return None
 
     def _deterministic_fallback_critique(

@@ -72,6 +72,7 @@ if GATEWAY_PATH not in sys.path:
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
+from push_receiver_cases import with_workload  # noqa: E402  (PUSH-RECEIVER-INTERNAL: the stored access mode)
 from architect_agent.schemas import (
     ArchitecturePlanDAG,
     ArchitecturePlan,
@@ -169,9 +170,10 @@ class TestArchitectStructuredOutputs(unittest.TestCase):
         mock_client = MagicMock()
         mock_response = MagicMock()
         mock_response.text = json.dumps(self.sample_dag_dict)
+        mock_response.candidates = [MagicMock(finish_reason="STOP")]
         mock_client.models.generate_content.return_value = mock_response
         agent.genai_client = mock_client
-        agent.db = MagicMock()  # lane 10: the gated compute-intent record write is fatal; an in-memory stand-in
+        agent.db = with_workload(MagicMock())  # lane 10: the gated compute-intent record write is fatal; an in-memory stand-in
 
         with patch("architect_agent.handler.logger") as mock_logger:
             result = agent.decompose(
@@ -220,8 +222,10 @@ class TestArchitectStructuredOutputs(unittest.TestCase):
         mock_response = MagicMock()
         # Malformed truncated JSON that triggers parse error
         mock_response.text = '{"product_id": "bad-json", "summary": "incomplete...'
+        mock_response.candidates = [MagicMock(finish_reason="STOP")]
         mock_client.models.generate_content.return_value = mock_response
         agent.genai_client = mock_client
+        agent.db = with_workload(MagicMock())
 
         from architect_agent.topology_gate import TopologyInvalidError
         with patch("architect_agent.handler.logger") as mock_logger:
@@ -255,9 +259,10 @@ class TestArchitectStructuredOutputs(unittest.TestCase):
         mock_client = MagicMock()
         mock_response = MagicMock()
         mock_response.text = json.dumps(self.sample_dag_dict)
+        mock_response.candidates = [MagicMock(finish_reason="STOP")]
         mock_client.models.generate_content.return_value = mock_response
         agent.genai_client = mock_client
-        agent.db = MagicMock()
+        agent.db = with_workload(MagicMock())
         down = ipam_mod.IPAMUnavailable("ledger read failed: ServiceUnavailable")
         from shared.settings import PlatformSettings   # FD-4AK: the pool read is strict; state the settings
         with patch.object(ipam_mod.CastorIPAMEngine, "allocate_next_cidr", side_effect=down) as alloc, \
@@ -282,9 +287,10 @@ class TestArchitectStructuredOutputs(unittest.TestCase):
         mock_client = MagicMock()
         mock_response = MagicMock()
         mock_response.text = json.dumps(self.sample_dag_dict)
+        mock_response.candidates = [MagicMock(finish_reason="STOP")]
         mock_client.models.generate_content.return_value = mock_response
         agent.genai_client = mock_client
-        agent.db = MagicMock()
+        agent.db = with_workload(MagicMock())
         from shared.settings import PlatformSettings   # FD-4AK: the pool read is strict; state the settings
         settings_ctx = (patch("shared.settings.get_platform_settings", return_value=PlatformSettings())
                         if settings_patch else patch.dict(os.environ, {}))

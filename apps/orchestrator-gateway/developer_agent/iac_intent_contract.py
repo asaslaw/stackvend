@@ -39,12 +39,14 @@ except ImportError:  # pragma: no cover - vendored layout
     from ..shared.diagnostics import Diagnostic, ErrorClass  # type: ignore
     from ..shared.service_topology import (FOUNDATION_PROVIDED, GENERATED_SECRET_LENGTH, MODULE_DIR,  # type: ignore
                                            MODULE_ONLY_ATTRIBUTES, SECRET_RESOURCE_TYPE)
+from .platform_owned_paths import is_platform_owned
 
 __all__ = ["MODE_OFF", "MODE_GENERATE", "INTENT_PATH", "RENDER_PATH", "FACTS_RENDER_PATH", "IAC_PERSONA",
            "INTENT_MISSING_CODE", "IAC_HCL_NOT_ALLOWED_CODE", "INTENT_REMOVAL_CODES", "IntentRun", "IntentAssembly",
            "resolve_iac_intent_mode", "build_intent_run", "intent_context", "assemble_intent",
            "topology_slot_lines", "lead_intent_rule", "developer_intent_rule", "normalize_intent_envelope",
            "normalize_intent_files", "intent_entry_addresses", "intent_document_addresses", "is_ai_iac_hcl_path", "iac_hcl_assignments", "LEAD_INTENT_REASK",
+           "intent_task_extra_files", "LEAD_INTENT_EXTRA_REASK",
            "intent_response_json_schema", "SINGLE_TURN_IAC_LINE", "repair_system_instruction", "intent_path_facts",
            "intent_network_purposes", "psa_range_wanted", "context_facts", "not_wired_types", "not_wired_slots",
            "NOT_WIRED_YET", "secret_generation", "SECRET_EXISTING_NOT_GENERATED", "secret_note_lines",
@@ -264,6 +266,15 @@ def iac_hcl_assignments(tasks: Iterable[Any]) -> List[Tuple[str, str]]:
             if is_ai_iac_hcl_path(f):
                 out.append((str(getattr(t, "task_id", "")), f))
     return out
+
+
+def intent_task_extra_files(tasks: Iterable[Any]) -> List[str]:
+    """The files besides the typed intent that a lead plan assigns to an IAC_ENGINEER task (intent mode: the lead is
+    asked again). That junior is told to return the intent alone, so it may leave each of them out. Terraform files are
+    `iac_hcl_assignments`' finding; a file the platform writes itself is never required of a junior."""
+    return sorted({f for t in tasks if getattr(t.persona, "value", t.persona) == IAC_PERSONA
+                   for f in t.assigned_files
+                   if f != INTENT_PATH and not is_ai_iac_hcl_path(f) and not is_platform_owned(f)})
 
 
 # ------------------------------------------------------------------------------------------------ context
@@ -707,6 +718,13 @@ def lead_intent_rule() -> str:
 LEAD_INTENT_REASK = ("\n\nERROR IAC.HCL_ASSIGNED: the previous plan assigned Terraform files {paths}. With the typed "
                      "IaC intent no task may be assigned a .tf or .tf.json file: assign the IAC_ENGINEER task exactly "
                      "[\"infra/workload/iac_intent.json\"].")
+
+LEAD_INTENT_EXTRA_REASK = ("\n\nERROR IAC.INTENT_TASK_EXTRA_FILES: the previous plan assigned {paths} to an "
+                           "IAC_ENGINEER task. That task writes exactly one file, "
+                           "\"infra/workload/iac_intent.json\". Return the whole plan again: assign the "
+                           "IAC_ENGINEER task exactly "
+                           "[\"infra/workload/iac_intent.json\"], leave out other files under infra/workload/ (the "
+                           "platform writes them), and give any other file to a task of another persona.")
 
 # The single-turn developer request's last line on the intent path (the "off" line stays verbatim in handler.py).
 SINGLE_TURN_IAC_LINE = ("Generate all necessary application files, Procfile, requirements.txt, .python-version, "

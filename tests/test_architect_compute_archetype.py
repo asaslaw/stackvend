@@ -202,7 +202,8 @@ def _client(answers):
     def generate_content(model, contents, config):
         calls.append(model)
         ans = answers[model]
-        return SimpleNamespace(text=ans if isinstance(ans, str) else json.dumps(ans), candidates=[],
+        return SimpleNamespace(text=ans if isinstance(ans, str) else json.dumps(ans),
+                               candidates=[SimpleNamespace(finish_reason="STOP")],
                                usage_metadata=None)
 
     client = MagicMock()
@@ -259,7 +260,8 @@ def test_legacy_model_off_enum_answer_also_fails_typed(architect, monkeypatch):
     h, agent = architect
     agent.genai_client = None
     agent.model = MagicMock()
-    agent.model.generate_content.return_value = SimpleNamespace(text=json.dumps({**BASE, "compute_archetype": "vm"}))
+    agent.model.generate_content.return_value = SimpleNamespace(
+        text=json.dumps({**BASE, "compute_archetype": "vm"}), candidates=[SimpleNamespace(finish_reason="STOP")])
     fallback = []
     monkeypatch.setattr(agent, "_fallback_plan", lambda *a: fallback.append(a))
     with pytest.raises(h.ArchitectOutputInvalidError):

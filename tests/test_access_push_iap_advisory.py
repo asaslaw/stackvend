@@ -92,25 +92,26 @@ def test_ex01_corpus_names_its_only_service_although_it_is_the_entrypoint():
 
 
 @pytest.mark.parametrize("raw, services", [
-    (EX06, ["warehouse-fulfillment"]),
-    (EX06_CORPUS, ["fulfillment-worker"]),
+    (EX06, []),                        # a push receiver: rendered internal, without IAP (FD-281 option A)
+    (EX06_CORPUS, []),
     (EX01, ["event-router"]),          # the entrypoint is not skipped (IAP fronts every service)
     (HTTP_CALLEE, ["internal-core"]),  # nor an http callee
     (EX02, []),                        # no push edge
     (EX09, []),
 ], ids=["ex06", "ex06 corpus", "ex01", "http callee", "ex02", "ex09"])
-def test_every_declared_push_target_is_named(raw, services):
+def test_every_push_target_iap_fronts_is_named(raw, services):
     assert [a["service"] for a in _iap(raw)] == services
     assert all(a["code"] == CODE_IAP and a["access_mode"] == "PRIVATE_IAP" for a in _iap(raw))
 
 
 def test_two_topics_to_one_service_give_one_advisory():
-    raw = copy.deepcopy(EX06)
+    raw = copy.deepcopy(HTTP_CALLEE)
     raw["resources"].append({"type": "google_pubsub_topic", "logical_name": "returns", "purpose": "events",
-                             "consumers": [{"service": "storefront", "env_key": "RETURNS_TOPIC", "attribute": None}]})
-    raw["pushes"].append({"topic": "returns", "service": "warehouse-fulfillment", "path": "/returns"})
+                             "consumers": [{"service": "public-gateway", "env_key": "RETURNS_TOPIC",
+                                            "attribute": None}]})
+    raw["pushes"].append({"topic": "returns", "service": "internal-core", "path": "/returns"})
     [adv] = _iap(raw)
-    assert adv["push_topics"] == ["orders_placed", "returns"] and adv["push_paths"] == [FULFIL_PATH, "/returns"]
+    assert adv["push_topics"] == ["jobs", "returns"] and adv["push_paths"] == ["/jobs", "/returns"]
 
 
 def test_no_topology_gives_none():
@@ -290,10 +291,10 @@ def test_not_evaluated_claims_no_basis(monkeypatch, mode):
 
 
 def test_route_reads_a_private_iap_record_and_returns_the_advisory(gw, monkeypatch):
-    r, persisted, pipeline = _route(gw, monkeypatch, {"access": {"mode": "PRIVATE_IAP"}}, record(EX06))
+    r, persisted, pipeline = _route(gw, monkeypatch, {"access": {"mode": "PRIVATE_IAP"}}, record(HTTP_CALLEE))
     assert r.status_code == 200, r.text
     [adv] = r.json()["access_advisories"]
-    assert adv["code"] == CODE_IAP and adv["service"] == "warehouse-fulfillment" and pipeline.reads == 1
+    assert adv["code"] == CODE_IAP and adv["service"] == "internal-core" and pipeline.reads == 1
     assert persisted[0]["access_advisories"] == r.json()["access_advisories"]
     assert persisted[0]["access_mode_basis"] == "PRIVATE_IAP"
 
@@ -381,7 +382,7 @@ def test_card_reasons_line_keeps_every_reason(gw):
 
 
 def test_compliance_answer_to_card_end_to_end(gw, monkeypatch):
-    r, _, _ = _route(gw, monkeypatch, {"access": {"mode": "PRIVATE_IAP"}}, record(EX06))
+    r, _, _ = _route(gw, monkeypatch, {"access": {"mode": "PRIVATE_IAP"}}, record(HTTP_CALLEE))
     g, db = _gate(gw, {k: v for k, v in r.json().items() if k == "access_advisories"}, operator_requested=False)
     assert g.json()["decision"] == "AWAIT_APPROVAL" and g.json()["gate_reasons"] == [REASON_IAP]
 
@@ -394,7 +395,9 @@ def test_more_push_targets_than_the_cap_pause_with_a_count(gw, monkeypatch):
                "consumers": [{"service": "storefront", "env_key": f"T{i:02d}_TOPIC", "attribute": None}]}
               for i in range(51)]
     pushes = [(f"t{i:02d}", f"worker-{i:02d}", "/work") for i in range(50)] + [("t50", "storefront", "/self")]
-    raw = raw_topology(services, "storefront", resources=topics, pushes=pushes)
+    # the storefront also calls every worker over http, so IAP fronts each one (none is a push receiver)
+    edges = [("storefront", f"worker-{i:02d}", "http") for i in range(50)]
+    raw = raw_topology(services, "storefront", edges=edges, resources=topics, pushes=pushes)
     res, _, _ = _audit(monkeypatch, mode="PRIVATE_IAP", raw=raw)
     assert len(res.access_advisories) == 50 and res.access_advisories_omitted == 1
     assert {a["code"] for a in res.access_advisories} == {CODE_IAP}
@@ -475,10 +478,24 @@ def test_cc_template_push_iap_block():
     assert f'x-for="adv in {IAP_FILTER}"' in block and ':key="adv.code + \':\' + adv.service"' in block
     assert 'x-text="adv.message"' in block and "x-html" not in block
     assert ">Messages will not be delivered</span>" in block
-    assert ("A warning only: approving deploys the app as planned, and its push subscription stays refused. The fix "
-            "(a separate push receiver) is on the way.") in block
+    assert ("Approving continues the run, but the build will stop before anything is built: the access mode changed or "
+            "was set after this plan was made. Relaunch a full build.</p>") in block
+    assert "is on the way" not in block and "deploys the app as planned" not in block   # step 1's footer, now false
     assert "x-show=\"item.access_advisories_omitted > 0\"" in block
     assert "border-rose-700/50" in block and "border-rose-700/50" not in _template_block()   # visually distinct
+
+
+def test_cc_workload_page_names_the_narrowed_services():
+    """PUSH-RECEIVER-INTERNAL (decision 1): text only, on the workload page, no approval control."""
+    html = open(os.path.join(CC_DIR, "templates", "dashboard.html"), encoding="utf-8").read()
+    assert html.count('data-testid="push-receiver-advisories"') == 1
+    start = html.rindex("<template", 0, html.index('data-testid="push-receiver-advisories"'))
+    block = html[start:html.index("<!-- RUNTIME-ENV-CONTRACT-CHECK", start)]
+    assert 'x-if="(workloadDetails?.push_receiver_advisories || []).length > 0"' in block
+    assert 'x-text="a.service"' in block and 'x-text="a.message"' in block
+    assert "x-html" not in block and "@click" not in block and "<button" not in block
+    assert "code and jobs running as the workload's own account, and project owners, can" in block
+    assert "checked only what its own plan grants on them" in block and "do not check that the sender is Pub/Sub" in block
 
 
 def test_cc_template_unreadable_block_is_neutral_and_shown_once():

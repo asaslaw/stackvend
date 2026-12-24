@@ -96,7 +96,7 @@ def test_any_base_prompt_gets_the_fact_once(monkeypatch, base):
 def _stub_sections(monkeypatch, directives):
     """Every section of the architect prompt replaced by a fixed stub, so the expected text is exact."""
     _fallback_base(monkeypatch, "BASE")
-    monkeypatch.setattr(ap, "render_topology_contract", lambda: "TOPOLOGY\n")
+    monkeypatch.setattr(ap, "render_topology_contract", lambda push_receiver=False: "TOPOLOGY\n")
     monkeypatch.setattr(ap, "resolve_active_skills", lambda **kw: [{"skill_id": "s"}])
     monkeypatch.setattr(ap, "format_skills_for_prompt", lambda skills: "SKILLS" if skills else "")
     import shared.quota_inspector as qi
@@ -143,7 +143,8 @@ class _Client:
 
     def _gen(self, model, contents, config):
         self.configs.append(config)
-        return SimpleNamespace(text=json.dumps(self.plan), candidates=[], usage_metadata=None)
+        return SimpleNamespace(text=json.dumps(self.plan),
+                               candidates=[SimpleNamespace(finish_reason="STOP")], usage_metadata=None)
 
 
 def test_the_architect_model_call_carries_the_fact_once(monkeypatch):

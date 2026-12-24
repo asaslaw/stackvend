@@ -68,8 +68,9 @@ from .validators.container import (ENTRYPOINT_CODE, ENTRYPOINT_MASKED_CODES, K8S
 from .validators.local_imports import CODE as LOCAL_IMPORT_CODE
 from .validators.local_imports import unjudged_imports
 from .validators.push_plan import CODE as PUSH_PLAN_CODE
+from .validators.push_plan import IDENTITY_CODES as PUSH_RECEIVER_IDENTITY_CODES
 from .validators.plan_targets import CODE as PLAN_TARGET_MISSING_CODE   # PLAN-TARGET-FILES
-from .validators.push_plan import push_plan_judged
+from .validators.push_plan import push_identity_judged, push_plan_judged
 from .validators.policy_tables import FOUNDATION_DECLARED_TYPES, HINT_PLATFORM_OWNED_REFERENCE
 from .validators.policy_tables import HINT_UNSAFE_KEY as UNSAFE_KEY_HINT
 from .validators.policy_tables import PLATFORM_OWNED_TYPES
@@ -1342,7 +1343,9 @@ def accept(d: Mapping[str, str], d2: Mapping[str, str], asm: Assembled, asm2: As
         # PUSH-PLAN-CHECK: V-IAC-PUSH does not judge a tree whose intent is absent or does not parse (V-IAC reports
         # that). A missing-push finding is revealed, not caused, when the previous tree was not judged: the repair
         # made the intent parse. When the previous intent parsed, it was judged, and a new finding there is caused.
-        return x.code == PUSH_PLAN_CODE and not push_plan_judged(asm.tree)
+        # PUSH-RECEIVER-INTERNAL: the same for V-IAC-PUSH-ID, which judges only an intent that rendered.
+        return ((x.code == PUSH_PLAN_CODE and not push_plan_judged(asm.tree))
+                or (x.code in PUSH_RECEIVER_IDENTITY_CODES and not push_identity_judged(asm.iac_intent)))
 
     def split_by_unit(x: Diagnostic) -> bool:
         # AC-1: a per-unit PY.SYNTAX finding (symbol set) is revealed, not caused, when its file's previous syntax

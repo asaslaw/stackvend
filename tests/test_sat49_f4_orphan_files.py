@@ -592,3 +592,283 @@ def test_an_f_string_module_name_is_not_seen():
     assert only_fstring["deleted"] == [WORKER]
     folded = decide({WORKER: "x = 1\n"}, extra={"apps/shop/run.py": "m = 'apps.shop.' 'worker'\n"})
     assert folded["kept"] == {WORKER: AP.KEPT_NAMED_IN_STRING}
+
+
+# ------------------------------------------------------------------------------------------------- ROOT-CONFTEST-SPLIT-CLEANUP
+# Live 2026-12-21 (ex01-p9d Full Swarm Rebuild): a one-service app rebuilt as two services moved its tests to
+# apps/<service>/tests/ and the cleanup deleted the old root tests/test_*.py, but kept the platform's own root
+# tests/conftest.py, so QA refused every attempt (PY.TEST_LAYOUT) and no repair could remove it.
+ROOT_CONFTEST = "tests/conftest.py"
+ROOT_CONFTEST_TEXT = "import pytest\n\n\n@pytest.fixture\ndef client():\n    return None\n"
+SPLIT_TREE = dict(TREE, **{"apps/shop/tests/conftest.py": "import pytest\n",
+                           "apps/shop/tests/test_main.py": "def test_ok():\n    assert True\n",
+                           "apps/shop-worker/main.py": "app = None\n"})
+OLD_ROOT_TESTS = {ROOT_CONFTEST: ROOT_CONFTEST_TEXT, "tests/test_main.py": "def test_old():\n    assert True\n"}
+
+
+SPLIT_DIRS = ("apps/shop", "apps/shop-worker")
+
+
+def split_decide(old, *, split=True, tree=SPLIT_TREE, extra=None, record=None, service_dirs=SPLIT_DIRS):
+    existing = dict(old, **(extra or {}))
+    return AP.find_orphans(record if record is not None else rec(old), existing, tree, tree_complete=True,
+                           split_services=split, service_dirs=service_dirs if split else ())
+
+
+def test_a_split_into_services_deletes_the_platforms_own_root_conftest_with_the_old_root_tests():
+    d = split_decide(OLD_ROOT_TESTS)
+    assert d["status"] == AP.STATUS_CHECKED and d["deleted"] == sorted(OLD_ROOT_TESTS) and d["kept"] == {}
+
+
+def test_without_a_split_the_root_conftest_is_kept_as_before():
+    """Do No Harm: a one-service plan (and every caller that does not say otherwise) decides exactly as before."""
+    for d in (split_decide(OLD_ROOT_TESTS, split=False), decide(OLD_ROOT_TESTS, tree=SPLIT_TREE)):
+        assert d["deleted"] == ["tests/test_main.py"] and d["kept"] == {ROOT_CONFTEST: AP.KEPT_CONFTEST}
+
+
+def test_a_root_conftest_a_person_changed_or_wrote_is_never_deleted():
+    changed = split_decide(OLD_ROOT_TESTS, extra={ROOT_CONFTEST: ROOT_CONFTEST_TEXT + "# mine\n"})
+    assert ROOT_CONFTEST not in changed["deleted"]
+    unrecorded = split_decide({"tests/test_main.py": OLD_ROOT_TESTS["tests/test_main.py"]},
+                              extra={ROOT_CONFTEST: ROOT_CONFTEST_TEXT})
+    assert ROOT_CONFTEST not in unrecorded["deleted"]
+
+
+@pytest.mark.parametrize("left", [
+    {"tests/test_mine.py": "def test_mine():\n    assert True\n"},            # a person's test stays
+    {"tests/data/sample.json": "{}\n"},                                         # a non-Python file stays
+    {"tests/README.md": "notes\n"},
+], ids=["persons-test", "data-file", "readme"])
+def test_the_root_conftest_is_kept_while_anything_else_stays_in_root_tests(left):
+    d = split_decide(OLD_ROOT_TESTS, extra=left)
+    assert d["kept"][ROOT_CONFTEST] == AP.KEPT_CONFTEST and ROOT_CONFTEST not in d["deleted"]
+
+
+def test_a_kept_old_root_test_keeps_the_root_conftest():
+    old = dict(OLD_ROOT_TESTS, **{"tests/helpers.py": "VALUE = 1\n"})
+    tree = dict(SPLIT_TREE, **{"apps/shop/tests/test_main.py": "from tests.helpers import VALUE\n"})
+    d = split_decide(old, tree=tree)
+    assert d["kept"]["tests/helpers.py"] == AP.KEPT_IMPORTED and d["kept"][ROOT_CONFTEST] == AP.KEPT_CONFTEST
+
+
+def test_a_split_never_deletes_a_services_conftest_or_a_conftest_the_build_writes():
+    old = dict(OLD_ROOT_TESTS, **{"apps/old/tests/conftest.py": "import pytest\n"})
+    d = split_decide(old)
+    assert d["kept"]["apps/old/tests/conftest.py"] == AP.KEPT_CONFTEST and ROOT_CONFTEST in d["deleted"]
+    written = split_decide(OLD_ROOT_TESTS, tree=dict(SPLIT_TREE, **{ROOT_CONFTEST: ROOT_CONFTEST_TEXT}))
+    assert ROOT_CONFTEST not in written["deleted"] and ROOT_CONFTEST not in written["kept"]
+
+
+def test_an_incremental_change_keeps_the_root_conftest_too():
+    d = AP.incremental_decision(split_decide(OLD_ROOT_TESTS))
+    assert d["deleted"] == [] and d["kept"][ROOT_CONFTEST] == AP.KEPT_RUN_SKIPPED
+
+
+@pytest.mark.parametrize("names,deleted", [
+    (("shop", "shop-worker"), sorted(OLD_ROOT_TESTS)),
+    (("shop",), ["tests/test_main.py"]),
+    (None, ["tests/test_main.py"]),
+], ids=["two-services", "one-service", "no-intent"])
+def test_handler_passes_the_typed_service_count(names, deleted):
+    from test_qa_feedback import _agent as make_agent, _runtime as make_runtime
+    store = AP.MemoryAppProvenanceStore()
+    store.save("shop", rec(OLD_ROOT_TESTS))
+    agent = make_agent(dataclasses.replace(make_runtime(None), app_provenance_store=store))
+    agent._load_app_provenance("shop", "t-split", True, True)
+    agent._record_stack("t-split", app_full_build=True)
+    intent = None if names is None else SimpleNamespace(service_names=names)
+    inputs = SimpleNamespace(trace_id="t-split", product_id="shop", existing_files=dict(OLD_ROOT_TESTS),
+                             compute_intent=intent)
+    agent._decide_app_orphans(inputs, dict(SPLIT_TREE))
+    assert agent.stack_run("t-split")["app_orphan_deletions"] == deleted
+
+
+def test_a_split_deletes_the_root_tests_package_init_with_the_conftest():
+    """Fable review 12-21 F2: with the conftest decided inside the fixpoint, a platform-written tests/__init__.py no
+    longer keeps it (nor it the package)."""
+    old = dict(OLD_ROOT_TESTS, **{"tests/__init__.py": ""})
+    d = split_decide(old)
+    assert d["deleted"] == sorted(old) and d["kept"] == {}
+
+
+@pytest.mark.parametrize("path,text", [
+    ("scripts/smoke.py", "from tests.conftest import client\n"),
+    ("Makefile", "smoke:\n\tpytest -p tests.conftest\n"),
+], ids=["import", "named"])
+def test_a_root_conftest_a_staying_file_uses_is_kept(path, text):
+    """Fable review 12-21 F3: the conftest goes through the same import and name checks as every other candidate."""
+    d = split_decide(OLD_ROOT_TESTS, extra={path: text})
+    assert ROOT_CONFTEST not in d["deleted"]
+
+
+def test_a_root_conftest_that_stays_keeps_what_it_imports():
+    """Decided inside the fixpoint: a conftest kept because a file stays beside it keeps its own imports too."""
+    old = dict(OLD_ROOT_TESTS, **{"apps/old/helpers.py": "VALUE = 1\n"})
+    old[ROOT_CONFTEST] = "from apps.old.helpers import VALUE\n"
+    d = split_decide(old, extra={"tests/test_mine.py": "def test_mine():\n    assert True\n"})
+    assert d["kept"][ROOT_CONFTEST] == AP.KEPT_CONFTEST and d["kept"]["apps/old/helpers.py"] == AP.KEPT_IMPORTED
+
+
+@pytest.mark.parametrize("status,kwargs", [
+    (AP.STATUS_SKIPPED_TREE_INCOMPLETE, {"tree_complete": False}),
+], ids=["incomplete-read"])
+def test_a_skipped_run_removes_nothing_with_a_split_too(status, kwargs):
+    d = AP.find_orphans(rec(OLD_ROOT_TESTS), dict(OLD_ROOT_TESTS), SPLIT_TREE, split_services=True, **kwargs)
+    assert d["status"] == status and d["deleted"] == []
+
+
+@pytest.mark.parametrize("text", [
+    "from conftest import TEST_PROJECT_ID\n",                 # live ex01-p9d rebuild 12-21: the service's own conftest
+    "import conftest\n",
+    '"""Fixtures live in conftest.py."""\n',
+    'PATH = "apps/shop/tests/conftest.py"\n',
+    'PATH = "/workspace/apps/shop/tests/conftest.py"\n',
+], ids=["from-conftest", "import-conftest", "docstring", "service-path", "abs-service-path"])
+def test_a_services_own_conftest_never_keeps_the_root_conftest(text):
+    """Fable re-review 12-21 F1: a bare `conftest` in apps/<svc>/tests/ is that directory's conftest, never the root one."""
+    tree = dict(SPLIT_TREE, **{"apps/shop/tests/test_api.py": text})
+    d = split_decide(OLD_ROOT_TESTS, tree=tree)
+    assert d["deleted"] == sorted(OLD_ROOT_TESTS) and d["kept"] == {}
+
+
+@pytest.mark.parametrize("text", [
+    "import tests.conftest\n", "from tests import conftest\n", "from tests.conftest import client\n",
+    'p = "tests/conftest.py"\n', 'p = "./tests/conftest.py"\n', 'PLUGIN = "tests.conftest"\n',
+], ids=["import", "from-package", "from-module", "path", "dot-path", "dotted-string"])
+def test_the_root_conftests_own_names_keep_it(text):
+    d = split_decide(OLD_ROOT_TESTS, extra={"scripts/x.py": text})
+    assert ROOT_CONFTEST not in d["deleted"]
+
+
+def test_a_deleted_root_conftest_releases_what_only_it_imported():
+    """Fable re-review 12-21 F3: a platform file only the deleted conftest used goes with it (the ordinary orphan rule)."""
+    old = dict(OLD_ROOT_TESTS, **{"apps/old/factories.py": "def make():\n    return 1\n"})
+    old[ROOT_CONFTEST] = "from apps.old.factories import make\n"
+    d = split_decide(old)
+    assert set(d["deleted"]) == set(old)
+
+
+@pytest.mark.parametrize("bad,status", [
+    ("def broken(:\n", AP.STATUS_SKIPPED_UNPARSEABLE),
+    ("import importlib\nimportlib.import_module(name)\n", AP.STATUS_SKIPPED_DYNAMIC_IMPORT),
+], ids=["unparseable", "dynamic"])
+def test_a_staying_unparseable_or_dynamic_file_still_removes_nothing_with_a_split(bad, status):
+    d = split_decide(OLD_ROOT_TESTS, extra={"apps/shop/tests/odd.py": bad})
+    assert d["status"] == status and d["deleted"] == []
+
+
+# Live 2026-12-22 (ex01-p9d rebuild 2): each service's tests/ is a package (`tests/__init__.py`) and its tests say
+# `from tests.conftest import TEST_TOPIC_ID`, meaning the service's own conftest (QA runs pytest from the service dir).
+PACKAGE_TREE = dict(SPLIT_TREE, **{"apps/shop/tests/__init__.py": "",
+                                   "apps/shop/tests/test_main.py": "from tests.conftest import TOPIC\n",
+                                   "apps/shop-worker/tests/__init__.py": "",
+                                   "apps/shop-worker/tests/conftest.py": "FAKE = 1\n",
+                                   "apps/shop-worker/tests/test_worker.py": "from tests.conftest import FAKE\n"})
+
+
+def test_a_services_own_tests_package_import_never_keeps_the_root_conftest():
+    d = split_decide(OLD_ROOT_TESTS, tree=PACKAGE_TREE)
+    assert d["status"] == AP.STATUS_CHECKED and d["deleted"] == sorted(OLD_ROOT_TESTS) and d["kept"] == {}
+
+
+@pytest.mark.parametrize("drop,service_dirs", [
+    ("apps/shop/tests/__init__.py", SPLIT_DIRS),        # not a package: `tests` may still reach the root folder
+    ("apps/shop/tests/conftest.py", SPLIT_DIRS),        # the service has no conftest of its own to answer it
+    (None, ("apps/shop-worker",)),                      # apps/shop is not one of the typed services
+], ids=["no-package-init", "no-service-conftest", "untyped-service"])
+def test_a_tests_conftest_import_the_service_cannot_answer_keeps_the_root_conftest(drop, service_dirs):
+    tree = {p: t for p, t in PACKAGE_TREE.items() if p != drop}
+    d = split_decide(OLD_ROOT_TESTS, tree=tree, service_dirs=service_dirs)
+    assert d["kept"][ROOT_CONFTEST] == AP.KEPT_IMPORTED and ROOT_CONFTEST not in d["deleted"]
+
+
+def test_a_root_level_tests_conftest_import_still_keeps_the_root_conftest_beside_service_packages():
+    d = split_decide(OLD_ROOT_TESTS, tree=PACKAGE_TREE, extra={"scripts/smoke.py": "from tests.conftest import client\n"})
+    assert d["kept"][ROOT_CONFTEST] == AP.KEPT_IMPORTED
+
+
+def test_without_a_split_service_dirs_change_nothing():
+    """Do No Harm: the root conftest is a candidate only with split_services; service_dirs alone decide nothing."""
+    d = AP.find_orphans(rec(OLD_ROOT_TESTS), dict(OLD_ROOT_TESTS), PACKAGE_TREE, tree_complete=True,
+                        service_dirs=SPLIT_DIRS)
+    assert d["deleted"] == ["tests/test_main.py"] and d["kept"] == {ROOT_CONFTEST: AP.KEPT_CONFTEST}
+
+
+@pytest.mark.parametrize("names,deleted", [
+    (("shop", "shop-worker"), sorted(OLD_ROOT_TESTS)),
+    (("shop",), ["tests/test_main.py"]),
+], ids=["two-services", "one-service"])
+def test_handler_passes_the_typed_service_directories(names, deleted):
+    from test_qa_feedback import _agent as make_agent, _runtime as make_runtime
+    store = AP.MemoryAppProvenanceStore()
+    store.save("shop", rec(OLD_ROOT_TESTS))
+    agent = make_agent(dataclasses.replace(make_runtime(None), app_provenance_store=store))
+    agent._load_app_provenance("shop", "t-pkg", True, True)
+    agent._record_stack("t-pkg", app_full_build=True)
+    inputs = SimpleNamespace(trace_id="t-pkg", product_id="shop", existing_files=dict(OLD_ROOT_TESTS),
+                             compute_intent=SimpleNamespace(service_names=names))
+    agent._decide_app_orphans(inputs, dict(PACKAGE_TREE))
+    assert agent.stack_run("t-pkg")["app_orphan_deletions"] == deleted
+
+
+def test_known_limit_a_platform_root_tests_init_is_kept_by_a_service_package_import_and_keeps_the_conftest():
+    """Fable review 12-22 M1 (known limit, safe direction): the service's `tests` import still keeps a platform-written
+    root tests/__init__.py (module name `tests`), which keeps the conftest beside it; QA keeps refusing in that case."""
+    old = dict(OLD_ROOT_TESTS, **{"tests/__init__.py": ""})
+    d = split_decide(old, tree=PACKAGE_TREE)
+    assert d["kept"]["tests/__init__.py"] == AP.KEPT_IMPORTED and d["kept"][ROOT_CONFTEST] == AP.KEPT_CONFTEST
+
+
+@pytest.mark.parametrize("left", [
+    {"tests/__init__.py": "# mine\n"},                                 # a person's root package marker stays
+    {"tests/test_mine.py": "def test_mine():\n    assert True\n"},
+], ids=["persons-init", "persons-test"])
+def test_anything_staying_in_root_tests_keeps_the_conftest_beside_service_packages(left):
+    """The safety argument: with a root tests/ package left, `tests` could resolve there, so the conftest stays."""
+    d = split_decide(OLD_ROOT_TESTS, tree=PACKAGE_TREE, extra=left)
+    assert d["kept"][ROOT_CONFTEST] == AP.KEPT_CONFTEST and ROOT_CONFTEST not in d["deleted"]
+
+
+@pytest.mark.parametrize("path,kept", [
+    ("apps/shop/tests/plugins.py", False),            # inside a service package: the service's own tests.*
+    ("scripts/plugins.py", True),                     # at the root: could be the root conftest
+], ids=["service", "root"])
+def test_a_constant_prefix_import_of_tests_follows_the_same_rule(path, kept):
+    # a prefix narrow enough to miss the old root tests/test_main.py (a `tests.` prefix keeps that file too, and
+    # with it the conftest beside it: the same class as the known limit above)
+    text = 'import importlib\nMOD = importlib.import_module("tests.conf" + NAME)\n'
+    d = split_decide(OLD_ROOT_TESTS, tree=dict(PACKAGE_TREE, **{path: text}))
+    assert (ROOT_CONFTEST not in d["deleted"]) is kept, d
+
+
+def test_a_tests_conftest_string_inside_a_service_package_still_keeps_the_root_conftest():
+    """Fable review 12-22 L4: only imports are the service's own; a whole-token string stays conservative."""
+    tree = dict(PACKAGE_TREE, **{"apps/shop/tests/plugins.py": 'pytest_plugins = ["tests.conftest"]\n'})
+    d = split_decide(OLD_ROOT_TESTS, tree=tree)
+    assert d["kept"][ROOT_CONFTEST] == AP.KEPT_NAMED_IN_STRING
+
+
+def test_a_relative_conftest_import_in_a_service_package_never_keeps_the_root_conftest():
+    tree = dict(PACKAGE_TREE, **{"apps/shop/tests/test_rel.py": "from .conftest import TOPIC\n"})
+    d = split_decide(OLD_ROOT_TESTS, tree=tree)
+    assert d["deleted"] == sorted(OLD_ROOT_TESTS)
+
+
+def test_a_sibling_service_with_a_shared_name_prefix_is_not_typed_by_its_neighbour():
+    """`apps/shop` typed alone never covers apps/shop-worker/ (component-exact prefix)."""
+    d = split_decide(OLD_ROOT_TESTS, tree=PACKAGE_TREE, service_dirs=("apps/shop",))
+    assert d["kept"][ROOT_CONFTEST] == AP.KEPT_IMPORTED
+
+
+def test_a_non_test_file_inside_a_service_resolves_tests_conftest_to_the_service_too():
+    tree = dict(PACKAGE_TREE, **{"apps/shop/main.py": "from tests.conftest import TOPIC\n"})
+    d = split_decide(OLD_ROOT_TESTS, tree=tree)
+    assert d["deleted"] == sorted(OLD_ROOT_TESTS)
+
+
+def test_known_limit_a_service_tests_init_that_is_itself_a_candidate_keeps_the_root_conftest():
+    """Fable review 12-22 L3 (false keep, safe): decided in round 1 before the service's own __init__.py is known to stay."""
+    old = dict(OLD_ROOT_TESTS, **{"apps/shop/tests/__init__.py": ""})
+    tree = {p: t for p, t in PACKAGE_TREE.items() if p != "apps/shop/tests/__init__.py"}
+    d = split_decide(old, tree=tree)
+    assert "apps/shop/tests/__init__.py" in d["kept"] and d["kept"][ROOT_CONFTEST] == AP.KEPT_IMPORTED

@@ -11,6 +11,7 @@ findings (the repair loop sends them back to the AI):
 | V2l | POLICY.IDP_SECRET_READER_FORBIDDEN    | shared sign-in client mode only: an IAM `role` that can read the sign-in secret (exact role table) or a custom role listing `firebaseauth.configs.get` |
 | V2l | POLICY.PUBLIC_PRINCIPAL_IN_MODULE_CALL | FD-4CX-b (owner 10-29): a PRIVATE_IAP / PRIVATE_IAM workload whose AI-written `module` call (golden, registered or workload-local module) passes an exact `allUsers` / `allAuthenticatedUsers` literal in an argument (a string, or a string or key inside a literal list / object) |
 | V2l | POLICY.UNCHECKABLE_FILE               | FD-4CX-b RT F2, PRIVATE_* only: an LLM-owned root variable file OpenTofu loads by itself (`terraform.tfvars.json`, `*.auto.tfvars`, `*.auto.tfvars.json`) that does not parse |
+| V2l | POLICY.PUSH_RECEIVER_NOT_PLATFORM     | PUSH-RECEIVER-INTERNAL (owner 2026-12-17), any workload: a `module` call sets `push_receiver` and is not one the platform rendered as a push receiver this run (`access_policy_validator.push_receiver_calls`). Judged in every file but the vendored golden modules; the repair loop's routing by ownership sends an AI file's finding to its author and stops for the operator on a person's file |
 
 FD-4CX-b on the typed-intent path (generate mode): the AI writes no HCL there, and its module instances
 (`infra/workload/iac_intent.json` `modules[]`, golden catalog modules only) are rendered by the platform into
@@ -36,7 +37,7 @@ Not wired here (no owner row): `POLICY.PUBLIC_PRINCIPAL_FORBIDDEN` (V2a's `POLIC
 today), `POLICY.ACCESS_POLICY_MISMATCH` (platform tfvars, not AI output) and `POLICY.UNCHECKABLE_FILE` for `.tf`
 files (V1a-llm reports an unparseable LLM `.tf` file).
 
-Provenance, never text: only files whose ownership is LLM-owned are passed (platform-vendored golden modules such as
+Provenance, never text (except the push receiver check, above): only files whose ownership is LLM-owned are passed (platform-vendored golden modules such as
 `workload_auth` itself, platform-rendered files and the human architect's files are never judged), and a finding on a
 block the platform synthesized inside an LLM file (`ctx.extras["platform_addresses"]`) is dropped, as in V2a/V2j.
 Decisions are the lane 19 validator's exact parsed checks (python-hcl2 / json; no regex). Inputs are never mutated.
@@ -48,20 +49,23 @@ facts (direct callers) only the mode-independent resource-type check runs.
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 import json
 import posixpath
 
 try:
     from shared import iac_intent as II
+    from shared.artifact_ownership import Ownership
     from shared.diagnostics import Diagnostic, ErrorClass
 except ImportError:  # pragma: no cover
     from ...shared import iac_intent as II  # type: ignore
+    from ...shared.artifact_ownership import Ownership  # type: ignore
     from ...shared.diagnostics import Diagnostic, ErrorClass  # type: ignore
 
 from .. import access_policy_validator as apv
 from ..assembly import index_blocks
+from ..compute_intent import SERVICES_TF
 from ..iac_intent_contract import INTENT_PATH, RENDER_PATH
 from . import policy_tables as T
 from .base import ValidationContext, ValidatorUnavailable
@@ -75,6 +79,8 @@ _HINTS = {
     "POLICY.IDP_SECRET_READER_FORBIDDEN": T.HINT_IDP_SECRET_READER,
     apv.MODULE_PUBLIC_PRINCIPAL_CODE: T.HINT_PUBLIC_PRINCIPAL_IN_MODULE_CALL,
 }
+HINT_PUSH_RECEIVER = ("Remove the push_receiver argument from this module call. The platform renders the workload's push "
+                      "receivers itself, from the push edges of the plan's service topology.")
 _IAC_SUFFIXES = (".tf", ".tf.json")
 _ROOT_DIR = apv.ROOT_DIR
 _ROOT_TFVARS_JSON = _ROOT_DIR + "/terraform.tfvars.json"
@@ -119,12 +125,40 @@ def access_facts(resolved: Any) -> _AccessFacts:
 class AccessIdpValidator:
     id, tool = "V2l", "policy"
 
-    def __init__(self, access: Any = None):
+    def __init__(self, access: Any = None, push_receivers: Iterable[str] = ()):
+        """`push_receivers`: the module labels the assembly rendered as push receivers; a list is read at validate time,
+        so the caller can refresh it per assembly (the planned_services precedent)."""
         self.facts = access_facts(access)
+        self.push_receivers = push_receivers
 
     def validate(self, ctx: ValidationContext) -> List[Diagnostic]:
         out = self._validate_llm_iac(ctx)
         out += self._validate_intent_render(ctx)
+        out += self._validate_push_receiver_calls(ctx)
+        return out
+
+    def _validate_push_receiver_calls(self, ctx: ValidationContext) -> List[Diagnostic]:
+        """PUSH-RECEIVER-INTERNAL: a `push_receiver` argument the platform did not render.
+        A repair or a rebuild finds the earlier run's services.tf in the repository, so its path reads USER_OWNED; the
+        platform writes that whole file again on every run with a service topology, so it is never a person's file here.
+        Only the labels rendered this run are exempt in it."""
+        owners = {p: ctx.ownership(p) for p in ctx.files if p.endswith(_IAC_SUFFIXES)}
+        files = {p: ctx.files[p] for p, own in owners.items()
+                 if own is not Ownership.PLATFORM_VENDORED and isinstance(ctx.files[p], str)}
+        try:
+            found = apv.push_receiver_calls(files, tuple(self.push_receivers),
+                                            [p for p, own in owners.items()
+                                             if own is Ownership.USER_OWNED and p != SERVICES_TF])
+        except apv.HclUnavailable as e:
+            raise ValidatorUnavailable(str(e)) from e
+        lines: Dict[str, Dict[str, Tuple[int, int]]] = {}
+        out: List[Diagnostic] = []
+        for f in found:
+            path, address = f["file"], f["block_address"]
+            start, end = self._block_lines(lines, path, files[path]).get(address, (None, None))
+            out.append(_d(tool="policy", code=f["code"], file=path, line=start, end_line=end, block_address=address,
+                          attribute_path=f["attribute_path"], iteration=ctx.iteration, message=f["message"],
+                          hint=HINT_PUSH_RECEIVER))
         return out
 
     def _validate_llm_iac(self, ctx: ValidationContext) -> List[Diagnostic]:

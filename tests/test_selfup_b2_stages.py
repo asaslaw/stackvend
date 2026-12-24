@@ -41,6 +41,7 @@ def _load(name, rel):
 
 
 stage = _load("selfup_b2_stage", "scripts/upgrade/stage.py")
+stage.LIVE_READ_RETRY_WAIT_S = 0   # units only; the end-to-end runs use the script's own value
 rm = _load("selfup_b2_stages_rm", "shared/release_manifest.py")
 rr = _load("selfup_b2_release_record", "scripts/common/release_record.py")
 
@@ -65,6 +66,13 @@ with open(os.environ["STUB_LOG"], "a") as fh:
 if a[:3] in (["run", "services", "update"], ["run", "jobs", "update"]):
     name = a[3]
     if name in os.environ.get("STUB_FAIL_UPDATE", "").split(","):
+        path = os.environ.get("STUB_FAIL_GET_AFTER_REFUSAL")   # from now on this read answers HTTP 500
+        if path:
+            with open(os.environ["STUB_API_STATE"] + ".lock", "a") as lk:
+                fcntl.flock(lk, fcntl.LOCK_EX)
+                st = json.load(open(os.environ["STUB_API_STATE"]))
+                st.setdefault("fail_get", []).append(path)
+                json.dump(st, open(os.environ["STUB_API_STATE"], "w"))
         sys.exit(1)
     image = a[a.index("--image") + 1]
     with open(os.environ["STUB_API_STATE"] + ".lock", "a") as lk:
@@ -763,6 +771,12 @@ def test_rollback_restores_previous_revisions_and_reports_unavailable_components
     assert after["jobs"][TAG_JOB]["image"] == before["jobs"][TAG_JOB]["image"]  # untouched, never guessed
     ups = _updates(env)
     assert ups[-1].startswith("gcloud run services update product-control-center-ui ") and len(ups) == 24   # C10: + 3 jobs; + stage-runner
+    names = sorted(n for n, _, _ in rm.COMPONENTS if n not in (TAG_JOB, "product-control-center-ui"))
+    assert [u.split()[4] for u in ups] == names + ["product-control-center-ui"]
+    for job, service in stage.PAIRS:   # both members went back, to one image
+        old = f"{AR}/{service}@sha256:{_h('old-' + service)}"
+        assert after["jobs"][job]["image"] == old == _service_image(after, service)
+        assert rb_prog["check"][job]["ok"] is True and rb_prog["check"][service]["ok"] is True
     assert env.calls("pack ") == []   # no rebuild
 
 
@@ -785,6 +799,192 @@ def test_rollback_of_a_tag_deployed_job_resolves_its_digest_before_the_deploy(en
     assert env.read_state()["jobs"][TAG_JOB]["image"] == digest
 
 
+def _start_rollback(env, edit=None, **run_env):
+    """A ROLLBACK of RID; `edit(state)` changes the fake platform first. -> (exit code, output, progress, updates)"""
+    open(env.log, "w").close()
+    for f in os.listdir(env.work):   # every request runs in a work directory of its own
+        if f != "src":
+            p = os.path.join(env.work, f)
+            shutil.rmtree(p) if os.path.isdir(p) else os.unlink(p)
+    st = env.read_state()
+    st["firestore"][f"platform_upgrades_progress/{RID2}"] = {"fields": {"status": {"stringValue": "RUNNING"}}}
+    if edit:
+        edit(st)
+    env.write_state(st)
+    rc, out = env.run(kind="ROLLBACK", request_id=RID2, rollback_of=RID, **run_env)
+    return rc, out, env.progress(RID2), _updates(env)
+
+
+def _previous_fields(st):
+    return st["firestore"][f"platform_upgrades_progress/{RID}"]["fields"]["previous"]["mapValue"]["fields"]
+
+
+def _service_image(st, service):
+    return st["revisions"][st["services"][service]["revision"]]["image"]
+
+
+def _job_path(job):
+    return f"/apis/run.googleapis.com/v1/namespaces/{PROJ}/jobs/{job}"
+
+
+PAIR_NAMES = {n for pair in stage.PAIRS for n in pair}
+
+
+def _first_update_state(env):
+    """Before the first button update: both pairs run images of the installer's repository, not the platform's."""
+    st = env.read_state()
+    for job, service in stage.PAIRS:
+        image = f"{REGION}-docker.pkg.dev/{PROJ}/cloud-run-source-deploy/{service}@sha256:{_h('installer-' + service)}"
+        st["revisions"][f"{service}-r0"]["image"] = st["jobs"][job]["image"] = image
+    env.write_state(st)
+
+
+def test_rollback_of_the_first_update_never_splits_a_pair(env):
+    _first_update_state(env)
+    rc, out = env.run()
+    assert rc == 0, out
+    rc, out, p, ups = _start_rollback(env)
+    assert rc != 0 and p["status"] == "PARTIAL", out
+    assert not PAIR_NAMES & _updated_names(ups) and "mcp-gcloud-server" in _updated_names(ups)
+    lines = _unavailable_lines(out)
+    assert set(lines) == PAIR_NAMES | {TAG_JOB}
+    for job, service in stage.PAIRS:
+        assert "scripts/upgrade.sh <previous tag>" in lines[service]
+        assert job not in p["check"] and service not in p["check"]
+    st = env.read_state()
+    for job, service in stage.PAIRS:
+        assert st["jobs"][job]["image"] == _service_image(st, service)
+
+
+def test_rollback_repairs_a_pair_that_the_update_itself_split(env):
+    _first_update_state(env)
+    rc, out = env.run(STUB_FAIL_UPDATE=",".join(job for job, _ in stage.PAIRS))
+    assert rc != 0
+    p = env.progress()
+    assert p["status"] == "PARTIAL", out
+    for job, service in stage.PAIRS:   # the update's own check names the split
+        assert p["check"][job]["ok"] is False
+        assert p["check"][job]["reason"] == f"{job} does not run the {service} image"
+    rc, out, p, ups = _start_rollback(env)
+    assert p["status"] == "PARTIAL", out
+    names = _updated_names(ups)
+    st = env.read_state()
+    for job, service in stage.PAIRS:
+        assert service in names and job not in names
+        assert p["check"][service]["ok"] is True and job not in p["check"]
+        assert st["jobs"][job]["image"].endswith("@sha256:" + _h("installer-" + service))
+        assert st["jobs"][job]["image"] == _service_image(st, service)
+
+
+def test_rollback_live_pair_read_refused_changes_nothing(env):
+    _first_update_state(env)
+    assert env.run()[0] == 0
+    before = env.read_state()
+    rc, out, p, ups = _start_rollback(env, lambda st: st.update(fail_get=[_job_path("tf-applier")]))
+    assert rc != 0 and p["status"] == "FAILED_ROLLING_BACK" and ups == [], out
+    assert "FAILED API_FAILED tf-applier" in out
+    after = env.read_state()
+    assert after["services"] == before["services"] and after["jobs"] == before["jobs"]
+
+
+@pytest.mark.parametrize("job,service", stage.PAIRS)
+def test_rollback_refused_job_update_is_reported_as_a_split_pair(env, job, service):
+    assert env.run()[0] == 0
+    rc, out, p, ups = _start_rollback(env, STUB_FAIL_UPDATE=job)
+    assert rc != 0 and p["status"] == "PARTIAL", out
+    assert service in p["rolled_back"] and job not in p["rolled_back"]
+    assert p["check"][job]["ok"] is False and p["check"][job]["reason"] == f"{job} does not run the {service} image"
+    assert set(p["rolled_back"]) <= set(p["check"])
+
+
+@pytest.mark.parametrize("job,service", stage.PAIRS)
+def test_rollback_job_follows_its_refused_service(env, job, service):
+    assert env.run()[0] == 0
+    rc, out, p, ups = _start_rollback(env, STUB_FAIL_UPDATE=service)
+    assert rc != 0 and p["status"] == "PARTIAL", out
+    assert service in _updated_names(ups) and job not in _updated_names(ups)
+    assert (f"FAILED DEPLOY_FAILED {job}: not rolled back because the rollback of {service} was refused "
+            "(they run one image)") in out
+    assert not {job, service} & set(p["rolled_back"]) and job not in p["check"]
+    st = env.read_state()
+    assert st["jobs"][job]["image"] == _service_image(st, service)
+
+
+def test_refused_pair_read_in_the_check_is_never_a_pass(env):
+    assert env.run()[0] == 0
+
+    def edit(st):
+        for n in ("tf-applier", "mcp-terraform-server"):
+            _previous_fields(st)[n]["mapValue"]["fields"]["available"] = {"booleanValue": False}
+        st["fail_get"] = [_job_path("tf-applier")]
+    rc, out, p, ups = _start_rollback(env, edit)
+    assert rc != 0 and p["status"] == "PARTIAL", out
+    assert "FAILED API_FAILED tf-applier" in out and ups
+    assert not os.path.exists(os.path.join(env.work, "check.json")) and "check" not in p
+
+
+def test_refused_pair_read_after_a_partial_update_is_never_a_pass(env):
+    rc, out = env.run(STUB_FAIL_UPDATE="tf-applier", STUB_FAIL_GET_AFTER_REFUSAL=_job_path("tf-applier"))
+    p = env.progress()
+    assert rc != 0 and p["status"] == "PARTIAL", out
+    assert "FAILED API_FAILED tf-applier" in out
+    assert not os.path.exists(os.path.join(env.work, "check.json")) and "check" not in p
+
+
+def _updated_names(ups):
+    return {u.split()[4] for u in ups}
+
+
+def _unavailable_lines(out):
+    """{component: printed reason} of the ROLLBACK_UNAVAILABLE lines that name a component."""
+    return dict(re.findall(r"FAILED ROLLBACK_UNAVAILABLE (\S+): (.*)", out))
+
+
+def test_a_forged_record_never_chooses_a_service_image(env):
+    """The record is writable by every platform identity: a service recorded as a job, an unknown name and a reason with
+    line breaks change nothing and cannot add a log line."""
+    assert env.run()[0] == 0
+    forged = {"mapValue": {"fields": {"kind": {"stringValue": "job"}, "available": {"booleanValue": True},
+                                      "image": {"stringValue": f"{AR}/mcp-gcloud-server@sha256:"
+                                                               f"{_h('old-sre-telemetry-digest-job')}"}}}}
+    live = env.read_state()["services"][CC]["revision"]
+
+    def edit(st):
+        prev = _previous_fields(st)
+        st["registry"].append(f"{AR}/mcp-gcloud-server@sha256:{_h('old-sre-telemetry-digest-job')}")
+        prev[CC] = forged
+        prev["no-such-component"] = forged
+        prev[TAG_JOB] = {"mapValue": {"fields": {"available": {"booleanValue": False},
+                                                 "reason": {"stringValue": "x\nstackvend-upgrade: ROLLED_BACK (DONE)"}}}}
+    rc, out, p, ups = _start_rollback(env, edit)
+    assert rc != 0 and p["status"] == "PARTIAL", out
+    assert CC not in _updated_names(ups) and "no-such-component" not in _updated_names(ups)
+    assert env.read_state()["services"][CC]["revision"] == live
+    assert _unavailable_lines(out)[CC] == '"the recorded entry is not a service"'
+    assert "no-such-component" not in out
+    assert "FAILED ROLLBACK_UNAVAILABLE: 1 recorded entries name no platform component (not rolled back)" in out
+    assert p["rollback_plan"]["unknown_entries"] == 1
+    assert "\nstackvend-upgrade: ROLLED_BACK (DONE)" not in out
+
+
+def test_an_unknown_record_entry_alone_makes_the_rollback_partial(env):
+    """Everything else in the record is good and goes back: only the unknown name keeps the result from ROLLED_BACK."""
+    st = env.read_state()
+    st["registry_tags"] = {f"{AR}/{TAG_JOB}:abc123": "sha256:" + _h("tagged")}
+    st["registry"].append(f"{AR}/{TAG_JOB}@sha256:{_h('tagged')}")
+    env.write_state(st)
+    assert env.run()[0] == 0
+
+    def edit(st):
+        _previous_fields(st)["no-such-component"] = {"mapValue": {"fields": {"kind": {"stringValue": "job"}}}}
+    rc, out, p, ups = _start_rollback(env, edit)
+    assert rc != 0 and p["status"] == "PARTIAL", out
+    assert _updated_names(ups) == {n for n, _, _ in rm.COMPONENTS}
+    assert [ln for ln in out.splitlines() if "FAILED" in ln] == [
+        "stackvend-upgrade: FAILED ROLLBACK_UNAVAILABLE: 1 recorded entries name no platform component (not rolled back)"]
+    assert p["rollback_plan"]["unavailable"] == {} and all(r["ok"] for r in p["check"].values())
+
+
 # ================================================================================================ stage.py units
 class Api:
     def __init__(self, routes):
@@ -801,9 +1001,11 @@ class Api:
 def test_rollback_plan_never_trusts_the_recorded_snapshot():
     d = f"{AR}/a@sha256:" + "1" * 64
     other = f"{AR}/b@sha256:" + "2" * 64
-    api = Api({("GET", "/revisions/a-r0"): (200, {"metadata": {"labels": {"serving.knative.dev/service": "a"}},
+    api = Api({("GET", "/revisions/a-r0"): (200, {"metadata": {"name": "a-r0",
+                                                               "labels": {"serving.knative.dev/service": "a"}},
                                                   "status": {"imageDigest": d}}),
-               ("GET", "/revisions/b-r9"): (200, {"metadata": {"labels": {"serving.knative.dev/service": "b"}},
+               ("GET", "/revisions/b-r9"): (200, {"metadata": {"name": "b-r9",
+                                                               "labels": {"serving.knative.dev/service": "b"}},
                                                   "status": {"imageDigest": other}}),
                ("HEAD", "/manifests/sha256:" + "3" * 64): (200, None, {"docker-content-digest": "sha256:" + "3" * 64})})
     plan = stage.rollback_plan(api, PROJ, REGION, {
@@ -817,11 +1019,288 @@ def test_rollback_plan_never_trusts_the_recorded_snapshot():
         "j6": {"kind": "job", "image": f"{REGION}-docker.pkg.dev/{PROJ}/cloud-run-source-deploy/j6@sha256:" + "3" * 64,
                "available": True},
         "j5": {"kind": "job", "available": False, "reason": "deployed by tag"},
-    })
+    }, [("a", "service"), ("c", "service")] + [(f"j{i}", "job") for i in range(1, 7)])
     assert plan["targets"] == {"a": {"kind": "service", "image": d, "revision": "a-r0"},
                                "j1": {"kind": "job", "image": f"{AR}/j1@sha256:" + "3" * 64}}
     assert sorted(plan["unavailable"]) == ["c", "j2", "j3", "j4", "j5", "j6"]
     assert "castor-docker-repo" in plan["unavailable"]["j6"]
+    assert plan["unknown_entries"] == 0
+
+
+CC = "product-control-center-ui"
+COMPONENTS = [(n, k) for n, k, _ in rm.COMPONENTS]
+
+
+def _rev_route(name, service, image, answered_name=None):
+    return {("GET", f"/revisions/{name}"): (200, {"metadata": {"name": answered_name or name,
+                                                               "labels": {"serving.knative.dev/service": service}},
+                                                  "status": {"imageDigest": image}})}
+
+
+def _ar_route(image):
+    digest = image.rpartition("@")[2]
+    return {("HEAD", f"/manifests/{digest}"): (200, None, {"docker-content-digest": digest})}
+
+
+def test_rollback_plan_checks_a_service_as_a_service_whatever_the_record_says():
+    """A record that calls a service a job must not skip the Cloud Run revision check."""
+    img = f"{AR}/other@sha256:" + "3" * 64
+    api = Api(_ar_route(img))
+    plan = stage.rollback_plan(api, PROJ, REGION, {
+        CC: {"kind": "job", "image": img, "available": True},
+        "mcp-gcloud-server": {"kind": "SERVICE", "revision": "mcp-gcloud-server-r0", "available": True},
+        "sre-telemetry-digest-job": {"kind": "service", "revision": "x-r0", "available": True},
+        "qa-sandbox-test-runner": {"image": img, "available": True}}, COMPONENTS)
+    assert plan["targets"] == {}
+    assert plan["unavailable"] == {CC: "the recorded entry is not a service",
+                                   "mcp-gcloud-server": "the recorded entry is not a service",
+                                   "sre-telemetry-digest-job": "the recorded entry is not a job",
+                                   "qa-sandbox-test-runner": "the recorded entry is not a job"}
+    assert api.calls == []
+
+
+def test_rollback_plan_counts_unknown_names_and_never_plans_them():
+    img = f"{AR}/x@sha256:" + "3" * 64
+    api = Api(_ar_route(img))
+    plan = stage.rollback_plan(api, PROJ, REGION, {"no-such-component": {"kind": "job", "image": img, "available": True}},
+                               COMPONENTS)
+    assert plan == {"targets": {}, "unavailable": {}, "unknown_entries": 1}
+    assert api.calls == []
+
+
+@pytest.mark.parametrize("entry", ["x", ["x"], None, 7, {"available": False}, {"available": False, "reason": {"a": 1}}])
+def test_rollback_plan_malformed_entry_is_unavailable(entry):
+    plan = stage.rollback_plan(Api({}), PROJ, REGION, {"sre-telemetry-digest-job": entry}, COMPONENTS)
+    assert plan == {"targets": {}, "unknown_entries": 0,
+                    "unavailable": {"sre-telemetry-digest-job": "no rollback target was recorded"}}
+
+
+def test_rollback_plan_takes_only_the_revision_that_was_asked_for():
+    img = f"{AR}/g@sha256:" + "1" * 64
+    prev = {"mcp-gcloud-server": {"kind": "service", "revision": "mcp-gcloud-server-r0", "available": True}}
+    other = Api(_rev_route("mcp-gcloud-server-r0", "mcp-gcloud-server", img, answered_name="mcp-gcloud-server-r7"))
+    plan = stage.rollback_plan(other, PROJ, REGION, prev, COMPONENTS)
+    assert plan["targets"] == {} and list(plan["unavailable"]) == ["mcp-gcloud-server"]
+    same = Api(_rev_route("mcp-gcloud-server-r0", "mcp-gcloud-server", img))   # negative: an honest record
+    assert stage.rollback_plan(same, PROJ, REGION, prev, COMPONENTS) == {
+        "targets": {"mcp-gcloud-server": {"kind": "service", "image": img, "revision": "mcp-gcloud-server-r0"}},
+        "unavailable": {}, "unknown_entries": 0}
+
+
+OLD, NEW = f"{AR}/img@sha256:" + "1" * 64, f"{AR}/img@sha256:" + "2" * 64
+ONE_IMAGE = ", and the two run one image; " + stage.HELD_HINT
+NOT_IN_REPO = "the recorded image is not a digest in castor-docker-repo of this project"
+
+
+def _live_job(job, image):
+    return {("GET", f"/jobs/{job}"): (200, {"metadata": {"name": job}, "spec": {"template": {"spec": {"template": {
+        "spec": {"containers": [{"image": image}]}}}}}})}
+
+
+def _live_service(service, image):
+    rev = f"{service}-live"
+    return {("GET", f"/services/{service}"): (200, {"metadata": {"name": service}, "status": {
+                "latestReadyRevisionName": rev, "latestCreatedRevisionName": rev,
+                "conditions": [{"type": "Ready", "status": "True"}]}}),
+            **_rev_route(rev, service, image)}
+
+
+def _prev_service(service):
+    return {"kind": "service", "revision": f"{service}-r0", "available": True}
+
+
+def _prev_job(image):
+    return {"kind": "job", "image": image, "available": True}
+
+
+def _plan(routes, previous):
+    api = Api(routes)
+    return stage.rollback_plan(api, PROJ, REGION, previous, COMPONENTS), [u.rsplit("/", 1)[1] for _, u in api.calls]
+
+
+@pytest.mark.parametrize("job,service", stage.PAIRS)
+def test_pair_without_a_job_target_is_held(job, service):
+    csd = f"{REGION}-docker.pkg.dev/{PROJ}/cloud-run-source-deploy/x@sha256:" + "1" * 64
+    plan, _ = _plan({**_rev_route(f"{service}-r0", service, OLD), **_live_job(job, NEW)},
+                    {service: _prev_service(service), job: _prev_job(csd)})
+    assert plan["targets"] == {}
+    assert plan["unavailable"] == {
+        job: NOT_IN_REPO,
+        service: f"not rolled back: {job} has no valid rollback target and runs another image{ONE_IMAGE}"}
+
+
+@pytest.mark.parametrize("job,service", stage.PAIRS)
+def test_pair_without_a_service_target_is_held(job, service):
+    plan, _ = _plan({**_ar_route(OLD), **_live_service(service, NEW)},   # the recorded revision is gone
+                    {service: _prev_service(service), job: _prev_job(OLD)})
+    assert plan["targets"] == {} and set(plan["unavailable"]) == {job, service}
+    assert plan["unavailable"][job] == (f"not rolled back: {service} has no valid rollback target and runs another "
+                                        f"image{ONE_IMAGE}")
+
+
+@pytest.mark.parametrize("job,service", stage.PAIRS)
+def test_service_goes_back_to_the_image_its_job_still_runs(job, service):
+    plan, reads = _plan({**_rev_route(f"{service}-r0", service, OLD), **_live_job(job, OLD)},
+                        {service: _prev_service(service), job: {"available": False, "reason": "deployed by tag"}})
+    assert plan["targets"] == {service: {"kind": "service", "image": OLD, "revision": f"{service}-r0"}}
+    assert plan["unavailable"] == {job: "deployed by tag"} and reads == [f"{service}-r0", job]
+
+
+@pytest.mark.parametrize("job,service", stage.PAIRS)
+def test_pair_with_two_recorded_images_is_held(job, service):
+    plan, _ = _plan({**_rev_route(f"{service}-r0", service, NEW), **_ar_route(OLD)},
+                    {service: _prev_service(service), job: _prev_job(OLD)})
+    assert plan["targets"] == {}
+    assert plan["unavailable"] == {service: f"not rolled back: its rollback image is not {job}'s{ONE_IMAGE}",
+                                   job: f"not rolled back: its rollback image is not {service}'s{ONE_IMAGE}"}
+
+
+@pytest.mark.parametrize("live,kept", [(OLD, True), (NEW, False), (f"{AR}/img:abc123", False), (None, False)])
+@pytest.mark.parametrize("job,service", stage.PAIRS)
+def test_lone_pair_member_is_judged_by_what_its_partner_runs(job, service, live, kept):
+    """The partner is missing from the record: kept only on an equal digest (never on a tag or a missing partner)."""
+    plan, _ = _plan({**_rev_route(f"{service}-r0", service, OLD), **(_live_job(job, live) if live else {})},
+                    {service: _prev_service(service)})
+    assert (set(plan["targets"]), set(plan["unavailable"])) == (({service}, set()) if kept else (set(), {service}))
+    plan, _ = _plan({**_ar_route(OLD), **(_live_service(service, live) if live else {})}, {job: _prev_job(OLD)})
+    assert (set(plan["targets"]), set(plan["unavailable"])) == (({job}, set()) if kept else (set(), {job}))
+
+
+@pytest.mark.parametrize("job,service", stage.PAIRS)
+def test_negative_whole_pairs_and_other_components_are_untouched(job, service):
+    plan, reads = _plan({**_rev_route(f"{service}-r0", service, OLD), **_ar_route(OLD)},
+                        {service: _prev_service(service), job: _prev_job(OLD),
+                         TAG_JOB: {"kind": "job", "available": False, "reason": "deployed by tag"}})
+    assert plan == {"targets": {service: {"kind": "service", "image": OLD, "revision": f"{service}-r0"},
+                                job: {"kind": "job", "image": OLD}},
+                    "unavailable": {TAG_JOB: "deployed by tag"}, "unknown_entries": 0}
+    assert sorted(reads) == sorted([f"{service}-r0", OLD.rpartition("@")[2]])   # no live read of either member
+    plan, reads = _plan({}, {service: {"available": False, "reason": "no ready revision"},
+                             job: {"available": False, "reason": "no container image"}})
+    assert plan["unavailable"] == {service: "no ready revision", job: "no container image"} and reads == []
+
+
+@pytest.mark.parametrize("job,service", stage.PAIRS)
+def test_forged_job_style_pair_is_not_rolled_back(job, service):
+    plan, _ = _plan({**_ar_route(OLD), **_live_service(service, NEW)},
+                    {service: _prev_job(OLD), job: _prev_job(OLD)})
+    assert plan["targets"] == {} and plan["unavailable"][service] == "the recorded entry is not a service"
+    for bad in ({"kind": "job", "image": OLD}, {"kind": "service", "image": OLD}):   # no kind / no revision: held
+        targets, unavailable = {service: bad, job: {"kind": "job", "image": OLD}}, {}
+        stage._hold_split_pairs(Api({}), PROJ, REGION, targets, unavailable)
+        assert targets == {} and set(unavailable) == {job, service}
+
+
+def test_refused_live_pair_read_is_typed():
+    service_rev = _rev_route("mcp-terraform-server-r0", "mcp-terraform-server", OLD)
+    with pytest.raises(stage.StageError) as e:
+        _plan({**service_rev, ("GET", "/jobs/tf-applier"): (500, None)},
+              {"mcp-terraform-server": _prev_service("mcp-terraform-server")})
+    assert e.value.code == "API_FAILED"
+
+
+class FlakyApi(Api):
+    """An Api whose first `times` calls to a URL holding `part` give `first`: an HTTP status, or an error to raise."""
+    def __init__(self, routes, part, first, times=1):
+        super().__init__(routes)
+        self.part, self.first, self.left = part, first, times
+
+    def __call__(self, method, url, body=None, headers=None):
+        if self.part in url and self.left > 0:
+            self.left -= 1
+            self.calls.append((method, url))
+            if isinstance(self.first, Exception):
+                raise self.first
+            return self.first, None, {}
+        return super().__call__(method, url, body, headers)
+
+    def reads(self):
+        return len([u for _, u in self.calls if self.part in u])
+
+
+NO_ANSWER = stage.StageError("API_FAILED", "GET x: TimeoutError")
+
+
+@pytest.mark.parametrize("first", [500, 503, NO_ANSWER])
+@pytest.mark.parametrize("name,kind,part", [("tf-applier", "job", "/jobs/tf-applier"),
+                                            ("mcp-terraform-server", "service", "/services/mcp-terraform-server"),
+                                            ("mcp-terraform-server", "service", "/revisions/")])
+def test_live_read_is_retried_once_and_still_fails_closed(name, kind, part, first):
+    routes = {**_live_job("tf-applier", NEW), **_live_service("mcp-terraform-server", NEW)}
+    api = FlakyApi(routes, part, first)
+    assert stage._live_image(api, PROJ, REGION, name, kind) == NEW and api.reads() == 2
+    api = FlakyApi(routes, part, first, times=9)
+    with pytest.raises(stage.StageError) as e:
+        stage._live_image(api, PROJ, REGION, name, kind)
+    assert e.value.code == "API_FAILED" and api.reads() == 2
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 429])
+def test_live_read_is_never_retried_on_4xx(status):
+    api = FlakyApi(_live_job("tf-applier", NEW), "/jobs/tf-applier", status)
+    if status == 404:
+        assert stage._live_image(api, PROJ, REGION, "tf-applier", "job") is None
+    else:
+        with pytest.raises(stage.StageError) as e:
+            stage._live_image(api, PROJ, REGION, "tf-applier", "job")
+        assert e.value.code == "API_FAILED"
+    assert api.reads() == 1
+
+
+@pytest.mark.parametrize("first", [500, 403, NO_ANSWER])
+def test_registry_failure_is_not_reported_as_a_missing_image(first):
+    """Only a 404 makes a recorded job image unavailable; a failed read stops the plan and blames no component."""
+    previous = {"mcp-terraform-server": _prev_service("mcp-terraform-server"), "tf-applier": _prev_job(OLD)}
+    routes = {**_rev_route("mcp-terraform-server-r0", "mcp-terraform-server", OLD), **_live_job("tf-applier", NEW)}
+    with pytest.raises(stage.StageError) as e:
+        stage.rollback_plan(FlakyApi(routes, "/manifests/", first), PROJ, REGION, previous, COMPONENTS)
+    assert e.value.code == "API_FAILED"
+    gone = stage.rollback_plan(Api(routes), PROJ, REGION, previous, COMPONENTS)   # 404
+    assert gone["targets"] == {} and gone["unavailable"]["tf-applier"] == f"{OLD} no longer exists in Artifact Registry"
+
+
+def test_registry_answer_for_another_digest_is_not_accepted():
+    api = Api({("HEAD", "/manifests/"): (200, None, {"docker-content-digest": "sha256:" + "9" * 64})})
+    with pytest.raises(stage.StageError) as e:
+        stage.rollback_plan(api, PROJ, REGION, {"sre-telemetry-digest-job": _prev_job(OLD)}, COMPONENTS)
+    assert e.value.code == "API_FAILED"
+
+
+@pytest.mark.parametrize("path", ["", "a/", "/a", "a//b", ".", "..", "../x", "a/../b", "a?b", "a?", "a#b", "a%2e", "%2e%2e",
+                                  "a b", "a\n", "a:b", "a@b", "A", "-a", "a-", "a..b", "a___b"])
+def test_job_image_path_with_an_invalid_component_is_refused(path):
+    image = f"{AR}/{path}@sha256:" + "1" * 64
+    assert stage.in_project_registry(image, PROJ, REGION) is False
+    api = Api(_ar_route(image))
+    plan = stage.rollback_plan(api, PROJ, REGION, {"sre-telemetry-digest-job": _prev_job(image)}, COMPONENTS)
+    assert plan["targets"] == {} and plan["unavailable"] == {"sre-telemetry-digest-job": NOT_IN_REPO}
+    assert api.calls == []   # never put into a request
+
+
+def test_negative_every_image_name_the_platform_produces_is_valid():
+    for name, _, _ in rm.COMPONENTS:
+        assert stage.in_project_registry(f"{AR}/{name}@sha256:" + "1" * 64, PROJ, REGION) is True, name
+        # the installer's repository: valid names, but still not the platform repository
+        assert stage.valid_image_path(["cloud-run-source-deploy", name]) is True
+        csd = f"{REGION}-docker.pkg.dev/{PROJ}/cloud-run-source-deploy/{name}@sha256:" + "1" * 64
+        assert stage.in_project_registry(csd, PROJ, REGION) is False
+    for good in ("a", "a.b", "a_b", "a__b", "a--b", "a1-b2"):
+        assert stage.valid_image_path([good]) is True
+
+
+def test_recorded_text_is_capped():
+    long = "r" * 5000
+    plan = stage.rollback_plan(Api({}), PROJ, REGION, {
+        "sre-telemetry-digest-job": {"available": False, "reason": long},
+        "mcp-gcloud-server": {"kind": "service", "revision": long, "available": True},
+        "mcp-github-toolserver": {"kind": "service", "revision": {"x": long}, "available": True},
+        "qa-sandbox-test-runner": _prev_job(f"{AR}/{'a' * 5000}@sha256:" + "1" * 64),
+        "infra-rollback-job": {"available": False, "reason": "deployed by tag"}}, COMPONENTS)["unavailable"]
+    assert plan["sre-telemetry-digest-job"] == "r" * 300
+    assert plan["mcp-gcloud-server"] == ("revision '" + "r" * 299
+                                         + " of mcp-gcloud-server no longer exists or names no image")
+    assert all(len(reason) < 400 for reason in plan.values())
+    assert plan["infra-rollback-job"] == "deployed by tag"   # negative: a short reason is unchanged
 
 
 def test_terraform_ready_states():
@@ -924,6 +1403,61 @@ def test_check_flags_label_image_and_applier_drift():
     assert res["tf-applier"]["ok"] is False and res["mcp-terraform-server"]["ok"] is False
 
 
+def _consistent_platform(**live):
+    """Live routes of both pairs, every member on NEW unless `live` says otherwise."""
+    routes = {}
+    for job, service in stage.PAIRS:
+        routes.update(_live_job(job, live.get(job, NEW)))
+        routes.update(_live_service(service, live.get(service, NEW)))
+    return routes
+
+
+def _check(routes, deployed):
+    api = Api(routes)
+    return stage.check(api, PROJ, REGION, deployed), [u.rsplit("/", 1)[1] for _, u in api.calls]
+
+
+@pytest.mark.parametrize("job,service", stage.PAIRS)
+def test_check_compares_a_pair_when_one_member_was_changed(job, service):
+    split = {"ok": False, "image": OLD, "reason": f"{job} does not run the {service} image"}
+    server_only = {service: {"kind": "service", "image": NEW}}
+    res, _ = _check(_consistent_platform(**{job: OLD}), server_only)
+    assert res[job] == split and res[service]["ok"] is True
+    assert set(_check(_consistent_platform(), server_only)[0]) == {service}
+    job_only = {job: {"kind": "job", "image": OLD}}
+    res, _ = _check(_consistent_platform(**{job: OLD}), job_only)
+    assert res == {job: split}
+    res, _ = _check(_consistent_platform(), {job: {"kind": "job", "image": NEW}})
+    assert res == {job: {"ok": True, "image": NEW, "reason": ""}}
+
+
+@pytest.mark.parametrize("job,service", stage.PAIRS)
+def test_check_compares_a_pair_when_no_member_was_changed(job, service):
+    other = {TAG_JOB: {"kind": "job", "image": OLD}}
+    good = {TAG_JOB: {"ok": True, "image": OLD, "reason": ""}}
+    assert _check({**_consistent_platform(), **_live_job(TAG_JOB, OLD)}, other)[0] == good
+    res, _ = _check({**_consistent_platform(**{service: OLD}), **_live_job(TAG_JOB, OLD)}, other)
+    assert res == {**good, job: {"ok": False, "image": NEW, "reason": f"{job} does not run the {service} image"}}
+    gone = {k: v for k, v in _consistent_platform().items() if k != ("GET", f"/jobs/{job}")}
+    assert _check({**gone, **_live_job(TAG_JOB, OLD)}, other)[0][job]["ok"] is False   # HTTP 404
+    refused = {**gone, ("GET", f"/jobs/{job}"): (500, None), **_live_job(TAG_JOB, OLD)}
+    with pytest.raises(stage.StageError) as e:
+        _check(refused, other)
+    assert e.value.code == "API_FAILED"
+
+
+def test_negative_check_of_whole_pairs_reads_nothing_more():
+    deployed = {}
+    for job, service in stage.PAIRS:
+        deployed[job], deployed[service] = {"kind": "job", "image": NEW}, {"kind": "service", "image": NEW}
+    res, reads = _check(_consistent_platform(), deployed)
+    assert set(res) == set(deployed) and all(r["ok"] and r["reason"] == "" for r in res.values())
+    want = []
+    for name in sorted(deployed):
+        want += [name] if deployed[name]["kind"] == "job" else [name, f"{name}-live"]
+    assert reads == want
+
+
 # ================================================================================================ static rules (I-1)
 STAGE_SCRIPTS = ("run.sh", "preflight.sh", "build.sh", "deploy.sh", "check.sh", "rollback.sh", "lib.sh")
 
@@ -966,6 +1500,16 @@ def test_stage_py_is_standard_library_only():
     mods = {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
     mods |= {n.module.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
     assert mods <= set(sys.stdlib_module_names)
+
+
+def test_pairs_parity_with_components_sh():
+    out = subprocess.run(["/bin/bash", "-c", '. "$1"; echo "$SV_TF_APPLIER_JOB $SV_TF_APPLIER_FOLLOWS"; '
+                          'echo "$SV_STAGE_RUNNER_JOB $SV_STAGE_RUNNER_FOLLOWS"', "x",
+                          os.path.join(REPO, "scripts", "common", "components.sh")],
+                         capture_output=True, text=True, check=True).stdout.splitlines()
+    assert tuple(tuple(line.split()) for line in out) == stage.PAIRS
+    for job, service in stage.PAIRS:   # rollback.sh updates in sorted order: the service first
+        assert service < job
 
 
 def test_qa_label_parity_with_components_sh():

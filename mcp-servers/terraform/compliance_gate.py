@@ -114,6 +114,12 @@ def _redact(value: Any, sensitive: Any) -> Any:
 
 # The only configuration constants the gate reads: location-like attributes (and the provider's region).
 GATE_CONSTANT_ATTRIBUTES = frozenset({"location", "region", "zone"})
+# PUSH-RECEIVER-INTERNAL (P10-FD281): constants kept on module calls only, and only when they are booleans. Anything else
+# (a string, a reference) leaves without its value, and the compliance server refuses it (RECEIVER_CALL_INVALID).
+PUSH_RECEIVER_INPUT = "push_receiver"
+GATE_CALL_BOOLEAN_CONSTANTS = frozenset({PUSH_RECEIVER_INPUT})
+CHECK_PUSH_RECEIVER = "PUSH_RECEIVER"   # what the compliance server lists in `checks_run` when it checked them
+FAILURE_CHECK_NOT_RUN = "CHECK_NOT_RUN"
 
 
 def _strip_expressions(expressions: Any) -> Any:
@@ -131,6 +137,17 @@ def _strip_expressions(expressions: Any) -> Any:
     return out
 
 
+def _strip_call_expressions(expressions: Any) -> Any:
+    """A module call's arguments: as `_strip_expressions`, plus the booleans in GATE_CALL_BOOLEAN_CONSTANTS."""
+    out = _strip_expressions(expressions)
+    if isinstance(expressions, dict):
+        for name in GATE_CALL_BOOLEAN_CONSTANTS & expressions.keys():
+            expr = expressions[name]
+            if isinstance(expr, dict) and isinstance(expr.get("constant_value"), bool):
+                out[name] = dict(out[name], constant_value=expr["constant_value"])
+    return out
+
+
 def _strip_module(module: Any) -> Any:
     if not isinstance(module, dict):
         return module
@@ -140,7 +157,7 @@ def _strip_module(module: Any) -> Any:
     calls = {}
     for name, call in (module.get("module_calls") or {}).items():
         if isinstance(call, dict):
-            calls[name] = dict(call, expressions=_strip_expressions(call.get("expressions") or {}),
+            calls[name] = dict(call, expressions=_strip_call_expressions(call.get("expressions") or {}),
                                module=_strip_module(call.get("module")))
     out["module_calls"] = calls
     outputs = {}
@@ -189,16 +206,24 @@ CMEK_ATTRIBUTE_PATHS: Dict[str, Tuple[Tuple[Any, ...], ...]] = {
         ("replication", 0, "user_managed", 0, "replicas", "*", "customer_managed_encryption", 0, "kms_key_name"),
     ),
 }
+# PUSH-RECEIVER-INTERNAL (P10-FD281): the only attribute read inside a nested block besides the CMEK paths. The rest of a
+# push configuration (push_endpoint, which may carry a token, audience, attributes, no_wrapper) is never sent.
+GATE_NESTED_PATHS: Dict[str, Tuple[Tuple[Any, ...], ...]] = {
+    "google_pubsub_subscription": (("push_config", 0, "oidc_token", 0, "service_account_email"),),
+}
 PROJECTED_LOCATION_ATTRIBUTES = ("location", "region", "zone")
 PROJECTED_TYPE_ATTRIBUTES: Dict[str, Tuple[str, ...]] = {
     "google_project_iam_audit_config": ("service", "audit_log_config"),
-    "google_cloud_run_v2_service": ("iap_enabled", "invoker_iam_disabled", "ingress"),
-    "google_cloud_run_v2_service_iam_member": ("role", "member"),
-    "google_cloud_run_service_iam_member": ("role", "member"),
-    "google_cloud_run_v2_service_iam_binding": ("role", "members"),
-    "google_cloud_run_service_iam_binding": ("role", "members"),
-    "google_cloud_run_v2_service_iam_policy": ("policy_data",),
-    "google_cloud_run_service_iam_policy": ("policy_data",),
+    # PUSH-RECEIVER-INTERNAL: name / service + project say which service a grant is on (v1 IAM names it in `service`).
+    "google_cloud_run_v2_service": ("iap_enabled", "invoker_iam_disabled", "ingress", "name", "project"),
+    "google_cloud_run_service": ("name", "project"),
+    "google_cloud_run_v2_service_iam_member": ("role", "member", "name", "project"),
+    "google_cloud_run_service_iam_member": ("role", "member", "service", "project"),
+    "google_cloud_run_v2_service_iam_binding": ("role", "members", "name", "project"),
+    "google_cloud_run_service_iam_binding": ("role", "members", "service", "project"),
+    "google_cloud_run_v2_service_iam_policy": ("policy_data", "name", "project"),
+    "google_cloud_run_service_iam_policy": ("policy_data", "service", "project"),
+    "google_pubsub_subscription": ("project",),
     # RT14-36: the instance configuration names the Spanner instance's region (compliance plan_gate
     # TYPE_LOCATION_ATTRIBUTES, the same exact table)
     "google_spanner_instance": ("config",),
@@ -210,7 +235,7 @@ def _mask_for(rtype: Any) -> Dict[Any, Any]:
     mask: Dict[Any, Any] = {attr: True for attr in PROJECTED_LOCATION_ATTRIBUTES}
     for attr in PROJECTED_TYPE_ATTRIBUTES.get(rtype, ()):
         mask[attr] = True
-    for path in CMEK_ATTRIBUTE_PATHS.get(rtype, ()):
+    for path in CMEK_ATTRIBUTE_PATHS.get(rtype, ()) + GATE_NESTED_PATHS.get(rtype, ()):
         node = mask
         for i, step in enumerate(path):
             if i == len(path) - 1:
@@ -274,6 +299,34 @@ def minimize_plan(plan_json: Dict[str, Any]) -> Dict[str, Any]:
         and not (isinstance(root_vars.get(name), dict) and root_vars[name].get("sensitive") is True)
     }
     return out
+
+
+def has_push_receiver(module: Any) -> bool:
+    """A module call at any depth sets `push_receiver` to anything but the literal false."""
+    calls = (module.get("module_calls") or {}) if isinstance(module, dict) else {}
+    for call in calls.values():
+        if not isinstance(call, dict):
+            continue
+        expressions = call.get("expressions")
+        if isinstance(expressions, dict) and PUSH_RECEIVER_INPUT in expressions:
+            expr = expressions[PUSH_RECEIVER_INPUT]
+            if not isinstance(expr, dict) or expr.get("constant_value") is not False:
+                return True
+        if has_push_receiver(call.get("module")):
+            return True
+    return False
+
+
+def require_receiver_check(plan: Dict[str, Any], answer: Dict[str, Any]) -> None:
+    """A compliance server from before PUSH-RECEIVER-INTERNAL ignores push receivers and may answer PASS: its answer on
+    a plan that has one does not count. Raises RuntimeError (caller: COMPLIANCE_UNAVAILABLE). A REFUSED answer applies
+    nothing and keeps its own class."""
+    if answer["decision"] == "REFUSED" or not has_push_receiver((plan.get("configuration") or {}).get("root_module")):
+        return
+    checks = answer.get("checks_run")
+    if not isinstance(checks, list) or CHECK_PUSH_RECEIVER not in checks:
+        raise RuntimeError(f"{FAILURE_CHECK_NOT_RUN}: the plan has a push receiver and the compliance server did not run "
+                           f"{CHECK_PUSH_RECEIVER}; deploy the current compliance server first")
 
 
 def plan_digest(plan_json: Dict[str, Any]) -> str:
@@ -489,6 +542,7 @@ def gate_plan(
     }
     try:
         answer = client.evaluate(body)
+        require_receiver_check(body["plan"], answer)
     except RuntimeError as e:
         return _fail(ERROR_UNAVAILABLE, f"compliance server unavailable ({e}); the apply stops instead of assuming compliance",
                      failure=str(e).split(":", 1)[0])

@@ -480,14 +480,16 @@ def _portal_plan_client():
             "service_topology": {"services": [{"name": "portal", "kind": "cloudrun"}], "primary_service": "portal",
                                  "edges": [], "resources": []}}
     client = MagicMock()
-    client.models.generate_content.return_value = SimpleNamespace(text=json.dumps(plan), candidates=[],
+    client.models.generate_content.return_value = SimpleNamespace(text=json.dumps(plan),
+                                                                  candidates=[SimpleNamespace(finish_reason="STOP")],
                                                                   usage_metadata=None)
     return client
 
 
 def test_architect_returns_and_persists_the_compute_intent_record_by_trace_id():
     from architect_agent.handler import ArchitectAgent
-    fake_client = MagicMock()
+    from push_receiver_cases import with_workload
+    fake_client = with_workload(MagicMock())
     env = {"ENABLE_DUAL_ARCHITECT_CONSENSUS": "false", "PROJECT_ID": "", "GCP_PROJECT": "", "GOOGLE_CLOUD_PROJECT": "",
            "GEMINI_API_KEY": ""}
     with patch.dict(os.environ, env), \
@@ -507,7 +509,7 @@ def test_architect_returns_and_persists_the_compute_intent_record_by_trace_id():
     assert calls[0].kwargs == {"merge": ["architect_compute_intent", "stages.architect.repair_events"]}  # RT14-30
     assert calls[0].args[0]["stages"] == {"architect": {"repair_events": []}}   # RT F4: no repair, events cleared
     # RT M7: the record lands exactly where the developer reads it (producer / consumer cannot drift)
-    rec_db = _RecordingDB()
+    rec_db = _RecordingDB(docs={("workloads", "portal"): {"product_id": "portal"}})
     with patch.dict(os.environ, env), \
             patch("google.genai.Client", MagicMock(side_effect=RuntimeError("no LLM in tests"))), \
             patch("google.cloud.firestore.Client", MagicMock(return_value=rec_db)):

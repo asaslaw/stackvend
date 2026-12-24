@@ -17,13 +17,14 @@ except ImportError:  # pragma: no cover - httpx is in requirements.txt; without 
     httpx = None
 
 from gate_errors import GateError, GateUnavailableError, OperatorActionRequiredError
+import llm_cutoff   # CUTOFF-TYPED-END (gateway root module)
 import stage_deadline   # STAGE-DEADLINE (gateway root module)
 
 # RT14-30: the fields of pipeline_executions/{trace}/stage_traces/architect that the architect writes (each replaced
 # on every write; an absent optional one is removed). PLAN-CONTRACT-CHECK adds `plan_contract`.
 ARCHITECT_STAGE_TRACE_FIELDS = ("trace_id", "stage_name", "rendered_prompt", "agent_output", "created_at",
                                 "is_few_shot_candidate", "topology_error", "test_layout_changes", "architect_consensus",
-                                "plan_contract")
+                                "plan_contract", "critic_audits")
 
 # PLAN-CONTRACT-CHECK §3.3 (RT 13): the re-plan brief's draft renderer names the contract, not "the critique".
 PLAN_CONTRACT_DRAFT_SUBJECT = "the platform plan contract above"
@@ -144,8 +145,10 @@ except ImportError:
         DualArchitectConsensusEngine = None
 
 try:  # lane 10 (FD-51): typed service-topology gate (bounded patch repair, fail loud)
+    from .access_mode import read_direct_iap   # PUSH-RECEIVER-INTERNAL: the one read of the stored access mode
     from .topology_gate import TopologyInvalidError, gate_service_topology
 except ImportError:
+    from access_mode import read_direct_iap  # noqa: F401
     from topology_gate import TopologyInvalidError, gate_service_topology  # noqa: F401
 
 try:  # PLAN-CONTRACT-CHECK: the plan's typed target files against what the platform deletes and never writes
@@ -182,10 +185,17 @@ logging.basicConfig(level=logging.INFO)
 
 try:  # Argon compat (owner 10-14): per-model-family request rules; identity for Gemini <= 3.x
     from shared.gemini_model_config import (Purpose, ThinkingControl, adapt_generate_config_kwargs,
-                                            max_output_tokens_for, resolve_model_family, thinking_config_for)
+                                            max_output_tokens_for, resolve_model_family, thinking_config_for,
+                                            thinking_level_for)
 except ImportError:  # pragma: no cover
     from ..shared.gemini_model_config import (Purpose, ThinkingControl, adapt_generate_config_kwargs,  # type: ignore
-                                              max_output_tokens_for, resolve_model_family, thinking_config_for)
+                                              max_output_tokens_for, resolve_model_family, thinking_config_for,
+                                              thinking_level_for)
+
+try:  # CUTOFF-TYPED-END: the Settings maximum of a token-limit field (one definition, with the critic)
+    from .red_team_critic import _limit_max
+except ImportError:
+    from red_team_critic import _limit_max  # type: ignore
 
 
 def _reserved_thinking_tokens(model, thinking_budget):
@@ -193,6 +203,45 @@ def _reserved_thinking_tokens(model, thinking_budget):
     an unknown id, as thinking_config_for sends it); a thinking-level model (Argon) never gets a budget: 0."""
     fam = resolve_model_family(model)
     return thinking_budget if fam is None or fam.thinking is ThinkingControl.BUDGET else 0
+
+
+def _cut_off_attempt(model: str, response: Any, config: Any, settings_limit: Optional[int],
+                     thinking_budget: int) -> Dict[str, Any]:
+    """CUTOFF-TYPED-END: the record of one cut-off plan, with the two Settings facts its remedy needs: the thinking
+    level this request sent (None when it sent none) and whether a higher Architect token limit is both allowed and
+    able to raise the cap sent. `settings_limit` None: the settings could not be read, so that fact is unknown."""
+    level: Optional[str] = None
+    raises_cap: Optional[bool] = None   # None: unknown
+    try:
+        level = thinking_level_for(Purpose.ARCHITECT) if llm_cutoff.config_has_thinking_level(config) else None
+        if settings_limit is not None:
+            reserved = _reserved_thinking_tokens(model, thinking_budget)
+            cap, higher = (max_output_tokens_for(model, limit, Purpose.ARCHITECT, reserved_thinking_tokens=reserved)
+                           for limit in (settings_limit, settings_limit + 1))
+            raises_cap = settings_limit < _limit_max("architect_max_output_tokens") and higher > cap
+    except Exception as e:  # noqa: BLE001 - the remedy facts are advice: losing them never loses the cut-off itself
+        logger.warning(f"Cut-off remedy facts unavailable for architect model '{model}' ({type(e).__name__})")
+    record = llm_cutoff.cut_off_record(model, response, config, thinking_level=level,
+                                       limit_raises_cap=bool(raises_cap))
+    return record if raises_cap is not None else {**record, "limit_raises_cap": None}
+
+
+def _cut_off_error(attempts: List[Dict[str, Any]], product_id: Optional[str],
+                   trace_id: Optional[str]) -> llm_cutoff.ModelOutputTruncatedError:
+    """The typed stop of this site. When the Settings facts of a cut-off attempt could not be read, the message says
+    that it is unknown whether a setting can help, instead of naming one or saying that none can."""
+    err = llm_cutoff.ModelOutputTruncatedError(
+        site="architect.decompose", stage="architect", settings_role="Architect", attempts=attempts,
+        product_id=product_id, trace_id=trace_id)
+    cut = [a for a in attempts if a.get("outcome") == llm_cutoff.OUTCOME_TRUNCATED]
+    if any(a.get("limit_raises_cap") is None for a in cut):
+        err.message = (f"{llm_cutoff.MODEL_OUTPUT_TRUNCATED}: architect.decompose got no usable answer; {len(cut)} of "
+                       f"{len(attempts)} model attempt(s) cut off at the output limit. The settings could not be "
+                       f"read, so it is unknown whether a setting can help; the details list every attempt with its "
+                       f"numbers.")
+        err.args = (err.message,)
+    return err
+
 
 try:
     from shared.settings import get_model_cascade_for_agent
@@ -478,6 +527,7 @@ class ArchitectAgent:
         topology_gate: bool = True,
         remediation_brief: Optional[str] = None,
         vcs_kind: Optional[str] = None,
+        direct_iap: Optional[bool] = None,
     ) -> ArchitectDecompositionResult:
         """Main decomposition entrypoint: turns raw spec into structured Task DAG.
 
@@ -487,7 +537,9 @@ class ArchitectAgent:
         after the operator's own REWORK guidance (`human_feedback`), never in its place.
         `vcs_kind` (PLAN-CONTRACT-CHECK): the workload's VCS kind (`GITHUB` / `SERVERLESS_GIT`), or None when unknown;
         read by the outer call's plan-contract gate only (None: the root `cloudbuild.yaml` clause is not evaluated
-        and the stage trace records it)."""
+        and the stage trace records it).
+        `direct_iap` (PUSH-RECEIVER-INTERNAL): only an inner call passes it (the value the outer call read); the outer
+        call reads the workload's stored access mode once, before any prompt or model call (`_stored_direct_iap`)."""
         trace = trace_id or str(uuid.uuid4())
         prod = product_id or "default-workload"
 
@@ -519,33 +571,46 @@ class ArchitectAgent:
 
         # RT14-06: ONE context object for every decomposition path (single-turn, map-reduce, the topology repair, the
         # critic and its remediation turn); built once here, never re-assembled from loose arguments downstream.
+        if direct_iap is None and topology_gate:
+            direct_iap = self._stored_direct_iap(prod)
         current_topology = self._load_current_topology(prod)
         ctx = ArchitectContext(policy_matrix=policy_matrix, human_feedback=human_feedback,
                                quota_snapshot=quota_snapshot, current_topology=current_topology,
-                               remediation_brief=remediation_brief)
+                               remediation_brief=remediation_brief, direct_iap=direct_iap is True)
 
         plan = None
+        # CUTOFF-TYPED-END: a cut-off plan stops here, before any IP range, build plan or critic call
         # Check if 90-page Map-Reduce decomposition should be activated
         # A remediation turn (remediation_brief set) patches the single-turn draft; it never re-plans via map-reduce.
         if not remediation_brief and self.uses_map_reduce(final_spec_text):
             logger.info(f"Specification for '{prod}' ({len(final_spec_text):,} chars) triggers Chunked Map-Reduce decomposition.")
             try:
-                plan_dag = self.spec_decomposer.decompose_large_specification(final_spec_text, prod, context=ctx)
+                plan_dag = self.spec_decomposer.decompose_large_specification(final_spec_text, prod, context=ctx,
+                                                                              trace_id=trace)
                 plan = ArchitecturePlan(**plan_dag.model_dump())
                 self.last_decomposition_path = DECOMPOSITION_PATH_MAP_REDUCE
             except (*stage_deadline.STOP_ERRORS, SpecTooLargeError):
                 raise  # RT14-24: a stopped stage never falls through; RT14-06: an over-cap spec fails typed
+            except llm_cutoff.ModelOutputTruncatedError as cut:   # never re-planned by the single-turn path
+                self._write_cut_off_stage_trace(trace, cut, outer_call=topology_gate)
+                raise
             except Exception as mr_err:
                 logger.warning(f"Map-Reduce decomposition encountered notice ({mr_err}); continuing with standard pipeline.")
                 plan = None
 
-        if not plan:
-            plan = self._single_turn_decompose(
+        # The call's argument lines keep their indentation: the eval harness's healer inventory is anchored on them.
+        single_turn = not plan
+        try:
+            plan = plan or self._single_turn_decompose(
                 final_spec_text=final_spec_text,
                 prod=prod,
                 trace=trace,
                 context=ctx,
             )
+        except llm_cutoff.ModelOutputTruncatedError as cut:
+            self._write_cut_off_stage_trace(trace, cut, outer_call=topology_gate)
+            raise
+        if single_turn:
             self.last_decomposition_path = DECOMPOSITION_PATH_SINGLE_TURN
 
         # 3. Check IPAM allocation if VPC networking required
@@ -648,6 +713,13 @@ class ArchitectAgent:
                 build_plan = getattr(plan, "sequenced_build_plan", build_plan)
             except stage_deadline.STOP_ERRORS:
                 raise  # RT14-24: a stopped stage is never "proceeding with draft" (which answered SUCCESS)
+            except llm_cutoff.ModelOutputTruncatedError as cut:
+                # CUTOFF-TYPED-END: never "proceeding with draft" either; the stage trace keeps what the architect
+                # returned, and an earlier cycle's consensus verdict does not stay under the stopped stage (cleared
+                # first; a failed clear is part of the typed error, so the stage's answer and the trace both say it)
+                self._clear_consensus_of_cut_off(trace, cut)
+                self._write_architect_stage_trace(trace, plan, None, now_iso, topology_error=cut.to_body())
+                raise
             except Exception as cons_err:
                 logger.critical(f"Dual-Architect Consensus unexpected failure: {cons_err}. Proceeding with draft.")
         elif not enable_consensus and not bypass_consensus:
@@ -691,6 +763,7 @@ class ArchitectAgent:
                     plan, product_id=prod, trace_id=trace,
                     repair_fn=self._topology_repair_fn(trace) if self.genai_client else None,
                     is_fallback=bool(getattr(plan, "_is_fallback", False)),
+                    direct_iap=ctx.direct_iap,   # PUSH-RECEIVER-INTERNAL
                     current_topology=ctx.current_topology)   # RT14-06 / lane-10 RT F9: brownfield context
             except TopologyInvalidError as topo_err:
                 # the stage trace still records what the model returned (Glass Pane / evals), then the stage fails
@@ -882,13 +955,17 @@ class ArchitectAgent:
             raise  # RT14-24: nothing is recorded for a stopped stage (the draft state is restored in `finally`)
         except GateError as gate_err:
             # FAIL exhaustion (PlanContractViolationError), under FAIL a re-plan outage (no model answer:
-            # ARCHITECT_NO_MODEL_RESPONSE; rate limit), any other typed error of the inner call, or a gate defect
-            # (PLAN_CONTRACT_GATE_DEFECT): the trace shows the draft and the record. Under STRIP an outage of the
+            # ARCHITECT_NO_MODEL_RESPONSE; a cut-off; rate limit), any other typed error of the inner call, or a gate
+            # defect (PLAN_CONTRACT_GATE_DEFECT): the trace shows the draft and the record. Under STRIP an outage of the
             # re-plan is a failed turn (REPLAN_MODEL_UNAVAILABLE) and the stripped draft comes back as a result.
             restore_draft_state()
             record = getattr(gate_err, "plan_contract_record", None)
             outage = (isinstance(gate_err, GateUnavailableError)
                       and getattr(gate_err, "reason", None) == "ARCHITECT_NO_MODEL_RESPONSE")
+            if isinstance(gate_err, llm_cutoff.ModelOutputTruncatedError):
+                # CUTOFF-TYPED-END: recorded like the stage's other cut-off stops, with no consensus verdict left
+                outage, consensus_telemetry = True, None
+                self._clear_consensus_of_cut_off(trace, gate_err)
             self._write_architect_stage_trace(trace, plan, consensus_telemetry, now_iso,
                                               topology_error=gate_err.to_body() if outage else None,
                                               plan_contract=record)
@@ -955,17 +1032,55 @@ class ArchitectAgent:
                     remediation_brief=brief,
                     bypass_consensus=True,
                     topology_gate=False,
+                    **({"direct_iap": True} if ctx.direct_iap else {}),   # PUSH-RECEIVER-INTERNAL: the mode the outer call read
                 )
             except ArchitectOutputInvalidError as bad:
                 raise ReplanAnswerUnusableError(str(bad), reason=bad.reason) from bad
         return replan
+
+    def _clear_consensus_of_cut_off(self, trace: str, cut: "llm_cutoff.ModelOutputTruncatedError") -> None:
+        """Clears the run record's consensus verdict for a cut-off stop; a failed clear is part of the typed error."""
+        not_cleared = self._clear_run_consensus(trace)
+        if not_cleared:
+            cut.details["consensus_clear"] = not_cleared
+
+    def _write_cut_off_stage_trace(self, trace: str, cut: "llm_cutoff.ModelOutputTruncatedError", *,
+                                   outer_call: bool) -> None:
+        """The records of an architect whose plan was cut off: an earlier cycle's consensus verdict is cleared first (a
+        failed clear is part of the typed error), then the stage trace gets the typed error and no plan text.
+        Nothing is written by an inner call (remediation turn, plan-contract re-plan): its caller writes the trace."""
+        if not outer_call:
+            return
+        from datetime import datetime, timezone
+        self._clear_consensus_of_cut_off(trace, cut)
+        self._write_architect_stage_trace(trace, None, None, datetime.now(timezone.utc).isoformat(),
+                                          topology_error=cut.to_body())
+
+    def _clear_run_consensus(self, trace: str) -> Optional[Dict[str, Any]]:
+        """Deletes the run record's consensus field (an earlier cycle's verdict) when this stage stops without one.
+        Its own write, so a failed stage trace never keeps the old verdict. None when cleared; else the typed reason,
+        logged as an error, for the stage's typed error: the run page may still show the earlier verdict."""
+        if not (self.project_id and trace):
+            return None
+        try:
+            from google.cloud.firestore_v1.transforms import DELETE_FIELD
+            self._firestore_client().collection("pipeline_executions").document(trace).set(
+                {"stages": {"architect": {"details": {"architect_consensus": DELETE_FIELD}}}},
+                merge=["stages.architect.details.architect_consensus"])
+            return None
+        except Exception as e:  # noqa: BLE001 - the stage already stops typed; the caller adds this to its record
+            logger.error(f"ARCHITECT_CONSENSUS_CLEAR_FAILED: the run record of '{trace}' may still show an earlier "
+                         f"consensus verdict ({type(e).__name__}: {e})")
+            return {"code": "ARCHITECT_CONSENSUS_CLEAR_FAILED", "error_type": type(e).__name__}
 
     def _write_architect_stage_trace(self, trace: str, plan: Any, consensus_telemetry: Any, now_iso: str,
                                      topology_error: Optional[Dict[str, Any]] = None,
                                      plan_contract: Optional[Dict[str, Any]] = None) -> None:
         """Best-effort stage trace for the Glass Pane & evals (unchanged contract; lane 10 adds `topology_error`
         when the topology gate refused the plan; PLAN-CONTRACT-CHECK adds `plan_contract`, the gate's record, on
-        every exit after the gate ran)."""
+        every exit after the gate ran). `critic_audits`: per critic audit, every model tried with its outcome and the
+        model whose review was used. `plan` None: no plan was accepted, so `agent_output` is left out (an earlier
+        run's value is deleted)."""
         if not (self.project_id and trace):
             return
         try:
@@ -977,10 +1092,12 @@ class ArchitectAgent:
                 "trace_id": trace,
                 "stage_name": "architect",
                 "rendered_prompt": getattr(self, "last_architect_rendered_prompt", None) or ARCHITECT_SYSTEM_PROMPT,
-                "agent_output": (raw_model_output or plan.model_dump_json()) if hasattr(plan, "model_dump_json") else str(plan),
                 "created_at": now_iso,
                 "is_few_shot_candidate": False,
             }
+            if plan is not None:
+                trace_payload["agent_output"] = ((raw_model_output or plan.model_dump_json())
+                                                 if hasattr(plan, "model_dump_json") else str(plan))
             if topology_error is not None:
                 trace_payload["topology_error"] = topology_error
             if plan_contract is not None:
@@ -991,6 +1108,11 @@ class ArchitectAgent:
             if consensus_telemetry:
                 t_dict = consensus_telemetry.model_dump() if hasattr(consensus_telemetry, "model_dump") else consensus_telemetry
                 trace_payload["architect_consensus"] = t_dict
+            # read defensively: a stage without a consensus engine or a critic must still write its trace
+            critic = getattr(getattr(self, "consensus_engine", None), "critic", None)
+            critic_audits = list(getattr(critic, "audit_records", None) or [])
+            if critic_audits:
+                trace_payload["critic_audits"] = critic_audits
             # RT14-30: every field this stage owns is replaced (field-path merge), so an optional field of an earlier
             # architect run of this trace (`topology_error`, `test_layout_changes`, `architect_consensus`) never
             # survives next to this run's output (absent here = deleted); fields other writers add (Control Center
@@ -1033,6 +1155,11 @@ class ArchitectAgent:
             self._fs_client_cache = e
             raise
         return self._fs_client_cache
+
+    def _stored_direct_iap(self, prod: str) -> bool:
+        """PUSH-RECEIVER-INTERNAL: the workload's stored access mode is Private (IAP); fails closed
+        (architect_agent.access_mode). Without a project id (eval harness, unit tests) there is no store: False."""
+        return read_direct_iap(self._firestore_client, prod) if self.project_id else False
 
     def _load_current_topology(self, prod: str) -> Optional[Dict[str, Any]]:
         """workloads/{prod}.service_topology.record.intent (written after a committed topology run), re-validated;
@@ -1097,6 +1224,7 @@ class ArchitectAgent:
         any_model_answered = False
         rate_limit_exhausted = False
         archetype_rejections: List[Dict[str, str]] = []  # off-enum compute_archetype answers (model, value)
+        attempts: List[Dict[str, Any]] = []  # CUTOFF-TYPED-END: every unusable model attempt, over all cycles
         max_cooldown_attempts = 3
         prompt_content = (
             f"Deconstruct the following technical specification for product '{prod}'.\n\n"
@@ -1134,14 +1262,18 @@ class ArchitectAgent:
                             # FD-4CI-b: Settings > Thinking Budget (0 = no thinking config, as before)
                             from shared.settings import thinking_budget_of
                             thinking_budget = thinking_budget_of(settings)
+                            settings_limit = token_limit   # CUTOFF-TYPED-END: for the remedy (not the cap sent)
                         except Exception:
                             token_limit = 65536
                             thinking_budget = 0
+                            settings_limit = None   # unknown: the remedy says so
 
                         token_limit = max_output_tokens_for(
                             m_name, token_limit, Purpose.ARCHITECT,
                             reserved_thinking_tokens=_reserved_thinking_tokens(m_name, thinking_budget))
-                        rendered_sys_prompt = build_architect_system_prompt(task_context=final_spec_text, quota_snapshot=ctx.quota_snapshot)
+                        rendered_sys_prompt = build_architect_system_prompt(
+                            task_context=final_spec_text, quota_snapshot=ctx.quota_snapshot,
+                            **({"push_receiver": True} if ctx.direct_iap else {}))   # PUSH-RECEIVER-INTERNAL
                         self.last_architect_rendered_prompt = rendered_sys_prompt  # FD-4BP: stage trace
                         gen_config_kwargs = {
                             "system_instruction": rendered_sys_prompt,
@@ -1155,13 +1287,13 @@ class ArchitectAgent:
                             gen_config_kwargs["thinking_config"] = tc
                         if hasattr(types, "AutomaticFunctionCallingConfig"):
                             gen_config_kwargs["automatic_function_calling"] = types.AutomaticFunctionCallingConfig(disable=True)
+                        cfg = types.GenerateContentConfig(**adapt_generate_config_kwargs(
+                            m_name, Purpose.ARCHITECT, gen_config_kwargs, types=types))
                         res = self.genai_client.models.generate_content(
                             model=m_name,
                             contents=prompt_content,
-                            config=stage_deadline.bound_llm_config(   # STAGE-DEADLINE: checkpoint + bound call
-                                types.GenerateContentConfig(**adapt_generate_config_kwargs(
-                                    m_name, Purpose.ARCHITECT, gen_config_kwargs, types=types)),
-                                "architect.decompose", types=types),
+                            # STAGE-DEADLINE: checkpoint + bound call
+                            config=stage_deadline.bound_llm_config(cfg, "architect.decompose", types=types),
                         )
 
                         # Token Accounting: Extract and record tokens immediately
@@ -1177,19 +1309,30 @@ class ArchitectAgent:
                         except Exception as tok_err:
                             logger.debug(f"Architect token accounting notice: {tok_err}")
 
-                        # Check for token limit truncation via finish_reason
-                        if res and hasattr(res, "candidates") and res.candidates:
-                            candidate = res.candidates[0]
-                            finish_reason = getattr(candidate, "finish_reason", None)
-                            finish_reason_str = str(finish_reason).upper()
-                            if "MAX_TOKENS" in finish_reason_str:
-                                logger.critical(
-                                    f"TOKEN_LIMIT_EXCEEDED: Model '{m_name}' reached output token limit ({token_limit}). "
-                                    f"Response was truncated mid-generation. Pruning from current run and cascading to next candidate."
-                                )
-                                models_to_try = [cm for cm in models_to_try if cm != m_name]
-                                all_rate_limited = False
-                                continue
+                        # CUTOFF-TYPED-END: only an answer that finished (STOP) is read; cut-off text is never used
+                        finish = llm_cutoff.finish_reason_name(res)
+                        if finish == llm_cutoff.FINISH_MAX_TOKENS:
+                            cut = _cut_off_attempt(m_name, res, cfg, settings_limit, thinking_budget)
+                            attempts.append(cut)
+                            logger.critical(
+                                f"TOKEN_LIMIT_EXCEEDED: Model '{m_name}' answer cut off at the cap sent "
+                                f"({cut['cap_sent']}; thinking {cut['thoughts_tokens']}, answer {cut['answer_tokens']}). "
+                                f"Pruning from current run and cascading to next candidate."
+                            )
+                            models_to_try = [cm for cm in models_to_try if cm != m_name]
+                            all_rate_limited = False
+                            continue
+                        if finish != llm_cutoff.FINISH_STOP:
+                            attempts.append({"model": m_name, "outcome": llm_cutoff.OUTCOME_NO_ANSWER,
+                                             "finish_reason": finish})
+                            if finish is None and not (res and res.text):
+                                continue   # nothing at all came back: asked again after the cooldown, as an outage
+                            any_model_answered = True   # RT F7: it answered, unusably: not an outage
+                            logger.warning(f"Model '{m_name}' did not finish its answer (finish reason {finish}). "
+                                           f"Cascading to next candidate...")
+                            models_to_try = [cm for cm in models_to_try if cm != m_name]
+                            all_rate_limited = False
+                            continue
 
                         if res and res.text:
                             any_model_answered = True   # RT F7: an answer (even unparseable) is not an outage
@@ -1212,6 +1355,7 @@ class ArchitectAgent:
                                         f"Model '{m_name}' produced corrupt or truncated JSON: {parse_err}. "
                                         f"Length: {len(candidate_text)}. Cascading to next candidate..."
                                     )
+                                    attempts.append({"model": m_name, "outcome": "REJECTED", "why": "INVALID_JSON"})
                                     models_to_try = [cm for cm in models_to_try if cm != m_name]
                                     all_rate_limited = False
                                     continue
@@ -1220,6 +1364,7 @@ class ArchitectAgent:
                             bad_archetype = _compute_archetype_violation(parsed)
                             if bad_archetype is not None:
                                 archetype_rejections.append({"model": m_name, "compute_archetype": bad_archetype})
+                                attempts.append({"model": m_name, "outcome": "REJECTED", "why": "ARCHETYPE_INVALID"})
                                 logger.warning(
                                     f"Model '{m_name}' returned compute_archetype={bad_archetype}, not one of "
                                     f"{list(COMPUTE_ARCHETYPES)}. Cascading to next candidate..."
@@ -1234,6 +1379,9 @@ class ArchitectAgent:
                     except stage_deadline.STOP_ERRORS:
                         raise  # STAGE-DEADLINE: never cascade past a stopped stage
                     except Exception as e:
+                        attempts.append({"model": m_name, "outcome": "ERROR", "error_type": type(e).__name__,
+                                         "transient": (not is_model_deprecated_error(e)
+                                                       and is_transient_vertex_error(e))})
                         if is_model_deprecated_error(e):
                             logger.warning(f"Model '{m_name}' is deprecated or not found (404). Pruning from candidate cascade.")
                             models_to_try = [cm for cm in models_to_try if cm != m_name]
@@ -1273,10 +1421,24 @@ class ArchitectAgent:
             stage_deadline.checkpoint("architect.legacy_model")   # STAGE-DEADLINE: outside the try (never swallowed)
             try:
                 response = self.model.generate_content(prompt_content)
-                if response and response.text:
+                finish = llm_cutoff.finish_reason_name(response)
+                legacy_name = self.model_name or "legacy"
+                if finish == llm_cutoff.FINISH_MAX_TOKENS:   # CUTOFF-TYPED-END: this call sends no config
+                    attempts.append(llm_cutoff.cut_off_record(legacy_name, response, None, thinking_level=None,
+                                                              limit_raises_cap=False))
+                elif finish != llm_cutoff.FINISH_STOP:
+                    any_model_answered = any_model_answered or finish is not None or bool(response and response.text)
+                    attempts.append({"model": legacy_name, "outcome": llm_cutoff.OUTCOME_NO_ANSWER,
+                                     "finish_reason": finish})
+                elif response.text:
                     raw_json = response.text.strip()
             except Exception as e:
                 logger.warning(f"Legacy model generation failed: {e}")
+
+        if not raw_json and any(a["outcome"] == llm_cutoff.OUTCOME_TRUNCATED for a in attempts):
+            # CUTOFF-TYPED-END: no usable plan and at least one cut off: never the deterministic plan, whatever the
+            # other models did
+            raise _cut_off_error(attempts, prod, trace)
 
         # Off-enum compute_archetype (exact enum, schemas.COMPUTE_ARCHETYPES): the legacy path is checked here, and when
         # every model that answered was off-enum the stage fails typed - never a default archetype, never the generic

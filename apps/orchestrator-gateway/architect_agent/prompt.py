@@ -250,8 +250,11 @@ def build_architect_system_prompt(
     task_context: str = "",
     db_client: Any = None,
     quota_snapshot: Optional[Any] = None,
+    push_receiver: bool = False,
 ) -> str:
-    """Constructs the Architect Agent system prompt enriched with active skills, admin directives, and quota constraints."""
+    """Constructs the Architect Agent system prompt enriched with active skills, admin directives, and quota constraints.
+    `push_receiver` (PUSH-RECEIVER-INTERNAL): the workload is Private (IAP), so the topology contract ends with the push
+    receiver line; False = byte-identical."""
     try:
         try:
             from shared.prompt_resolver import get_agent_system_prompt
@@ -268,7 +271,7 @@ def build_architect_system_prompt(
     # Lane 10 (FD-51): the service_topology contract, rendered from the capability matrix and the resource catalog
     # (data, never hand-copied). Appended to whatever base prompt resolved (built-in constant or registry override),
     # so an operator-managed prompt never loses the contract the topology gate enforces.
-    prompt = f"{prompt}\n\n{render_topology_contract()}"
+    prompt = f"{prompt}\n\n{render_topology_contract(push_receiver=push_receiver)}"
     # ARCHITECT-PYTHON-PIN: one platform fact line (the runtime is pinned; the plan names no Python version)
     prompt = f"{prompt}\n{ARCHITECT_PYTHON_RUNTIME_FACT}"
     # ARCHITECT-REFUSED-ROLES-FACT (ex02-g13): one platform fact line (the IAM roles the policy refuses)

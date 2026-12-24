@@ -255,6 +255,28 @@ class TestControlCenterPortal(unittest.TestCase):
         self.assertEqual((r.json().get("runtime_env_advisories"), r.json().get("runtime_env_advisories_total")),
                          ([], 0))
 
+    def test_details_carry_push_receiver_advisories(self):
+        # PUSH-RECEIVER-INTERNAL: workloads/{id}.push_receiver_advisories reach the workload page (this code only, a
+        # service name, <= 50, no other key); the status is unchanged (record-only); no record field -> []
+        a = {"code": "ACCESS.PUSH_RECEIVER_NARROWED", "service": "worker", "message": "worker is internal-only now"}
+        fake.collection("workloads").document("narrowed-app").set(
+            {"product_id": "narrowed-app", "status": "ACTIVE", "vcs_provider": "GITHUB",
+             "push_receiver_advisories": [dict(a, extra="x"), "not-an-object", {"code": "OTHER", "service": "api"},
+                                          dict(a, service=""), dict(a, service=7), dict(a, message=None)] + [a] * 60})
+        r = self.get("/api/workloads/narrowed-app/details")
+        self.assertEqual(r.status_code, 200, r.text[:300])
+        got = r.json()["push_receiver_advisories"]
+        self.assertEqual(len(got), 50)
+        self.assertEqual(got[:3], [a, dict(a, message=""), a])
+        self.assertEqual(r.json()["status"], "ACTIVE")
+        for value in (None, [], "worker", {"service": "worker"}):
+            fake.collection("workloads").document("narrowed-free-app").set(
+                {"product_id": "narrowed-free-app", "status": "ACTIVE", "vcs_provider": "GITHUB",
+                 "push_receiver_advisories": value})
+            r = self.get("/api/workloads/narrowed-free-app/details")
+            self.assertEqual(r.status_code, 200, r.text[:300])
+            self.assertEqual(r.json().get("push_receiver_advisories"), [])
+
     # FD-4AH rescan: routes/workloads.py::submit_feature_request used to read plan_fn/plan_fp before assigning them
     # (NameError -> HTTP 500 on every submission; found by FD-08). Fixed; this test now guards the route.
     def test_feature_request_submission_and_listing_lifecycle(self):

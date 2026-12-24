@@ -3303,6 +3303,26 @@ def _runtime_env_advisories(workload_data: Dict[str, Any]) -> Dict[str, Any]:
     return {"runtime_env_advisories": items, "runtime_env_advisories_total": total}
 
 
+PUSH_RECEIVER_NARROWED = "ACCESS.PUSH_RECEIVER_NARROWED"   # the developer stage's code (record-only, never a pause)
+PUSH_RECEIVER_ADVISORIES_SHOWN = 50
+
+
+def _push_receiver_advisories(workload_data: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """PUSH-RECEIVER-INTERNAL: the developer's `push_receiver_advisories`, one per service the last full build turned
+    into an internal push receiver (the app's users can no longer call it). Display only: {code, service, message} of
+    the entries with this code and a service name, at most 50; absent, null (unknown) or [] shows nothing."""
+    raw = workload_data.get("push_receiver_advisories")
+    out: List[Dict[str, Any]] = []
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict) or item.get("code") != PUSH_RECEIVER_NARROWED:
+            continue
+        service, message = item.get("service"), item.get("message")
+        if isinstance(service, str) and service:
+            out.append({"code": PUSH_RECEIVER_NARROWED, "service": service,
+                        "message": message if isinstance(message, str) else ""})
+    return out[:PUSH_RECEIVER_ADVISORIES_SHOWN]
+
+
 @router.get("/api/workloads/{product_id}/details", response_model=WorkloadDetailsResponse, dependencies=[require(WORKLOAD())])
 def get_workload_details(product_id: str, request: Request):
     verify_workload_access(product_id, request)
@@ -3479,6 +3499,7 @@ def get_workload_details(product_id: str, request: Request):
         file_attribution=workload_data.get("file_attribution", {}),
         iac_intent_warnings=_iac_intent_warnings(workload_data),   # TI-3i
         **_runtime_env_advisories(workload_data),   # RUNTIME-ENV-CONTRACT-CHECK
+        push_receiver_advisories=_push_receiver_advisories(workload_data),   # PUSH-RECEIVER-INTERNAL
         is_sandbox=bool(workload_data.get("is_sandbox", False)),
         sandbox_ttl_days=workload_data.get("sandbox_ttl_days", 30),
         sandbox_expires_at=workload_data.get("sandbox_expires_at"),
@@ -6208,17 +6229,12 @@ def get_workload_iac_drift_status(product_id: str, request: Request):
         logger.warning(f"Drift of '{repo_id}' not inspected: {e}")
         raise _repo_tree_incomplete(e, "Drift was not inspected and the cached drift summary was not changed.")
     except Exception as e:
-        logger.warning(f"Failed to fetch files from repository '{repo_id}' for drift inspection: {e}")
-        return IaCDriftStatusResponse(
-            workload_id=product_id,
-            drift_detected=bool(w_data.get("iac_drift_detected", False)),
-            modules=[],
-            total_modules=0,
-            outdated_modules=int(w_data.get("iac_drift_count", 0)),
-            last_upgrade_at=w_data.get("last_iac_upgrade_at"),
-            last_upgrade_by=w_data.get("last_iac_upgrade_by"),
-            last_upgrade_status=w_data.get("last_iac_upgrade_status"),
-        )
+        # The class only: workload users see the detail, the full error stays in the log.
+        logger.warning(f"Drift of '{repo_id}' not inspected: repository read failed: {e}")
+        raise HTTPException(
+            status_code=502,
+            detail=f"VCS_TREE_UNREADABLE: {type(e).__name__}. Drift was not inspected and the cached drift summary "
+                   f"was not changed.")
 
     try:
         resp = inspect_workload_iac_drift(files, workload_id=product_id, firestore_client=firestore_client)

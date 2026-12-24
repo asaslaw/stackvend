@@ -5,7 +5,7 @@ Covers:
 2. Literal output-token bounds and thinking-level configs sent by every level-family call site across Neon, Hydrogen,
    Carbon, and Argon, plus negative checks for the budget-family model gemini-3.8-flash.
 3. All-truncated (finish_reason=MAX_TOKENS) outcomes across typed call sites and topology repair, and strict xfails
-   for known silent or misnamed ends.
+   for the junior calls' silent or misnamed ends.
 4. Cut off once then success (re-ask for IaC-intent junior and QA judge; cascade fallback for architect and lead).
 5. Negative test confirming compile-time default levels keep today's bounds unchanged.
 
@@ -468,12 +468,12 @@ def test_bounded_sites_send_literal_high_bounds_and_level_config(monkeypatch, fi
         "thinkingConfig": {"thinkingLevel": "HIGH"},
     }
 
-    # IaC-intent junior: 16,384 first call (0 answer room above HIGH reserve), 32,768 re-ask
+    # IaC-intent junior: 28,672 first call (12,288 answer room above the HIGH reserve), 32,768 re-ask
     intent_fake = _ScriptedGenai([_max_tokens_resp('{"files": {"infra/workload/iac_intent.json": "{"'),
                                   sdk_response(_VALID_INTENT_JSON)])
     res = _run_junior(monkeypatch, intent_fake, model=model, persona="IAC_ENGINEER", intent=True)
     assert res.status == "SUCCEEDED" and len(intent_fake.calls) == 2
-    assert _cfg(intent_fake.calls[0])["max_output_tokens"] == 16_384
+    assert _cfg(intent_fake.calls[0])["max_output_tokens"] == 28_672
     assert _cfg(intent_fake.calls[1])["max_output_tokens"] == 32_768
     assert _cfg(intent_fake.calls[0])["thinking_config"] == {"thinking_level": "HIGH"}
 
@@ -587,21 +587,20 @@ def test_typed_single_call_all_truncated_raises_llm_output_invalid(monkeypatch):
     assert ei.value.error_class == LLM_OUTPUT_INVALID
 
 
-def test_typed_iac_intent_junior_reasks_once_then_raises_json_output_truncated(monkeypatch):
+def test_typed_iac_intent_junior_reasks_once_then_raises_the_cut_off_error(monkeypatch):
     _set_all_high(monkeypatch)
     from developer_agent import swarm_dispatcher as sd
-    from shared.diagnostics import ErrorClass, StageError
+    from llm_cutoff import ModelOutputTruncatedError
 
     fake = _ScriptedGenai([
         _max_tokens_resp('{"files": {"infra/workload/iac_intent.json": "{\\"schema', thoughts=16000, answer=384),
         _max_tokens_resp('{"files": {"infra/workload/iac_intent.json": "{\\"schema', thoughts=32000, answer=768),
     ])
-    with pytest.raises(StageError) as ei:
+    with pytest.raises(ModelOutputTruncatedError) as ei:
         _run_junior(monkeypatch, fake, model="gemini-4-neon", persona="IAC_ENGINEER", intent=True)
-    assert ei.value.report.error_class is ErrorClass.CODE_DEFECT
-    assert [d.code for d in ei.value.report.diagnostics] == ["JSON.OUTPUT_TRUNCATED"]
+    assert [a["outcome"] for a in ei.value.details["attempts"]] == ["TRUNCATED", "TRUNCATED"]
     assert len(fake.calls) == 2
-    assert [_cfg(c)["max_output_tokens"] for c in fake.calls] == [16_384, 32_768]
+    assert [_cfg(c)["max_output_tokens"] for c in fake.calls] == [28_672, 32_768]
     assert sd.TRUNCATION_REASK in fake.calls[1]["contents"]
 
 
@@ -671,7 +670,7 @@ def test_topology_repair_all_truncated_raises_topology_invalid_error(monkeypatch
         assert ei.value.reason == "ARCHITECT_TOPOLOGY_INVALID"
 
 
-def test_finops_advisor_thinking_only_gives_typed_empty_answer_note(monkeypatch, finops_path):
+def test_finops_advisor_thinking_only_cut_off_gives_the_truncated_note(monkeypatch, finops_path):
     _set_all_high(monkeypatch)
     import finops_advisor as fa
     S = _settings_mod()
@@ -686,16 +685,11 @@ def test_finops_advisor_thinking_only_gives_typed_empty_answer_note(monkeypatch,
         db, "appr-empty", "shop", 120.0, 100.0,
     )
     assert card[fa.FIELD_STATUS] == fa.STATUS_UNAVAILABLE
-    assert card[fa.FIELD_NOTE] == fa.NOTE_EMPTY_ANSWER
+    assert card[fa.FIELD_NOTE] == fa.NOTE_TRUNCATED
 
 
-# --- Six strict xfails for silent or misnamed ends ---
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="a critic whose every model answer is cut off must not verify the plan as CONSENSUS_VERIFIED with the critic SUCCEEDED",
-)
-def test_xfail_cut_off_critic_must_not_verify_plan(monkeypatch):
+def test_cut_off_critic_must_not_verify_plan(monkeypatch):
+    """A critic whose every model answer is cut off stops the architect stage; it never verifies the plan."""
     _set_all_high(monkeypatch)
     # No project: the critic's token accounting would otherwise build a real Firestore client per model (review H3).
     for k in ("PROJECT_ID", "GOOGLE_CLOUD_PROJECT"):
@@ -708,80 +702,58 @@ def test_xfail_cut_off_critic_must_not_verify_plan(monkeypatch):
     critic = RedTeamCritic(genai_client=fake, model_name="gemini-4-neon")
     engine = DualArchitectConsensusEngine(critic=critic, genai_client=fake, model_name="gemini-4-neon")
     arch = SimpleNamespace(genai_client=fake, db=None, last_architect_tokens=None)
-    _plan, telemetry = engine.evaluate_and_reconcile(ArchitecturePlan(), "Build API", arch, "shop", "tr-crit")
-    critic_subs = [s for s in telemetry.subagents if s.persona == "RED_TEAM_CRITIC"]
-    critic_status = critic_subs[0].status if critic_subs else None
-    assert not (telemetry.consensus_status == "CONSENSUS_VERIFIED" and critic_status == "SUCCEEDED")
+    from llm_cutoff import ModelOutputTruncatedError
+    with pytest.raises(ModelOutputTruncatedError) as ei:
+        engine.evaluate_and_reconcile(ArchitecturePlan(), "Build API", arch, "shop", "tr-crit")
+    assert ei.value.details["site"] == "red_team_critic"
+    level_family = [a for a in ei.value.details["attempts"] if a["thinking_level"]]
+    assert level_family and {(a["cap_sent"], a["thinking_level"], a["limit_raises_cap"]) for a in level_family} == {
+        (32768, "HIGH", False)}
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="a lead decomposition whose every model answer is cut off must not silently return a deterministic 3-wave WBS",
-)
-def test_xfail_cut_off_lead_must_not_use_deterministic_fallback(monkeypatch):
+def test_cut_off_lead_must_not_use_deterministic_fallback(monkeypatch):
+    """A lead whose every model answer is cut off stops the developer stage; it never returns the generic plan."""
     _set_all_high(monkeypatch)
     from developer_agent.lead_orchestrator import LeadDeveloperOrchestrator
 
     fake = _ScriptedGenai([_max_tokens_resp('{"tasks": [{"task_id": "t1"')])
     lead = LeadDeveloperOrchestrator(genai_client=fake, model_name="gemini-4-neon")
-    lead.decompose_specification("shop", "Build an API", [])
+    from llm_cutoff import ModelOutputTruncatedError
+    with pytest.raises(ModelOutputTruncatedError) as ei:
+        lead.decompose_specification("shop", "Build an API", [])
+    assert ei.value.details["site"] == "lead_orchestrator"
+    assert {a["outcome"] for a in ei.value.details["attempts"]} == {"TRUNCATED"}
     assert not (lead.last_model_provenance or {}).get("deterministic")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="an ordinary junior whose answers are cut off must not return SUCCEEDED with missing files or report partial JSON as JSON.OUTPUT_INVALID",
-)
-def test_xfail_cut_off_ordinary_junior_empty_partial_and_mix(monkeypatch):
+@pytest.mark.parametrize("texts", [
+    [None],                                                             # thinking consumed the whole bound
+    ['{"files": {"apps/shop/main.py": "x'],                             # partial JSON
+    [None, '{"files": {"apps/shop/main.py": "x', None, None],           # a mix of both
+], ids=["empty", "partial", "mix"])
+def test_cut_off_ordinary_junior_never_succeeds_and_is_never_named_invalid_json(monkeypatch, texts):
+    """An ordinary junior whose every answer is cut off ends as the cut-off error: never SUCCEEDED with its files
+    missing, never JSON.OUTPUT_INVALID."""
     _set_all_high(monkeypatch)
-    from shared.diagnostics import StageError
-
-    def silent_or_misnamed_end(fake):
-        try:
-            res = _run_junior(monkeypatch, fake, model="gemini-4-neon", persona="BACKEND_ENGINEER", intent=False)
-        except StageError as err:
-            return any(d.code == "JSON.OUTPUT_INVALID" for d in err.report.diagnostics)
-        return res.status == "SUCCEEDED" and "apps/shop/main.py" not in res.files
-
-    problems = []
-    # Case 1: thinking consumed the bound -> empty text -> must not SUCCEED with missing assigned files
-    if silent_or_misnamed_end(_ScriptedGenai([_max_tokens_resp(None, thoughts=32768, answer=0)])):
-        problems.append("empty")
-    # Case 2: partial JSON -> must not report JSON.OUTPUT_INVALID for a truncated answer. Today: the JSON re-ask at
-    # the same 32,768 bound, 4 calls in all, then JSON.OUTPUT_INVALID.
-    if silent_or_misnamed_end(_ScriptedGenai([_max_tokens_resp('{"files": {"apps/shop/main.py": "x')])):
-        problems.append("partial")
-    # Case 3: mix of empty and partial MAX_TOKENS answers
-    if silent_or_misnamed_end(_ScriptedGenai([
-        _max_tokens_resp(None, thoughts=32768, answer=0),
-        _max_tokens_resp('{"files": {"apps/shop/main.py": "x'),
-        _max_tokens_resp(None, thoughts=32768, answer=0),
-        _max_tokens_resp(None, thoughts=32768, answer=0),
-    ])):
-        problems.append("mix")
-    assert problems == []
+    from llm_cutoff import ModelOutputTruncatedError
+    fake = _ScriptedGenai([_max_tokens_resp(t, thoughts=32768 if t is None else 16000, answer=0 if t is None else 300)
+                           for t in texts])
+    with pytest.raises(ModelOutputTruncatedError) as ei:
+        _run_junior(monkeypatch, fake, model="gemini-4-neon", persona="BACKEND_ENGINEER", intent=False)
+    attempts = ei.value.details["attempts"]
+    assert ei.value.details["site"] == "swarm_junior" and len(fake.calls) == len(attempts) == 4
+    assert {a["outcome"] for a in attempts} == {"TRUNCATED"}
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="the IaC-intent junior's first-call bound at HIGH thinking must exceed the 16,384-token HIGH thinking reserve",
-)
-def test_xfail_iac_intent_junior_first_call_needs_answer_room_at_high(monkeypatch):
+def test_iac_intent_junior_first_call_has_answer_room_at_high(monkeypatch):
     _set_all_high(monkeypatch)
     fake = _ScriptedGenai([sdk_response(_VALID_INTENT_JSON)])
     _run_junior(monkeypatch, fake, model="gemini-4-neon", persona="IAC_ENGINEER", intent=True)
     assert _cfg(fake.calls[0])["max_output_tokens"] > 16_384
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="a cut-off FinOps advisor answer (finishReason MAX_TOKENS) must not be stored as READY",
-)
-def test_xfail_cut_off_finops_advisor_must_not_be_ready(monkeypatch, finops_path):
+def test_cut_off_finops_advice_is_never_shown(monkeypatch, finops_path):
+    """A cut-off sentence is not advice: the card gets the typed note and no text."""
     _set_all_high(monkeypatch)
     import finops_advisor as fa
     S = _settings_mod()
@@ -796,49 +768,40 @@ def test_xfail_cut_off_finops_advisor_must_not_be_ready(monkeypatch, finops_path
     card = fa.FinopsAdvisor("mock-stackvend-project", session=sess, read=lambda **k: ps).recommend(
         db, "appr-cut", "shop", 120.0, 100.0,
     )
-    assert card[fa.FIELD_STATUS] != fa.STATUS_READY
+    assert (card[fa.FIELD_STATUS], card[fa.FIELD_NOTE]) == (fa.STATUS_UNAVAILABLE, fa.NOTE_TRUNCATED)
+    assert fa.FIELD_TEXT not in card and "maxOutputTokens 16640" in card[fa.FIELD_ERROR]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="cut-off answers must not be used by compliance rewriter or domain map, and an all-truncated architect must not raise ARCHITECT_NO_MODEL_RESPONSE",
-)
-def test_xfail_cut_off_compliance_domain_map_and_architect_misnaming(monkeypatch):
+def test_cut_off_compliance_rewriter_domain_map_and_architect_stop_typed(monkeypatch):
+    """A cut-off rewrite, domain section or plan stops its stage with the typed cut-off error; its text is not used."""
     _set_all_high(monkeypatch)
     monkeypatch.setenv("PROJECT_ID", "")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.setitem(sys.modules, "vertexai", None)
+    from llm_cutoff import ModelOutputTruncatedError
 
-    problems = []
     from compliance_agent import handler as ch
-    comp_fake = _ScriptedGenai([_max_tokens_resp("# Remediated\n" + "Private VPC with Cloud NAT. " * 6)])
     comp = ch.ComplianceAgentHandler()
-    comp.genai_client = comp_fake
+    comp.genai_client = _ScriptedGenai([_max_tokens_resp("# Remediated\n" + "Private VPC with Cloud NAT. " * 6)])
     comp.model_name = "gemini-4-neon"
-    rem, _dag = comp.remediate_conflicts(["Folder enforces vmExternalIpAccess"], "# Plan\nPublic VM.", [], {})
-    if rem.startswith("# Remediated"):
-        problems.append("compliance rewriter used the cut-off text")
+    with pytest.raises(ModelOutputTruncatedError) as ei:
+        comp.remediate_conflicts(["Folder enforces vmExternalIpAccess"], "# Plan\nPublic VM.", [], {})
+    assert (ei.value.stage, ei.value.details["site"]) == ("compliance", "compliance.rewriter")
 
     from architect_agent.spec_decomposer import ChunkedSpecDecomposer
     map_fake = _ScriptedGenai([_max_tokens_resp('{"domain": "Auth", "services": ["auth"')])
-    dec = ChunkedSpecDecomposer(genai_client=map_fake, model_name="gemini-4-neon")
-    sub = dec.map_domain_subplan({"domain_title": "Auth", "content": "Auth service"}, "shop", "Summary")
-    if sub == dec._fallback_domain_subplan("Auth", "shop"):
-        problems.append("domain map fell back silently")
+    with pytest.raises(ModelOutputTruncatedError) as ei:
+        ChunkedSpecDecomposer(genai_client=map_fake, model_name="gemini-4-neon").map_domain_subplan(
+            {"domain_title": "Auth", "content": "Auth service"}, "shop", "Summary")
+    assert (ei.value.stage, ei.value.details["site"]) == ("architect", "architect.domain_map")
 
-    # Today every architect model (neon, hydrogen, flash, carbon) is cut off, the deterministic fallback plan goes on
-    # (this test runs with consensus off; with it on, IPAM and the critic cascade would still run on the fallback),
-    # and the outer call then raises ARCHITECT_NO_MODEL_RESPONSE: typed, but under the wrong name.
-    from gate_errors import GateUnavailableError
-    arch_fake = _ScriptedGenai([_max_tokens_resp('{"product_id": "shop"')])
-    _ah, arch = _new_architect(monkeypatch, arch_fake, model="gemini-4-neon", consensus=False)
-    try:
+    _ah, arch = _new_architect(monkeypatch, _ScriptedGenai([_max_tokens_resp('{"product_id": "shop"')]),
+                               model="gemini-4-neon", consensus=False)
+    with pytest.raises(ModelOutputTruncatedError) as ei:
         arch.decompose(spec_text="Build a service", product_id="shop", trace_id="tr-x")
-    except GateUnavailableError as err:
-        if err.reason == "ARCHITECT_NO_MODEL_RESPONSE":
-            problems.append("architect cut-off named ARCHITECT_NO_MODEL_RESPONSE")
-    assert problems == []
+    assert (ei.value.stage, ei.value.details["site"]) == ("architect", "architect.decompose")
+    level_attempts = [a for a in ei.value.details["attempts"] if a["thinking_level"]]
+    assert level_attempts and all(a["cap_sent"] == 32768 for a in level_attempts)
 
 
 # ================================================================================================
@@ -899,5 +862,5 @@ def test_default_levels_keep_todays_bounds_unchanged(monkeypatch, finops_path):
     }
     intent_fake = _ScriptedGenai([sdk_response(_VALID_INTENT_JSON)])
     _run_junior(monkeypatch, intent_fake, model=model, persona="IAC_ENGINEER", intent=True)
-    assert _cfg(intent_fake.calls[0])["max_output_tokens"] == 16_384
+    assert _cfg(intent_fake.calls[0])["max_output_tokens"] == 20_480
     assert _cfg(intent_fake.calls[0])["thinking_config"] == {"thinking_level": "MEDIUM"}

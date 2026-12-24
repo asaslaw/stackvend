@@ -32,11 +32,29 @@ resource "google_cloud_run_v2_service" "app" {
   launch_stage = (!var.allow_unauthenticated && var.enable_direct_iap) ? "BETA" : null
   iap_enabled  = (!var.allow_unauthenticated && var.enable_direct_iap)
 
+  # StackVend PUSH-RECEIVER-INTERNAL (P10-FD281): on a receiver the invoker IAM check is stated, so an apply turns it back
+  # on if someone switched it off; null = not set, as before, for every other service.
+  invoker_iam_disabled = var.push_receiver ? false : null
+
   # StackVend FD-4I (lane 19 L19-5a): a private service with zero invokers fails at plan, loudly (never widened).
   lifecycle {
     precondition {
-      condition     = var.allow_unauthenticated || length(var.authorized_invoker_members) > 0
+      condition     = var.allow_unauthenticated || length(var.authorized_invoker_members) > 0 || (var.push_receiver && length(var.push_service_accounts) > 0)
       error_message = "A private Cloud Run service (allow_unauthenticated = false) needs at least one authorized_invoker_members entry; StackVend never widens it to allAuthenticatedUsers."
+    }
+    # StackVend PUSH-RECEIVER-INTERNAL (P10-FD281): a push receiver is internal, IAM-only and invoked by its push
+    # identities alone. These are build-time guards; the apply-time compliance gate checks the planned values itself.
+    precondition {
+      condition     = !var.push_receiver || (!var.allow_unauthenticated && !var.enable_direct_iap && length(var.authorized_invoker_members) == 0)
+      error_message = "A push receiver (push_receiver = true) is private without IAP and takes no authorized_invoker_members: set allow_unauthenticated = false, enable_direct_iap = false and authorized_invoker_members = []."
+    }
+    precondition {
+      condition     = !var.push_receiver || var.ingress == "INGRESS_TRAFFIC_INTERNAL_ONLY"
+      error_message = "A push receiver (push_receiver = true) must set ingress = INGRESS_TRAFFIC_INTERNAL_ONLY."
+    }
+    precondition {
+      condition     = !var.push_receiver || length(var.push_service_accounts) > 0
+      error_message = "A push receiver (push_receiver = true) needs at least one push_service_accounts entry: its push identity is its only invoker."
     }
   }
 

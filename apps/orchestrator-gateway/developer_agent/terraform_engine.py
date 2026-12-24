@@ -158,6 +158,34 @@ def topology_secondary_labels(topology: Any) -> List[str]:
     return [topology.label(n) for n in names]
 
 
+# PUSH-RECEIVER-INTERNAL (FD-281 option A, owner 2026-12-17): the ingress of a push receiver, for both private modes
+# (Pub/Sub push to the service's run.app URL is internal traffic). The one constant.
+RECEIVER_INGRESS = "INGRESS_TRAFFIC_INTERNAL_ONLY"
+
+
+def push_receiver_names(topology: Any, allow_unauthenticated: Any, typed_iac: bool) -> Tuple[str, ...]:
+    """The topology's push-only services when this render makes them internal receivers: a private workload (exactly
+    False) on the typed-intent path, whose push identities the platform knows. () = every module call as before."""
+    if topology is None or allow_unauthenticated is not False or not typed_iac:
+        return ()
+    return topology.push_receivers()
+
+
+def _secondary_access_lines(is_receiver: bool, iap_line: str) -> str:
+    """The access inputs of one synthesized Cloud Run secondary. A push receiver gets literals, never the workload's
+    access variables (a root tfvars change cannot open it), and no IAP project number; the caller adds its
+    push_service_accounts right after."""
+    if not is_receiver:
+        return ("  allow_unauthenticated = var.allow_unauthenticated\n"
+                "  enable_direct_iap     = var.enable_direct_iap\n"
+                "  authorized_invoker_members = var.authorized_invoker_members\n" + iap_line)
+    return ("  allow_unauthenticated = false\n"
+            "  enable_direct_iap     = false\n"
+            "  authorized_invoker_members = []\n"
+            f"  ingress               = {hcl_quoted(RECEIVER_INGRESS)}\n"
+            "  push_receiver         = true\n")
+
+
 def services_tf_skip_addresses(files: Mapping[str, str], existing_files: Optional[Mapping[str, str]]) -> FrozenSet[str]:
     """TI-1: exact root addresses of golden compute modules that a repository file still in the tree (byte-identical,
     before assembly) declares. services.tf itself is excluded: it is the platform's own render and is re-rendered.
@@ -207,8 +235,13 @@ def reconcile_multi_service_declarations(
     deployed_files: Optional[Mapping[str, str]] = None,
     repository_keys: Iterable[str] = (),
     app_admin_emails: Optional[Iterable[str]] = None,
+    receivers_out: Optional[List[str]] = None,
 ) -> None:
     """
+    PUSH-RECEIVER-INTERNAL: a topology Cloud Run secondary that is a push receiver (`push_receiver_names`: private,
+    `typed_iac`) is rendered internal-only, without IAP and without the workload's invokers. `receivers_out` (a list
+    the caller owns) receives the module labels rendered so; None = nothing recorded. Every other call is unchanged.
+
     APP-ADMIN-IAP-CONTRACT: `app_admin_emails` not None (a Direct IAP Cloud Run workload) adds
     `STACKVEND_APP_ADMIN_EMAILS = jsonencode(var.app_admin_emails)` to the `env_vars` of every Cloud Run secondary this
     call synthesizes (event-worker / gce-worker secondaries are not Cloud Run services). None = today's output, byte
@@ -397,6 +430,7 @@ def reconcile_multi_service_declarations(
     canonical_modules = []
     secondary_cmek_line = f"  encryption_key        = {CMEK_KEY_REFERENCE}\n" if _wants_cmek(regulated) else ""
     secondary_iap_line = iap_project_number_line(allow_unauthenticated, enable_direct_iap)   # IAP-GATE-KNOWN-MEMBER
+    receivers = push_receiver_names(topology, allow_unauthenticated, typed_iac)   # PUSH-RECEIVER-INTERNAL
     for s_name in secondary_service_names[:needed_extra_services]:
         clean_s_name = s_name.replace("_", "-")
         gcp_svc_name = clean_s_name
@@ -426,6 +460,7 @@ def reconcile_multi_service_declarations(
         s_label = f"compute_{clean_s_name.replace('-', '_')}"
         s_push_line = (push_service_accounts_line((push_identities or {}).get(f"module.{s_label}"))
                        if topology is not None else "")
+        s_access_lines = _secondary_access_lines(clean_s_name in receivers, secondary_iap_line)
 
         mod_block = f"""module "{s_label}" {{
   source                = "../modules/compute-cloudrun"
@@ -441,10 +476,7 @@ def reconcile_multi_service_declarations(
   min_instances         = {s_min}
   max_instances         = {s_max}
   cpu_idle              = {s_cpu_idle}
-  allow_unauthenticated = var.allow_unauthenticated
-  enable_direct_iap     = var.enable_direct_iap
-  authorized_invoker_members = var.authorized_invoker_members
-{secondary_iap_line}{s_push_line}  cpu_limit             = var.cpu_limit
+{s_access_lines}{s_push_line}  cpu_limit             = var.cpu_limit
   memory_limit          = var.memory_limit
 {s_connector_line}  env_vars              = {svc_env_vars_expr}
 {secondary_cmek_line}
@@ -470,6 +502,7 @@ def reconcile_multi_service_declarations(
     # the topology path (TI-1), rendered into services.tf.
     services_blocks: List[str] = []
     synthesized_labels = set()
+    receiver_labels = {topology.label(n) for n in receivers} if receivers else set()
     for mod_block in canonical_modules:
         label = mod_block.split('"', 2)[1]
         synthesized_labels.add(label)
@@ -490,8 +523,11 @@ def reconcile_multi_service_declarations(
             append_text(files, custom_key, mod_block)
         elif key in (services_tf_skip or ()):
             logger.info(f"TI-1: {key} is declared by a repository file; not rendered into {SERVICES_TF}")
+            receiver_labels.discard(label)   # kept as the repository wrote it: not a receiver render
         else:
             services_blocks.append(mod_block)
+    if receivers_out is not None:
+        receivers_out.extend(sorted(receiver_labels & synthesized_labels))
     if topology is not None and (services_blocks or SERVICES_TF in files):
         # TI-1: the whole file is the platform's render (a prior run's services.tf is replaced, never appended to)
         files[SERVICES_TF] = "\n\n".join([SERVICES_TF_HEADER] + [b.rstrip("\n") for b in services_blocks]) + "\n"

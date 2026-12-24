@@ -79,7 +79,8 @@ subscriptions (PUSH_FAILING, then PUSH_NO_TRAFFIC, PUSH_REFUSED_IAP_LIMIT, PUSH_
 subscriptions are not part of it. The verdicts:
   PUSH_DELIVERED          a non-zero count with response_class "ack"
   PUSH_REFUSED_IAP_LIMIT  every non-zero count is exactly (remote_server_4xx, auth_required_401) and the service has
-                          iapEnabled true: Pub/Sub's push token is refused by IAP (the documented PUSH-IAP-LIMIT)
+                          iapEnabled true: Pub/Sub's push token is refused by IAP (the push targets a service behind
+                          IAP, not an internal push receiver)
   PUSH_FAILING            any other non-ack answer (an unknown class counts as non-ack)
   PUSH_NO_TRAFFIC         no non-zero count, also after one re-read 5 minutes later (inside --timeout-min)
   PUSH_NOT_CHECKED        the listing is complete and no push subscription delivers to a confirmed service
@@ -87,11 +88,11 @@ A refused read is ERROR (permission denied), a 403 whose google.rpc.ErrorInfo re
 API_NOT_ENABLED, and any read that cannot decide (no answer, 429 or a 5xx three times, another 4xx, an answer of
 another shape, a series without its project or subscription label, more than 20 pages) is PUBSUB_API_UNAVAILABLE or
 MONITORING_API_UNAVAILABLE: exit 5, the RESULT token `ERROR (push: <class>)`, never a verdict. The RESULT line carries
-the verdict; when the push result sets the exit code it leads (`FAIL (PUSH_FAILING), health ...`,
-`DEPLOYED, PUSH_REFUSED_IAP_LIMIT, health ...`), otherwise it ends the line (`PASS, PUSH_DELIVERED`).
-PUSH_FAILING exits 4. --expect-push (gate runs; implies --push-checks) also makes PUSH_NO_TRAFFIC and PUSH_NOT_CHECKED
-exit 4 and PUSH_REFUSED_IAP_LIMIT exit 7.
-A push result never lowers a worse exit: 4 > 5 > 7 > 6 > 0.
+the verdict; when the push result sets the exit code it leads (`FAIL (PUSH_FAILING), health ...`), otherwise it ends
+the line (`PASS, PUSH_DELIVERED`).
+PUSH_FAILING exits 4. --expect-push (gate runs; implies --push-checks) makes every verdict but PUSH_DELIVERED exit 4:
+also PUSH_REFUSED_IAP_LIMIT, PUSH_NO_TRAFFIC and PUSH_NOT_CHECKED.
+A push result never lowers a worse exit: 4 > 5 > 6 > 0.
 
 Printing: everything goes through one writer that drops non-printable characters except newline, and every field
 taken from a record or a response is also put on one line, so no answer can forge a line such as `RESULT: PASS`. A
@@ -119,10 +120,9 @@ refused or not confirmed, or ACCESS_RECORD_MISMATCH; 5 prerequisite missing (gcl
 records, the managed folder or the child project), RECORD_VALUE_REFUSED, CLOUD_RUN_API_UNAVAILABLE,
 ANCESTRY_UNAVAILABLE or API_ANSWER_TOO_LARGE; 6 deployed, health not probed
 (PRIVATE_IAP with IAP shown in front, PRIVATE_IAM with a user login, or no access record and a private answer).
-With --push-checks: 4 also for PUSH_FAILING (and, with --expect-push, PUSH_NO_TRAFFIC and PUSH_NOT_CHECKED); 5 also for
-a refused or failed push read (roles/pubsub.viewer + roles/monitoring.viewer in the child project); 7 deployed, a
-documented limitation measured (PUSH_REFUSED_IAP_LIMIT with --expect-push, until the internal push receiver ships).
-Precedence 4 > 5 > 7 > 6 > 0.
+With --push-checks: 4 also for PUSH_FAILING (and, with --expect-push, for every verdict but PUSH_DELIVERED); 5 also for
+a refused or failed push read (roles/pubsub.viewer + roles/monitoring.viewer in the child project).
+Precedence 4 > 5 > 6 > 0. 7 is reserved (deployed, a documented limitation measured); no check returns it today.
 """
 import argparse
 import base64
@@ -138,9 +138,9 @@ import urllib.parse
 
 EXIT_PASS, EXIT_FAILED, EXIT_USAGE, EXIT_TIMEOUT, EXIT_PROBE, EXIT_PREREQ, EXIT_NOT_PROBED = (
     0, 1, 2, 3, 4, 5, 6)
-EXIT_KNOWN_LIMITATION = 7   # FD-281: deployed, a documented limitation measured (PUSH_REFUSED_IAP_LIMIT, --expect-push)
+EXIT_KNOWN_LIMITATION = 7   # reserved: deployed, a documented limitation measured; no verdict returns it (FD-281 option A)
 # FD-281: the exit codes a deployed run can end with, worst first; a later check never lowers an earlier, worse one
-EXIT_PRECEDENCE = (EXIT_PROBE, EXIT_PREREQ, EXIT_KNOWN_LIMITATION, EXIT_NOT_PROBED, EXIT_PASS)
+EXIT_PRECEDENCE = (EXIT_PROBE, EXIT_PREREQ, EXIT_NOT_PROBED, EXIT_PASS)
 
 FIRESTORE = "https://firestore.googleapis.com/v1"
 WORKFLOWS = "https://workflowexecutions.googleapis.com/v1"
@@ -488,20 +488,17 @@ def push_pairs_text(pairs):
 
 def push_exit(verdict, expect_push):
     """FD-281: the exit code a push verdict asks for. PUSH_FAILING is a failure (4) either way; only --expect-push
-    (a gate run) makes no traffic or no checked subscription a failure, and the IAP limit exit 7."""
+    (a gate run) makes every other verdict than PUSH_DELIVERED a failure too, a push IAP refuses included: a private
+    app's push has its own internal receiver service, so no verdict is a known limitation (7) any more."""
     if verdict == PUSH_FAILING:
         return EXIT_PROBE
-    if not expect_push:
+    if not expect_push or verdict == PUSH_DELIVERED:
         return EXIT_PASS
-    if verdict in (PUSH_NO_TRAFFIC, PUSH_NOT_CHECKED):
-        return EXIT_PROBE
-    if verdict == PUSH_REFUSED_IAP_LIMIT:
-        return EXIT_KNOWN_LIMITATION
-    return EXIT_PASS
+    return EXIT_PROBE
 
 
 def worse_exit(a, b):
-    """FD-281: the worse of two exit codes by EXIT_PRECEDENCE (4 > 5 > 7 > 6 > 0); a code outside it is kept."""
+    """FD-281: the worse of two exit codes by EXIT_PRECEDENCE (4 > 5 > 6 > 0); a code outside it is kept."""
     def rank(code):
         return EXIT_PRECEDENCE.index(code) if code in EXIT_PRECEDENCE else -1
     return a if rank(a) <= rank(b) else b
@@ -1813,12 +1810,11 @@ def health_result(f, state):
 
 def combined_result(health_text, health_code, push, push_code):
     """FD-281: the RESULT text with the push verdict. When the push result sets the exit code (it is worse than
-    health's), it leads: `FAIL (<push verdict>), health <health result>` (4), `ERROR (push: <class>), health ...` (5)
-    or `DEPLOYED, PUSH_REFUSED_IAP_LIMIT, health ...` (7), so no RESULT starting with PASS has a non-zero exit.
-    Otherwise `<health result>, <push verdict>`."""
-    leads = push_code in (EXIT_PROBE, EXIT_PREREQ, EXIT_KNOWN_LIMITATION)
+    health's), it leads: `FAIL (<push verdict>), health <health result>` (4) or `ERROR (push: <class>), health ...`
+    (5), so no RESULT starting with PASS has a non-zero exit. Otherwise `<health result>, <push verdict>`."""
+    leads = push_code in (EXIT_PROBE, EXIT_PREREQ)
     if leads and worse_exit(health_code, push_code) != health_code:
-        lead = {EXIT_PROBE: f"FAIL ({push})", EXIT_PREREQ: push, EXIT_KNOWN_LIMITATION: f"DEPLOYED, {push}"}[push_code]
+        lead = {EXIT_PROBE: f"FAIL ({push})", EXIT_PREREQ: push}[push_code]
         return f"{lead}, health {health_text}"
     return f"{health_text}, {push}"
 

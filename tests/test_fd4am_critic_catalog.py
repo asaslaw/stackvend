@@ -177,8 +177,8 @@ def recorded_critic(monkeypatch):
     monkeypatch.setattr(settings_mod, "get_platform_settings", _no_settings)
     monkeypatch.setattr(rtc, "get_model_cascade_for_agent", lambda *a, **kw: ["fake-critic"])
     client = MagicMock()
-    client.models.generate_content.return_value = SimpleNamespace(text=json.dumps(_CRITIQUE), candidates=[],
-                                                                  usage_metadata=None)
+    client.models.generate_content.return_value = SimpleNamespace(
+        text=json.dumps(_CRITIQUE), candidates=[SimpleNamespace(finish_reason="STOP")], usage_metadata=None)
     return rtc.RedTeamCritic(genai_client=client, model_name="fake-critic"), client
 
 

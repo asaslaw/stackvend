@@ -215,7 +215,8 @@ class _FakeDoc:
         self.store, self.path = store, path
 
     def get(self):
-        return SimpleNamespace(exists=False, to_dict=lambda: {})
+        # the workload document exists (intake writes it); every other document is absent
+        return SimpleNamespace(exists=self.path.startswith("workloads/"), to_dict=lambda: {})
 
     def set(self, data, merge=False):
         self.store.setdefault(self.path, []).append(data)
@@ -277,7 +278,8 @@ def test_architect_stage_trace_written_with_raw_model_output(architect):
                       "service_topology": {"services": [{"name": "p2", "kind": "cloudrun"}],   # lane 10
                                            "primary_service": "p2"}})
     client = MagicMock()
-    client.models.generate_content.return_value = SimpleNamespace(text=raw, candidates=[], usage_metadata=None)
+    client.models.generate_content.return_value = SimpleNamespace(text=raw,
+                                                                  candidates=[SimpleNamespace(finish_reason="STOP")], usage_metadata=None)
     agent.genai_client = client
 
     agent.decompose(spec_text="Build a todo API on Cloud Run", product_id="p2", trace_id="t2")

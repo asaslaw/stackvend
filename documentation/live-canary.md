@@ -4,7 +4,7 @@
 
 The local checks (the test suite, [Test a Spec Locally](test-a-spec-locally.md)) stop at a validated tree. Some faults only show up on a live install: a cold validate service, the QA sandbox job, the container build, the apply and the rollout. The canary covers those.
 
-**When to run it:** after every deploy to a dev install, and before a release candidate is cut. A release candidate waits until example 01 passes the canary on every dev install; release gates add `--expect-push` (see [Push delivery checks](#push-delivery-checks---push-checks-opt-in)), where exit 7 (pushes refused by IAP, the known limitation of the default **Private: Google sign-in (IAP)** mode) counts as a pass until that limitation lifts. Run it only on a workload whose code and Terraform you trust, such as the examples: the canary sends requests to the workload's own service, and the workload's Terraform decides that service's URL and who may call it.
+**When to run it:** after every deploy to a dev install, and before a release candidate is cut. A release candidate waits until example 01 passes the canary on every dev install; release gates add `--expect-push` (see [Push delivery checks](#push-delivery-checks---push-checks-opt-in)), where only `PUSH_DELIVERED` passes. Run it only on a workload whose code and Terraform you trust, such as the examples: the canary sends requests to the workload's own service, and the workload's Terraform decides that service's URL and who may call it.
 
 ## Prerequisites
 
@@ -190,13 +190,13 @@ child project, or `roles/viewer` there) the canary asks Google whether Pub/Sub d
 | Verdict | What it means |
 | :--- | :--- |
 | `PUSH_DELIVERED` | The workload acknowledged at least one push (answer class `ack`). Failed pushes beside it do not change this verdict; the `push` line lists the answer classes and codes with their counts. |
-| `PUSH_REFUSED_IAP_LIMIT` | Every push was refused with `auth_required_401` by a service behind IAP: the known limitation of a **Private: Google sign-in (IAP)** workload ([known limitations](known-limitations.md)). |
+| `PUSH_REFUSED_IAP_LIMIT` | Every push was refused with `auth_required_401` by a service behind IAP: the push targets a service behind **Private: Google sign-in (IAP)** instead of a push receiver, for example in an app that has not had a full rebuild since it became private ([known limitations](known-limitations.md)). |
 | `PUSH_FAILING` | No push was acknowledged, and an answer was something other than IAP's `auth_required_401` (for example another 4xx or 5xx, a timeout, an unreachable endpoint, or a 401 from a service without IAP) (exit 4). |
 | `PUSH_NO_TRAFFIC` | No push was counted in the window, also after one re-read (skipped when `--timeout-min` leaves no time). Send a valid event first and wait about 4 minutes (the metric can lag by 2 minutes). |
 | `PUSH_NOT_CHECKED` | No push subscription delivers to the workload's services. |
 
-`--expect-push` (implies `--push-checks`) is for release gates: `PUSH_NO_TRAFFIC` and `PUSH_NOT_CHECKED` also fail
-(exit 4), and `PUSH_REFUSED_IAP_LIMIT` ends with exit 7. A read that cannot decide (permission denied, the API not
+`--expect-push` (implies `--push-checks`) is for release gates: every verdict other than `PUSH_DELIVERED` fails
+(exit 4). Without it, `PUSH_REFUSED_IAP_LIMIT`, `PUSH_NO_TRAFFIC` and `PUSH_NOT_CHECKED` are only reported. A read that cannot decide (permission denied, the API not
 enabled in the child project, an answer of another shape) is an error (exit 5), never a verdict. Nothing is ever sent
 to a push endpoint, and nothing the workload wrote is used as evidence.
 
@@ -208,12 +208,12 @@ to a push endpoint, and nothing the workload wrote is used as evidence.
 | 1 | The pipeline failed (typed error printed) |
 | 2 | Usage error, or `--product-id` already exists |
 | 3 | Timed out (`--timeout-min`), or nothing was submitted within `--submit-wait-min` |
-| 4 | The run succeeded, but: the health check failed; a `PRIVATE_IAP` service is not behind IAP; no service URL was reported; the recorded URL is not a plain `https://<host>` on `run.app` (`SERVICE_URL_REFUSED`); the complete Cloud Run listing holds no matching service, the child project is not in the managed-workloads folder, or the record names no child project (`SERVICE_URL_NOT_CONFIRMED`); a `PRIVATE_IAM` service is public by its answer, its invoker setting or its IAM policy, or a Google sign-in redirect comes from a service without `iapEnabled` (`ACCESS_RECORD_MISMATCH`); with `--push-checks`, `PUSH_FAILING` (with `--expect-push` also `PUSH_NO_TRAFFIC` and `PUSH_NOT_CHECKED`) |
+| 4 | The run succeeded, but: the health check failed; a `PRIVATE_IAP` service is not behind IAP; no service URL was reported; the recorded URL is not a plain `https://<host>` on `run.app` (`SERVICE_URL_REFUSED`); the complete Cloud Run listing holds no matching service, the child project is not in the managed-workloads folder, or the record names no child project (`SERVICE_URL_NOT_CONFIRMED`); a `PRIVATE_IAM` service is public by its answer, its invoker setting or its IAM policy, or a Google sign-in redirect comes from a service without `iapEnabled` (`ACCESS_RECORD_MISMATCH`); with `--push-checks`, `PUSH_FAILING` (with `--expect-push`, every verdict other than `PUSH_DELIVERED`) |
 | 5 | A prerequisite is missing: a tool, a `gcloud` login, read access to the records, to the host's vending service, or to the child project (its ancestry, its Cloud Run services, a service's IAM policy; with `--child-checks`, also Cloud Logging): `ERROR (permission denied)`; the managed-workloads folder cannot be read from the vending service (`MANAGED_FOLDER_UNKNOWN`); the child project's ancestry or its Cloud Run listing cannot be read (`ANCESTRY_UNAVAILABLE`, `CLOUD_RUN_API_UNAVAILABLE`: no answer, 429 and 5xx are tried three times, any other error is reported at once with its HTTP code); a Google API answer larger than 16 MiB (`API_ANSWER_TOO_LARGE`); or a record value is not plain text in its exact format (`RECORD_VALUE_REFUSED`); with `--push-checks`, a push read that is refused or cannot decide (`ERROR (push: ...)`) |
 | 6 | Deployed, health not probed from the command line: `HEALTH_NOT_PROBED_PRIVATE_IAP` (IAP is in front; check `/health` in a browser), `HEALTH_NOT_PROBED_PRIVATE_IAM` (no audience-bound token: a user login, or a token bound to another audience) or `HEALTH_NOT_PROBED_NO_ACCESS_RECORD` (the record has no access mode and the service refused the anonymous request) |
-| 7 | With `--expect-push`: deployed, and a documented limitation was measured (`PUSH_REFUSED_IAP_LIMIT`) |
+| 7 | Reserved (deployed, and a documented limitation was measured); no check returns it today |
 
-When more than one check sets an exit code, the worse one wins, in this order: 4, 5, 7, 6, 0. A push result never lowers a worse exit: for example, a `PRIVATE_IAP` workload whose `/health` is not probed (6) and whose pushes IAP refuses ends with 7 under `--expect-push`, and with 6 without it.
+When more than one check sets an exit code, the worse one wins, in this order: 4, 5, 6, 0. A push result never lowers a worse exit: for example, a `PRIVATE_IAP` workload whose `/health` is not probed (6) and whose pushes IAP refuses ends with 4 under `--expect-push`, and with 6 without it.
 
 ## After the canary
 

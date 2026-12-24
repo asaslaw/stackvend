@@ -142,6 +142,7 @@ TIMEOUT = "TIMEOUT"
 ERROR = "ERROR"
 NO_STAGE_BUDGET = "NO_STAGE_BUDGET"
 OUTPUT_REJECTED = "OUTPUT_REJECTED"   # manual mode: the model answered in time, the caller rejected the content
+TRUNCATED = "TRUNCATED"               # manual mode: the answer was cut off at its output limit (CallWalk.cut_off)
 USAGE_NONE = "NONE"          # the provider answered nothing billable (transient status, error)
 USAGE_REPORTED = "REPORTED"  # the response's usage_metadata was recorded
 USAGE_UNKNOWN = "UNKNOWN"    # abandoned with no response: billing unknown
@@ -186,12 +187,16 @@ class CallAttempt:
     # total - prompt), so a ledger counts each where it belongs
     prompt_tokens: Optional[int] = None
     output_tokens: Optional[int] = None
+    cut_off: Optional[Dict[str, Any]] = None   # CUTOFF-TYPED-END: a TRUNCATED attempt's numbers (llm_cutoff record)
 
     def to_dict(self) -> Dict[str, Any]:
-        return {"model": self.model, "outcome": self.outcome,
-                "timeout_s": None if self.timeout_s is None else round(self.timeout_s, 1),
-                "elapsed_s": round(self.elapsed_s, 2), "usage": self.usage, "billed_tokens": self.billed_tokens,
-                "prompt_tokens": self.prompt_tokens, "output_tokens": self.output_tokens, "late": self.late}
+        d = {"model": self.model, "outcome": self.outcome,
+             "timeout_s": None if self.timeout_s is None else round(self.timeout_s, 1),
+             "elapsed_s": round(self.elapsed_s, 2), "usage": self.usage, "billed_tokens": self.billed_tokens,
+             "prompt_tokens": self.prompt_tokens, "output_tokens": self.output_tokens, "late": self.late}
+        if self.outcome == TRUNCATED:   # every other outcome keeps exactly the keys above
+            d["cut_off"] = self.cut_off
+        return d
 
 
 @dataclass
@@ -203,9 +208,17 @@ class CallPlan:
     started: float = 0.0
 
 
+def _cut_off_text(attempt: CallAttempt) -> str:
+    if attempt.outcome != TRUNCATED or not attempt.cut_off:
+        return ""
+    n = attempt.cut_off
+    return f" (cap {n.get('cap_sent')}; thinking {n.get('thoughts_tokens')}, answer {n.get('answer_tokens')})"
+
+
 def _attempts_text(attempts: Sequence[CallAttempt]) -> str:
     return "; ".join(f"{a.model}: {a.outcome}" + (f" after {a.elapsed_s:.1f}s" if a.outcome != NO_STAGE_BUDGET else "")
-                     + (f" (timeout {a.timeout_s:.0f}s)" if a.timeout_s else "") for a in attempts) or "no attempt"
+                     + (f" (timeout {a.timeout_s:.0f}s)" if a.timeout_s else "") + _cut_off_text(a)
+                     for a in attempts) or "no attempt"
 
 
 class LlmFallbackExhausted(DeveloperStageError):
@@ -321,6 +334,7 @@ class CallWalk:
         self.attempts: List[CallAttempt] = []
         self.answered_model: Optional[str] = None
         self._same_model_retried: set = set()
+        self._walk_mode = False
 
     # ------------------------------------------------------------------------------------------- per attempt
     def _timeout_now(self, model: str) -> float:
@@ -381,6 +395,16 @@ class CallWalk:
         self.answered_model = plan.model
         return True
 
+    def cut_off(self, plan: CallPlan, record: Dict[str, Any]) -> None:
+        """CUTOFF-TYPED-END, manual mode only: the answer just accepted by `answered(plan, ...)` was cut off at its
+        output limit, so its attempt becomes TRUNCATED with `record` (llm_cutoff.cut_off_record). The caller does not
+        use the answer and asks the next model. ValueError in walk mode (it would end the walk as answered) and when
+        the last attempt is not an accepted answer of that model."""
+        last = self.attempts[-1] if self.attempts else None
+        if self._walk_mode or last is None or last.model != plan.model or last.outcome != OK:
+            raise ValueError(f"cut_off('{plan.model}') needs the accepted answer of that model, in manual mode")
+        last.outcome, last.cut_off = TRUNCATED, dict(record)
+
     def _abandon(self, attempt: CallAttempt, response: Any) -> None:
         logger.warning(f"{self.stage} {self.purpose.value} call to '{attempt.model}' abandoned: {attempt.outcome} "
                        f"after {attempt.elapsed_s:.1f}s (timeout {attempt.timeout_s:.0f}s, usage {attempt.usage})")
@@ -404,6 +428,7 @@ class CallWalk:
 
     # ------------------------------------------------------------------------------------------- walk mode
     def __iter__(self) -> Iterator[CallPlan]:
+        self._walk_mode = True
         i, same_retries = 0, 0
         backoff = 0.0
         while i < len(self.models):
@@ -437,6 +462,10 @@ class CallWalk:
         return any(a.outcome == TIMEOUT for a in self.attempts)
 
     @property
+    def cut_off_attempts(self) -> List[CallAttempt]:
+        return [a for a in self.attempts if a.outcome == TRUNCATED]
+
+    @property
     def any_answer(self) -> bool:
         return self.answered_model is not None or any(a.outcome == OK for a in self.attempts)
 
@@ -445,8 +474,8 @@ class CallWalk:
         return self.models[0]
 
     def left_primary_reason(self) -> Optional[str]:
-        """Why the primary's work was not used: the outcome of its last attempt (TIMEOUT / TRANSIENT_<code> / ERROR),
-        or OUTPUT_REJECTED when it answered and the caller rejected the content (manual mode: invalid JSON, ...)."""
+        """Why the primary's work was not used: the outcome of its last attempt (TIMEOUT / TRANSIENT_<code> / ERROR /
+        TRUNCATED), or OUTPUT_REJECTED when it answered and the caller rejected the content (manual mode: invalid JSON, ...)."""
         prim = [a for a in self.attempts if a.model == self.primary]
         if not prim:
             return None
@@ -509,7 +538,8 @@ def model_provenance_record(outputs: Sequence[Mapping[str, Any]]) -> Dict[str, A
     """The run record of who wrote what: {summary, mixed, outputs}. `outputs` entries: {output, model,
     primary_model, fallback, fallback_reason}. Summary: "written by <model>" when every output came from one
     model without a fallback; otherwise the main model plus each fallback output, e.g. "written by gemini-4-neon;
-    task-db by gemini-4-hydrogen (fallback: timeout)"."""
+    task-db by gemini-4-hydrogen (fallback: timeout)". An output with `unreturned_files` (assigned files its answer left
+    out, swarm_dispatcher) is named with them, whatever model wrote it."""
     outs = [dict(o) for o in outputs if o.get("model")]
     models = [o["model"] for o in outs]
     if not outs:
@@ -527,4 +557,6 @@ def model_provenance_record(outputs: Sequence[Mapping[str, Any]]) -> Dict[str, A
         if o["model"] != main or (o.get("fallback") and not main_all_fallback):
             why = _reason_text(o.get("fallback_reason"))
             parts.append(f"{o.get('output')} by {o['model']}" + (f" (fallback: {why})" if why else ""))
+    parts += [f"{o.get('output')} did not return {', '.join(o['unreturned_files'])}" for o in outs
+              if o.get("unreturned_files")]
     return {"summary": "; ".join(parts), "mixed": len(set(models)) > 1, "outputs": outs}

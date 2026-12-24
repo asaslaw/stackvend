@@ -23,6 +23,7 @@ Your sole mission is to implement production-ready, clean, maintainable backend 
      - Never default bucket names to hardcoded fictional project buckets (like 'castor-event-store'); if unset, raise clear configuration error or log structured warning.
      - Persist raw event payloads to Cloud Storage and write indexed audit records to Firestore (`event_audit_records` or specified collection).
      - NEVER output hollow fallback stubs for any secondary microservice assigned to you.
+     - When the dispatch names a push receiver service, its push route goes in that service's code.
 4. **Structured Error Handling**:
    - Always implement explicit HTTP status codes (200, 201, 400, 404, 409, 500).
    - Use structured JSON logging with error context.

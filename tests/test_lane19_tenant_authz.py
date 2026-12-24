@@ -172,7 +172,8 @@ def test_access_error_classes_are_exact_and_registered():
     assert ACCESS_ERROR_CLASSES == {ACCESS_POLICY_INCOMPLETE, ACCESS_POLICY_INVALID, ACCESS_POLICY_REQUIRED,
                                     ACCESS_POLICY_UNAVAILABLE, ACCESS_ORG_POLICY_CONFLICT, ACCESS_COMPLIANCE_CONFLICT,
                                     "ACCESS_WIDENING_UNAPPROVED",  # L19-F4
-                                    "ACCESS_MODE_CHANGED_DURING_RUN"}  # FD-281 §7.5
+                                    "ACCESS_MODE_CHANGED_DURING_RUN",  # FD-281 §7.5
+                                    "PUSH_RECEIVER_NOT_RENDERABLE"}  # FD-281 option A
     for cls in ACCESS_ERROR_CLASSES:
         assert DeveloperStageError(cls).error_class == cls
     with pytest.raises(ValueError):

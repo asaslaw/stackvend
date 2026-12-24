@@ -3,7 +3,8 @@
 Loaded in the stage scripts' Python children through PYTHONPATH (tests/hermetic_child/sitecustomize.py installs the
 hermetic guard first and then chains to this file). It replaces urllib.request.urlopen, so no socket is ever opened.
 State: the JSON file $STUB_API_STATE (services, revisions, jobs, act-as grants, Artifact Registry, Firestore
-documents, /validate/ready). Every call is appended to $STUB_API_LOG as "METHOD URL".
+documents, /validate/ready, and `fail_get`: URL paths whose GET answers HTTP 500). Every call is appended to
+$STUB_API_LOG as "METHOD URL".
 """
 import fcntl
 import hashlib
@@ -61,6 +62,8 @@ def _fake(method, url, body, state):
         return 200, json.dumps({"access_token": "stub-token"}).encode(), {}
     u = urllib.parse.urlsplit(url)
     path = u.path
+    if method == "GET" and path in state.get("fail_get", []):
+        return 500, b"", {}
     if u.netloc == "artifactregistry.googleapis.com":
         return (200, b"{}", {}) if state.get("ar", True) else (404, b"", {})
     if u.netloc == "run.googleapis.com" and path.startswith("/v2/") and "/services/" in path:
@@ -80,7 +83,8 @@ def _fake(method, url, body, state):
             rev = state["revisions"].get(name)
             if rev is None:
                 return 404, b"", {}
-            return 200, json.dumps({"metadata": {"labels": {"serving.knative.dev/service": rev["service"]}},
+            return 200, json.dumps({"metadata": {"name": name,
+                                                 "labels": {"serving.knative.dev/service": rev["service"]}},
                                     "status": {"imageDigest": rev["image"]}}).encode(), {}
         if "/jobs/" in path:
             return (200, json.dumps(_job_doc(state, name)).encode(), {}) if name in state["jobs"] else (404, b"", {})
