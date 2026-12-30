@@ -3,16 +3,16 @@ Project Castor: Telemetry, Observability & Topology Visualizer
 Provides live pipeline execution metrics, Cloud Logging streaming, and Mermaid.js architecture diagrams.
 """
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
-import re
 import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Request
+from google.cloud.logging_v2 import DESCENDING as LOG_ORDER_NEWEST_FIRST  # P11-FD294: a package constant, not a Client attribute
 from authz import ADMIN, PLATFORM_PSEUDO_WORKLOADS, SCOPED, TRACE, WORKLOAD, WORKLOAD_BY_PROJECT, require, workload_scope
 
 from auth import verify_admin_access, verify_workload_access
@@ -20,6 +20,7 @@ from config import PROJECT_ID, DynamicHTTPException as HTTPException, get_caller
 from db import db, get_cloud_logging
 import workflow_executions as wfx
 import build_queue  # BUILD-ADMISSION-QUEUE (G4)
+from run_outcome import AAR_SUCCEEDED_STATUSES, run_finished as _run_finished  # P11-FD301: one run-outcome rule
 from shared import build_admission as _build_admission
 from shared import callbacks as _callbacks  # RT14-25: redelivery of an outcome a running workflow never received
 from diagram import ArchitectureDiagramEngine
@@ -373,6 +374,26 @@ def _log_entry_record(entry: Any, product_id: str, source: str) -> Optional[LogE
     )
 
 
+# P11-FD294: every CC log read states its window. Without a "timestamp" term the library silently adds
+# `timestamp>=now-24h` (`logging_v2._helpers._add_defaults_to_filter`); the same 24 hours, now visible in `log_filter`.
+LOG_WINDOW = timedelta(hours=24)
+
+
+def _log_window_start(now: Optional[datetime] = None) -> datetime:
+    """The oldest timestamp a CC log read returns (UTC). `now` must be timezone-aware. Tests monkeypatch this seam."""
+    if now is None:
+        now = datetime.now(timezone.utc)
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("now must be timezone-aware")
+    return (now - LOG_WINDOW).astimezone(timezone.utc)
+
+
+def _log_window_term(start: datetime) -> str:
+    """The filter term for a window start: RFC 3339 in UTC with a `Z` suffix (the library writes `+0000`; both name the
+    same instant and both are valid filter syntax)."""
+    return f'timestamp>="{start.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")}"'
+
+
 def collect_workload_logs(
     product_id: str,
     project_id_val: str,
@@ -385,13 +406,15 @@ def collect_workload_logs(
     - WORKLOAD: the workload's child project (`project_id_val`), its runtime resource types. Never the host project.
     - PLATFORM_PIPELINE: the host project, entries whose `jsonPayload.product_id` is exactly this workload.
     - PLATFORM (platform pseudo-workloads only, ADMIN via route policy): the host's platform services.
-    A source that cannot be read is a failure entry, never an empty result. Raises LogSeverityInvalid."""
+    A source that cannot be read is a failure entry, never an empty result. Raises LogSeverityInvalid.
+    P11-FD294: every source's filter carries the same explicit 24-hour window (`_log_window_term`), computed once."""
     sev = _checked_severity(severity)
     host = PROJECT_ID or os.getenv("PROJECT_ID", "")
     if sources is None:
         sources = ((LOG_SOURCE_PLATFORM,) if product_id in PLATFORM_PSEUDO_WORKLOADS
                    else (LOG_SOURCE_WORKLOAD, LOG_SOURCE_PLATFORM_PIPELINE))
     cloud_client = get_cloud_logging()
+    window_term = _log_window_term(_log_window_start())
     logs: List[LogEntryRecord] = []
     filters: List[str] = []
     failures: List[Dict[str, Any]] = []
@@ -420,6 +443,7 @@ def collect_workload_logs(
                            'resource.type="workflows.googleapis.com/Workflow")')
         else:
             raise ValueError(f"unknown log source {source!r}")
+        filter_expr += f" AND {window_term}"
         if sev:
             filter_expr += f" AND severity>={sev}"
         filters.append(f"[{source} projects/{target}] {filter_expr}")
@@ -432,7 +456,7 @@ def collect_workload_logs(
                 resource_names=[f"projects/{target}"],
                 filter_=filter_expr,
                 max_results=limit,
-                order_by=cloud_client.DESCENDING,
+                order_by=LOG_ORDER_NEWEST_FIRST,
             ))
         except Exception as log_err:  # noqa: BLE001 - typed below, never an empty result
             code = _log_error_code(log_err)
@@ -450,21 +474,6 @@ def collect_workload_logs(
 
     logs.sort(key=lambda r: r.timestamp, reverse=True)
     return logs[:limit], " || ".join(filters), failures
-
-
-def fetch_workload_logs_from_cloud_logging(
-    product_id: str,
-    project_id_val: str,
-    severity: Optional[str] = None,
-    limit: int = 100,
-    sources: Optional[Tuple[str, ...]] = None,
-) -> Tuple[List[LogEntryRecord], str]:
-    """All-or-nothing read for internal callers (the AAR): raises WorkloadLogsUnavailable when any requested source
-    could not be read (RT14-31: an error is never an empty result)."""
-    logs, filter_expr, failures = collect_workload_logs(product_id, project_id_val, severity, limit, sources)
-    if failures:
-        raise WorkloadLogsUnavailable(failures)
-    return logs, filter_expr
 
 
 def fetch_trace_logs_from_cloud_logging(
@@ -501,15 +510,15 @@ def fetch_trace_logs_from_cloud_logging(
                                         "code": "CLIENT_UNAVAILABLE",
                                         "detail": "No Cloud Logging client or no host project configured."}])
 
-    descending_order = getattr(active_logging, "DESCENDING", None) or getattr(cloud_client, "DESCENDING", "DESCENDING")
     trace_lit = _log_literal(trace_id)
-    filter_expr = f'(textPayload:{trace_lit} OR jsonPayload.trace_id={trace_lit}) AND NOT resource.labels.service_name="product-control-center-ui"'
+    filter_expr = (f'(textPayload:{trace_lit} OR jsonPayload.trace_id={trace_lit}) AND NOT '
+                   f'resource.labels.service_name="product-control-center-ui" AND {_log_window_term(_log_window_start())}')
     try:
         entries = list(cloud_client.list_entries(
             resource_names=[f"projects/{target_project}"],
             filter_=filter_expr,
             max_results=min(limit, 200),
-            order_by=descending_order,
+            order_by=LOG_ORDER_NEWEST_FIRST,
         ))
         for entry in entries:
             ts_str = entry.timestamp.isoformat() if hasattr(entry, "timestamp") and entry.timestamp else datetime.now(timezone.utc).isoformat()
@@ -1472,103 +1481,33 @@ def get_regional_quotas(project_id: str, regions: Optional[str] = None):
 # Autonomous Mission Debrief & Self-Healing Ledger (AAR) Endpoints
 # ==============================================================================
 
-def harvest_self_healing_markers(
-    logs_list: List[Dict[str, Any]],
-    stages_dict: Dict[str, Any],
-) -> List[SelfHealingIntervention]:
-    """Deterministically extracts ground-truth self-healing interventions from logs and stage metadata."""
-    interventions: List[SelfHealingIntervention] = []
-    seen_keys = set()
-
-    # 1. Harvest from stage metadata
+def harvest_self_healing_markers(stages_dict: Dict[str, Any]) -> List[SelfHealingIntervention]:
+    """Self-healing interventions from the run's own record (P11-FD294, owner "run record only"): the architect
+    consensus audit. Log lines are not read: the host project's logs carry no authenticated producer, so a log marker
+    could be forged by any workload (FD-299); authenticated repair evidence is FD-298. A malformed record shape gives
+    no entry, with a warning, never an error."""
     arch_stage = stages_dict.get("architect") or {}
-    arch_details = arch_stage.get("details") or {}
-    consensus = arch_details.get("architect_consensus") or {}
-    if consensus.get("remediation_performed"):
-        k = "CONSENSUS_AUDIT::Targeted DAG Patch"
-        if k not in seen_keys:
-            seen_keys.add(k)
-            interventions.append(
-                SelfHealingIntervention(
-                    category="CONSENSUS_AUDIT",
-                    component="Architecture Task DAG",
-                    issue_detected="Lead Architect draft plan had structural or invariant critique findings",
-                    autonomous_cure=consensus.get("remediation_diff_summary") or "Targeted DAG Patch (N=1) auto-remediated invariant violations",
-                )
-            )
+    arch_details = arch_stage.get("details") or {} if isinstance(arch_stage, dict) else None
+    consensus = arch_details.get("architect_consensus") or {} if isinstance(arch_details, dict) else None
+    if not isinstance(consensus, dict):
+        logger.warning("After-Action Report: the run's architect stage, its details or its consensus record is not a "
+                       "mapping; no consensus entry")
+        return []
+    if not consensus.get("remediation_performed"):
+        return []
+    return [SelfHealingIntervention(
+        category="CONSENSUS_AUDIT",
+        component="Architecture Task DAG",
+        issue_detected="Lead Architect draft plan had structural or invariant critique findings",
+        autonomous_cure=consensus.get("remediation_diff_summary") or "Targeted DAG Patch (N=1) auto-remediated invariant violations",
+    )]
 
-    # 2. Harvest from log markers
-    for lg in logs_list:
-        msg = lg.get("message") or ""
 
-        # Packaging sanitization
-        if "Physical package sanitization: generated missing '__init__.py'" in msg:
-            m = re.search(r"in '([^']+)'", msg)
-            comp = m.group(1) if m else "Python package"
-            k = f"PACKAGING::{comp}"
-            if k not in seen_keys:
-                seen_keys.add(k)
-                interventions.append(
-                    SelfHealingIntervention(
-                        category="PACKAGING",
-                        component=comp,
-                        issue_detected="Directory lacked required __init__.py module descriptor for Google Cloud Buildpacks",
-                        autonomous_cure="Synthesized valid __init__.py package descriptor during source pre-packaging",
-                    )
-                )
-
-        # Dynamic API enablement
-        if "Dynamic API enablement completed on" in msg or "Dynamically ensuring" in msg:
-            m = re.search(r"batch: (\[.*?\])", msg)
-            batch = m.group(1) if m else "14 required Google Cloud APIs"
-            k = f"GCP_APIS::{batch}"
-            if k not in seen_keys:
-                seen_keys.add(k)
-                interventions.append(
-                    SelfHealingIntervention(
-                        category="GCP_APIS",
-                        component="Google Cloud Resource Manager",
-                        issue_detected="Workload IaC required Google Cloud APIs that were not pre-activated",
-                        autonomous_cure=f"Dynamically enabled API batch: {batch}",
-                    )
-                )
-
-        # CIDR auto-healing
-        if "Self-healed invalid CIDR declaration" in msg or "Autonomous CIDR self-healing" in msg:
-            m = re.search(r"declaration:\s*(.*)", msg)
-            det = m.group(1) if m else "unnormalized IP CIDR"
-            k = f"NETWORKING_CIDR::{det[:40]}"
-            if k not in seen_keys:
-                seen_keys.add(k)
-                interventions.append(
-                    SelfHealingIntervention(
-                        category="NETWORKING_CIDR",
-                        component="variables.tf / main.tf",
-                        issue_detected="CIDR parameter failed Google Cloud VPC or RFC 1918 formatting rules",
-                        autonomous_cure=f"Self-healed invalid CIDR declaration: {det}",
-                    )
-                )
-
-        # 409 Resource adoption
-        if "Universal 409 Resource Adoption Engine" in msg or "adopted existing GCP" in msg:
-            k = "RESOURCE_ADOPTION::Universal 409"
-            if k not in seen_keys:
-                seen_keys.add(k)
-                interventions.append(
-                    SelfHealingIntervention(
-                        category="RESOURCE_ADOPTION",
-                        component="OpenTofu State / GCP Resource",
-                        issue_detected="Resource pre-existed in Google Cloud project outside OpenTofu state (HTTP 409 Conflict)",
-                        autonomous_cure="Imported existing GCP resource directly into state without destroying or recreating",
-                    )
-                )
-
-        # FD-55 W6c (register FD55-W6c): the two apply-side markers harvested here ("Auto-cured self-referential
-        # block in" and "Pre-apply reconciler populated missing/empty variable") are gone with their healers (A47
-        # self-reference rewrite, A42 tfvars reconciler), so they are no longer counted as self-healing.
-
-    return interventions
-
+# P11-FD294 (owner 2026-12-24, "yes, treat COMPLETED as success"): the run statuses a report counts as success.
+# P11-FD301: AAR_SUCCEEDED_STATUSES lives in run_outcome.py (one source for reports and the run screens; imported at
+# the top, same object).
+# A report is refused for a run that has not finished (owner 2026-12-24, register AAR-LOG-WINDOW).
+AAR_RUN_NOT_FINISHED = "AAR_RUN_NOT_FINISHED"
 
 # The deterministic debrief speaks of OpenTofu and offers Fast-Path only for this exact recorded stage.
 AAR_TERRAFORM_STAGE = "terraform"
@@ -1728,12 +1667,14 @@ def synthesize_after_action_report(
     error_message: Optional[str],
     stages_dict: Dict[str, Any],
     outputs_dict: Dict[str, Any],
-    cloud_logs: List[Dict[str, Any]],
     failed_stage: Optional[str] = None,
     error_class: Optional[str] = None,
 ) -> AfterActionReport:
-    """Synthesizes structured After-Action Report via Gemini with guaranteed deterministic fallback."""
+    """Synthesizes structured After-Action Report via Gemini with guaranteed deterministic fallback.
+    P11-FD294: success is `AAR_SUCCEEDED_STATUSES` (Express runs end `COMPLETED`, owner 2026-12-24)."""
     now_iso = datetime.now(timezone.utc).isoformat()
+    succeeded = status in AAR_SUCCEEDED_STATUSES
+    error_class = error_class if isinstance(error_class, str) else None
     service_urls: List[str] = []
     if outputs_dict.get("service_url"):
         service_urls.append(str(outputs_dict["service_url"]))
@@ -1741,7 +1682,7 @@ def synthesize_after_action_report(
         if "url" in k.lower() and isinstance(v, str) and v.startswith("http") and v not in service_urls:
             service_urls.append(v)
 
-    if status == "SUCCEEDED":
+    if succeeded:
         outcome_type = (
             AAROutcomeType.SUCCESS_WITH_HEALING
             if harvested_interventions
@@ -1798,8 +1739,8 @@ Respond ONLY with a valid JSON object matching this schema:
 
     if report_data:
         # RT D1: report_data was checked inside the cascade (_aar_validated): its sections are schema objects
-        exec_sum = report_data.get("executive_summary") or ("Mission completed successfully" if status == "SUCCEEDED" else f"Mission failed: {error_message}")
-        failed_run = status != "SUCCEEDED"
+        exec_sum = report_data.get("executive_summary") or ("Mission completed successfully" if succeeded else f"Mission failed: {error_message}")
+        failed_run = not succeeded
         root_cause = report_data.get("root_cause") if failed_run else None
         blast_radius = report_data.get("blast_radius") if failed_run else None
         remediation = report_data.get("remediation") if failed_run else None
@@ -1811,7 +1752,7 @@ Respond ONLY with a valid JSON object matching this schema:
                           else RootCauseAnalysis(failure_class=error_class, technical_explanation=error_message))
     else:
         # Deterministic Rule-Based Fallback
-        if status == "SUCCEEDED":
+        if succeeded:
             if harvested_interventions:
                 exec_sum = f"Workload '{product_id}' provisioned successfully with {len(harvested_interventions)} autonomous self-healing interventions. All services deployed (no health probe ran)."
             else:
@@ -1920,6 +1861,14 @@ def get_execution_aar(trace_id: str, request: Request = None):
         return AARResponse(has_aar=False, aar=None)
 
 
+def _aar_run_finished(status: Any, error_class: Any) -> bool:
+    """P11-FD294: the run has ended, so its report can be written (and cached for good). Finished = the run-record
+    statuses that mean the run is over (`RUN_ENDED_STATUSES`) or an Express run's terminal statuses; exact and
+    case-sensitive. A FAILED run whose deploy dispatch outcome is unknown may still start (routes/workloads.py), so it
+    is not finished. P11-FD301: the rule is `run_outcome.run_finished` (pure, no routes import)."""
+    return _run_finished(status, error_class)
+
+
 @router.post("/api/pipeline/executions/{trace_id}/aar", response_model=AARResponse, dependencies=[require(TRACE(manager=True))])
 def generate_execution_aar(trace_id: str, request: Request = None):
     """Generates, persists, and returns the After-Action Report for an execution trace."""
@@ -1939,10 +1888,23 @@ def generate_execution_aar(trace_id: str, request: Request = None):
         except Exception:
             pass
 
-    status = data.get("status", "FAILED")
+    # P11-FD294 (owner 2026-12-24): a report is built only for a finished run; a cached one is returned above first.
+    status = data.get("status")
+    if not _aar_run_finished(status, data.get("error_class")):
+        raise HTTPException(status_code=409, detail={
+            "error_class": AAR_RUN_NOT_FINISHED, "stage": "aar", "trace_id": trace_id,
+            "status": status[:64] if isinstance(status, str) else None,
+            "detail": "This run has not finished yet; generate its report once it ends, or a dispatch whose outcome "
+                      "is unknown has not reported back."})
     product_id = data.get("product_id", "workload")
     stages_dict = data.get("stages") or {}
+    if not isinstance(stages_dict, dict):
+        logger.warning(f"After-Action Report for '{trace_id}': the run's stages are not a mapping; read as empty")
+        stages_dict = {}
     outputs_dict = data.get("outputs") or {}
+    if not isinstance(outputs_dict, dict):
+        logger.warning(f"After-Action Report for '{trace_id}': the run's outputs are not a mapping; read as empty")
+        outputs_dict = {}
     error_message = data.get("error") or data.get("error_message")
     if not error_message:
         for st_name, st_info in stages_dict.items():
@@ -1950,22 +1912,8 @@ def generate_execution_aar(trace_id: str, request: Request = None):
                 error_message = st_info.get("error") or st_info.get("summary")
                 break
 
-    # Fetch correlated logs
-    # RT14-31: the self-healing markers come from the platform pipeline's own logs (host, exact product_id). When they
-    # cannot be read, no report is built (or cached) from missing evidence: 502 LOGS_UNAVAILABLE, retry later.
-    try:
-        cloud_logs_res, _ = fetch_workload_logs_from_cloud_logging(
-            product_id=product_id,
-            project_id_val=data.get("project_id", ""),
-            limit=100,
-            sources=(LOG_SOURCE_PLATFORM_PIPELINE,),
-        )
-    except WorkloadLogsUnavailable as logs_err:
-        raise HTTPException(status_code=502, detail=logs_err.http_detail())
-    logs_raw = [{"message": l.message, "severity": l.severity} for l in cloud_logs_res]
-
-    # Harvest interventions
-    harvested = harvest_self_healing_markers(logs_raw, stages_dict)
+    # P11-FD294 (owner, "run record only"): the report is built from the run's own record; no log is read.
+    harvested = harvest_self_healing_markers(stages_dict)
 
     # Synthesize AAR
     aar_report = synthesize_after_action_report(
@@ -1976,7 +1924,6 @@ def generate_execution_aar(trace_id: str, request: Request = None):
         error_message=error_message,
         stages_dict=stages_dict,
         outputs_dict=outputs_dict,
-        cloud_logs=logs_raw,
         failed_stage=data.get("failed_stage"),
         error_class=data.get("error_class"),
     )
@@ -2086,6 +2033,8 @@ def get_workload_executions(product_id: str, limit: int = 20, request: Request =
         feature_title = data.get("feature_title")
         request_id = data.get("request_id")
         execution_mode = data.get("execution_mode")
+        error_class = data.get("error_class")   # P11-FD301: for run_outcome only (not sent); a non-str is dropped
+        failed_stage = data.get("failed_stage")   # P11-FD301: same (person rejection or not)
 
         aar_data = data.get("after_action_report") or {}
         has_aar = bool(aar_data)
@@ -2103,6 +2052,8 @@ def get_workload_executions(product_id: str, limit: int = 20, request: Request =
             has_aar=has_aar,
             outcome_type=outcome_type,
             healing_count=healing_count,
+            error_class=error_class if isinstance(error_class, str) else None,
+            failed_stage=failed_stage if isinstance(failed_stage, str) else None,
         ))
 
     return results

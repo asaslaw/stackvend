@@ -102,7 +102,9 @@ def test_negative_stage_summary_helper_never_reads_the_text(gw):
 def test_dashboard_success_debrief_does_not_claim_verified_endpoints():
     html = open(os.path.join(REPO, "apps", "control-center", "templates", "dashboard.html")).read()
     assert "Audit verified self-healing interventions, live service endpoints" not in html
-    assert html.count("deployed service endpoints (not health-probed)") == 2
+    # P11-FD301: both success strips (workload page, Flight Deck) render one text from runStrip
+    assert html.count("deployed service endpoints (not health-probed)") == 1
+    assert "SUCCEEDED: 'Review self-healing interventions, deployed service endpoints (not health-probed)" in html
     assert "Active Service Endpoints:" not in html and html.count("Deployed Service Endpoints:") == 2
 
 

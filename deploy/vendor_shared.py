@@ -78,6 +78,7 @@ DIST_FOR_IMPORT: Dict[str, str] = {
     "google.cloud.pubsub_v1": "google-cloud-pubsub",
     "google.cloud.secretmanager": "google-cloud-secret-manager",
     "google.cloud.logging": "google-cloud-logging",
+    "google.cloud.logging_v2": "google-cloud-logging",  # P11-FD294: routes/telemetry.py (DESCENDING)
     "google.cloud.billing": "google-cloud-billing",
     "google.cloud.run_v2": "google-cloud-run",
     "google.cloud.resourcemanager_v3": "google-cloud-resource-manager",

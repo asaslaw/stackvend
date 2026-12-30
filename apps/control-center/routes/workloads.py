@@ -52,6 +52,7 @@ from routes.settings import (
 # project-vending behind its destructive guard; the CC mints approvals and calls vending (destructive_actions.py).
 # The interim in-process sweep guard (sandbox_guard.py, lane 4) is superseded by vending's guard and is not called.
 
+from run_outcome import DEPLOY_DISPATCH_OUTCOME_UNKNOWN, EXPRESS_RUN_TERMINAL_STATUSES  # P11-FD301: one run-outcome rule
 from schemas import PROFILE_ALLOWED_REGIONS, profile_is_downgrade
 from shared.access_policy import (ACCESS_WIDENING_APPROVAL_FIELD, APP_ADMIN_CONTRACT_FIELD, SUBMITTER_PROVENANCE_FIELD,
                                   VERIFIED_SUBMITTER_FIELD, WideningChange, app_admin_list_digest,
@@ -1662,7 +1663,7 @@ EXPRESS_RUN_FENCE_UNREADABLE = "EXPRESS_RUN_FENCE_UNREADABLE"
 # The longest an Express run can legitimately stay in flight: the vend wait + the deploy wait + a margin for
 # synthesis, the VCS seed and Firestore writes. Derived so it follows both constants.
 EXPRESS_RUN_STALE_AFTER_SECONDS = EXPRESS_VEND_TIMEOUT_SECONDS + EXPRESS_DEPLOY_TIMEOUT_SECONDS + 900.0
-EXPRESS_RUN_TERMINAL_STATUSES = frozenset({"COMPLETED", "FAILED", "ABORTED"})
+# EXPRESS_RUN_TERMINAL_STATUSES: defined in run_outcome.py since P11-FD301 (imported at the top; same object).
 
 
 class ExpressRunInFlight(Exception):
@@ -3323,20 +3324,45 @@ def _push_receiver_advisories(workload_data: Dict[str, Any]) -> List[Dict[str, A
     return out[:PUSH_RECEIVER_ADVISORIES_SHOWN]
 
 
+WORKLOAD_NOT_FOUND = "WORKLOAD_NOT_FOUND"
+WORKLOAD_RECORD_UNREADABLE = "WORKLOAD_RECORD_UNREADABLE"
+WORKLOAD_DETAILS_STAGE = "workload_details"
+_ECHOED_PRODUCT_ID_MAX = 128
+
+
+def _details_refusal(status_code: int, error_class: str, product_id: str, detail: str) -> HTTPException:
+    return HTTPException(status_code=status_code, detail={
+        "error_class": error_class, "stage": WORKLOAD_DETAILS_STAGE,
+        "product_id": product_id[:_ECHOED_PRODUCT_ID_MAX], "detail": detail})
+
+
+def _read_workload_record(product_id: str) -> Dict[str, Any]:
+    """P11-FD297: the workload's record, or a typed refusal: 404 WORKLOAD_NOT_FOUND (no record), 503
+    WORKLOAD_RECORD_UNREADABLE (Firestore unavailable or the read failed, including a read Firestore refuses as
+    InvalidArgument: that can be an id no workload can have, or a fault on our side, so it is not called missing).
+    Never an invented record."""
+    if not db:
+        raise _details_refusal(503, WORKLOAD_RECORD_UNREADABLE, product_id,
+                               "Firestore is unavailable: the workload's record cannot be read.")
+    try:
+        doc = db.collection("workloads").document(product_id).get()
+    except Exception as e:  # noqa: BLE001 - typed below; the message can carry resource paths, so only the class
+        logger.error("Could not read workload %r for its details: %s", product_id[:_ECHOED_PRODUCT_ID_MAX],
+                     type(e).__name__)
+        raise _details_refusal(503, WORKLOAD_RECORD_UNREADABLE, product_id,
+                               f"The workload's record could not be read ({type(e).__name__}).")
+    if not doc.exists:
+        raise _details_refusal(404, WORKLOAD_NOT_FOUND, product_id, "No workload with this id exists.")
+    return doc.to_dict() or {}
+
+
 @router.get("/api/workloads/{product_id}/details", response_model=WorkloadDetailsResponse, dependencies=[require(WORKLOAD())])
 def get_workload_details(product_id: str, request: Request):
-    verify_workload_access(product_id, request)
     """
     Retrieves comprehensive workload metadata and all deployed assets from the Terraform state.
     """
-    workload_data = {}
-    if db:
-        try:
-            doc = db.collection("workloads").document(product_id).get()
-            if doc.exists:
-                workload_data = doc.to_dict() or {}
-        except Exception as e:
-            logger.warning(f"Could not fetch workload doc for {product_id}: {e}")
+    verify_workload_access(product_id, request)
+    workload_data = _read_workload_record(product_id)   # P11-FD297: typed 404 / 503, never an invented record
 
     proj_id = workload_data.get("project_id") or project_id
     gh_repo = _stored_repo_name(workload_data.get("github_repo"))
@@ -5129,7 +5155,7 @@ def _fail_retrigger_dispatch(trace_id: str, err: Exception) -> None:
 # FD deploy-dispatch: typed reasons for a Fast-Path re-apply whose build event was not (or maybe not) sent.
 DEPLOY_DISPATCH_UNAVAILABLE = "DEPLOY_DISPATCH_UNAVAILABLE"
 DEPLOY_DISPATCH_FAILED = "DEPLOY_DISPATCH_FAILED"
-DEPLOY_DISPATCH_OUTCOME_UNKNOWN = "DEPLOY_DISPATCH_OUTCOME_UNKNOWN"
+# DEPLOY_DISPATCH_OUTCOME_UNKNOWN: defined in run_outcome.py since P11-FD301 (imported at the top; same object).
 
 
 def _fail_deploy_infra_dispatch(wl_ref, trace_id: str, *, error_class: str, detail: str,

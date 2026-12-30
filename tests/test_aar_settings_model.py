@@ -134,8 +134,7 @@ def test_api_key_never_appears_in_the_failure(tel, monkeypatch):
 def _synth(tel, status="SUCCEEDED"):
     return tel.synthesize_after_action_report(
         trace_id="t1", product_id="shop", status=status, harvested_interventions=[], error_message=None,
-        stages_dict={"terraform": {"status": "SUCCESS"}}, outputs_dict={"service_url": "https://shop.run.app"},
-        cloud_logs=[])
+        stages_dict={"terraform": {"status": "SUCCESS"}}, outputs_dict={"service_url": "https://shop.run.app"})
 
 
 def test_report_names_the_model_that_wrote_it(tel):
@@ -205,7 +204,7 @@ def test_all_malformed_answers_give_the_labelled_deterministic_report(tel, answe
     with patch.object(model_check, "default_client_factory", _factory(client)):
         aar = tel.synthesize_after_action_report(
             trace_id="t1", product_id="shop", status="FAILED", harvested_interventions=[], error_message="boom",
-            stages_dict={"terraform": {"status": "FAILED"}}, outputs_dict={}, cloud_logs=[], failed_stage="terraform")
+            stages_dict={"terraform": {"status": "FAILED"}}, outputs_dict={}, failed_stage="terraform")
     assert aar.model_used == tel.AAR_DETERMINISTIC_ENGINE
     assert aar.model_failure["code"] == tel.AAR_MODEL_CALL_FAILED
     assert [m["model"] for m in aar.model_failure["models"]] == [PRIMARY, *DEFAULT_FALLBACKS]
@@ -221,7 +220,7 @@ def test_a_valid_failure_answer_builds_the_report_sections(tel):
     with patch.object(model_check, "default_client_factory", _factory(client)):
         aar = tel.synthesize_after_action_report(
             trace_id="t1", product_id="shop", status="FAILED", harvested_interventions=[], error_message="boom",
-            stages_dict={}, outputs_dict={}, cloud_logs=[])
+            stages_dict={}, outputs_dict={})
     assert aar.model_used == PRIMARY and aar.model_failure is None
     assert aar.root_cause.failure_class == "IAM_PERMISSION_DENIED"
     assert aar.blast_radius.provisioned_resources == ["bucket"]

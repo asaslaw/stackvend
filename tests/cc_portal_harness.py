@@ -190,7 +190,8 @@ class TestControlCenterPortal(unittest.TestCase):
         self.assertFalse(d["is_castor"])
 
     def test_get_workload_details_api(self):
-        self.post("/api/workloads/bootstrap-castor")
+        b = self.post("/api/workloads/bootstrap-castor")
+        self.assertEqual(b.status_code, 200, b.text[:300])   # P11-FD297: details 404 for project-castor without its record
         r = self.get("/api/workloads/project-castor/details")
         self.assertEqual(r.status_code, 200)
         d = r.json()

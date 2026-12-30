@@ -473,14 +473,14 @@ class _Entry:
 
 
 class _Logging:
-    """list_entries by project: {project: [entries] | Exception}. Records every call."""
-    DESCENDING = "timestamp desc"
+    """list_entries by project: {project: [entries] | Exception}. Records every call. P11-FD294: no `DESCENDING`
+    attribute (the real `logging_v2.Client` has none; tests/test_fd294_log_order.py pins the public names)."""
 
     def __init__(self, by_project):
         self.by_project, self.calls = by_project, []
 
     def list_entries(self, resource_names=None, filter_=None, max_results=None, order_by=None):
-        self.calls.append({"resource_names": resource_names, "filter": filter_})
+        self.calls.append({"resource_names": resource_names, "filter": filter_, "order_by": order_by})
         (name,) = resource_names
         got = self.by_project.get(name.split("/", 1)[1], [])
         if isinstance(got, Exception):
@@ -589,26 +589,25 @@ def test_rt14_31_platform_logs_fail_typed_without_a_made_up_entry(monkeypatch):
     assert ei.value.detail["failures"][0]["code"] == "CLIENT_UNAVAILABLE"
 
 
-def test_rt14_31_aar_is_not_built_or_cached_from_unreadable_logs(monkeypatch):
-    t = _telemetry(monkeypatch, _Logging({HOST: _denied()}))
+def test_p11_fd294_aar_of_a_finished_run_is_built_from_its_record_without_reading_logs(monkeypatch):
+    """Was RT14-31 "not built from unreadable logs". P11-FD294 (owner "run record only"): the report reads no log, so
+    an unreadable log source no longer blocks it; the FAILED run gets its report and it is cached."""
+    client = _Logging({HOST: _denied()})
+    t = _telemetry(monkeypatch, client)
+
+    def no_model(*a, **k):   # no model call in a test (hermetic guard)
+        raise t.AARModelFailure(t.AAR_MODEL_CALL_FAILED, [{"model": "m", "error": "stub"}])
+    monkeypatch.setattr(t, "aar_model_report", no_model)
     doc = MagicMock(exists=True)
     doc.to_dict.return_value = {"status": "FAILED", "product_id": "app", "project_id": "app-proj", "stages": {}}
     db = MagicMock()
     doc_ref = db.collection.return_value.document.return_value
     doc_ref.get.return_value = doc
     monkeypatch.setattr(t, "db", db)
-    with pytest.raises(HTTPException) as ei:
-        t.generate_execution_aar(trace_id="t1", request=None)
-    assert ei.value.status_code == 502 and ei.value.detail["error_class"] == "LOGS_UNAVAILABLE"
-    doc_ref.set.assert_not_called()
-
-
-def test_rt14_31_aar_reads_only_the_platform_pipeline_source(monkeypatch):
-    client = _Logging({HOST: []})
-    t = _telemetry(monkeypatch, client)
-    logs, _ = t.fetch_workload_logs_from_cloud_logging(product_id="app", project_id_val="app-proj", limit=100,
-                                                       sources=(t.LOG_SOURCE_PLATFORM_PIPELINE,))
-    assert logs == [] and [c["resource_names"] for c in client.calls] == [[f"projects/{HOST}"]]
+    resp = t.generate_execution_aar(trace_id="t1", request=None)
+    assert resp.has_aar and resp.aar.status == "FAILED"
+    assert client.calls == []
+    doc_ref.set.assert_called_once()
 
 
 def _trace_telemetry(monkeypatch, client):

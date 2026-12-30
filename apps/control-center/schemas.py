@@ -5,8 +5,11 @@ Defines request/response contracts for workload management, architecture diagram
 
 from enum import Enum
 from typing import Any, Dict, List, Literal, Optional
-from pydantic import (BaseModel, ConfigDict, EmailStr, Field, StrictBool, StrictStr, ValidationError, field_validator,
-                      model_validator)
+from pydantic import (BaseModel, ConfigDict, EmailStr, Field, StrictBool, StrictStr, ValidationError, computed_field,
+                      field_validator, model_validator)
+
+# P11-FD301 (register RUN-OUTCOME-DISPLAY): a run's outcome comes from one pure rule (no routes import, never raises).
+from run_outcome import run_outcome as _run_outcome
 
 # Lane 19 L19-11: the access intake is validated by the one access model (byte-identical replica of root
 # shared/access_policy.py, policed by tests/test_shared_packaging.py). No fallback: without it the CC must not start.
@@ -1204,6 +1207,9 @@ class PipelineExecutionItem(BaseModel):
     # silence rule) and its message.
     error_class: Optional[str] = None
     error_message: Optional[str] = None
+    # P11-FD301: the stored failed_stage, read only to tell a person's rejection from an automatic one (not sent;
+    # Any, so an odd stored value never fails the run: run_outcome reads only a str).
+    failed_stage: Any = Field(default=None, exclude=True)
     cooldown_state: Optional[Dict[str, Any]] = None
     force_resume: Optional[bool] = None
     # STALE-RUN-AUTOFAIL-BOUND: the last Workflows API state check of a bound run when it failed or reconciled the run
@@ -1213,6 +1219,14 @@ class PipelineExecutionItem(BaseModel):
     # running}; queued_at = when it joined the queue (kept after it starts).
     build_queue: Optional[Dict[str, Any]] = None
     queued_at: Optional[str] = None
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def run_outcome(self) -> str:
+        """P11-FD301: SUCCEEDED | FAILED | STOPPED | UNCONFIRMED | NOT_FINISHED, computed on every answer (never read
+        from the stored record). The page shows this and never re-lists run statuses."""
+        return _run_outcome(getattr(self, "status", None), getattr(self, "error_class", None),
+                            getattr(self, "failed_stage", None))
 
 
 class ActiveExecutionsResponse(BaseModel):
@@ -1717,7 +1731,7 @@ class AAROutcomeType(str, Enum):
 
 
 class SelfHealingIntervention(BaseModel):
-    category: str = Field(description="Category: PACKAGING, GCP_APIS, NETWORKING_CIDR, RESOURCE_ADOPTION, SYNTAX_HEALING, CONSENSUS_AUDIT")
+    category: str = Field(description="Category. New reports record CONSENSUS_AUDIT, from the run record (P11-FD294); reports cached earlier may also carry PACKAGING, GCP_APIS, NETWORKING_CIDR, RESOURCE_ADOPTION or SYNTAX_HEALING")
     component: str = Field(description="File, service, or API touched")
     issue_detected: str = Field(description="The underlying defect that would have caused deployment failure")
     autonomous_cure: str = Field(description="Action taken automatically to resolve without human intervention")
@@ -1744,7 +1758,7 @@ class RemediationPlan(BaseModel):
 class AfterActionReport(BaseModel):
     trace_id: str
     product_id: str
-    status: str  # SUCCEEDED or FAILED
+    status: str  # the run record's status (any finished status, P11-FD294)
     outcome_type: AAROutcomeType
     executive_summary: str
     self_healing_interventions: List[SelfHealingIntervention] = Field(default_factory=list)
@@ -1778,3 +1792,13 @@ class WorkloadExecutionRun(BaseModel):
     has_aar: bool = False
     outcome_type: Optional[str] = None
     healing_count: int = 0
+    # P11-FD301: used only to compute run_outcome (not sent).
+    error_class: Optional[str] = Field(default=None, exclude=True)
+    failed_stage: Optional[str] = Field(default=None, exclude=True)   # P11-FD301: person rejection or not
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def run_outcome(self) -> str:
+        """P11-FD301: as PipelineExecutionItem.run_outcome."""
+        return _run_outcome(getattr(self, "status", None), getattr(self, "error_class", None),
+                            getattr(self, "failed_stage", None))
