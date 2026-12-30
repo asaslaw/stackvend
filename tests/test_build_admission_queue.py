@@ -1303,6 +1303,12 @@ def test_cc_poll_reconciles_and_pumps(cc, monkeypatch):
     assert [e.trace_id for e in resp.queued_executions] == ["t-news"]
     assert resp.queued_executions[0].build_queue["position"] == 1
     assert resp.build_queue == {"limit": 1, "running": 1, "queued": 1}
+    # P11-FD301: every run in the real active answer carries the computed run_outcome
+    body = resp.model_dump(mode="json")
+    runs = body["active_executions"] + body["queued_executions"] + body["recent_completed"]
+    assert runs and all(r["run_outcome"] in ("SUCCEEDED", "NOT_FINISHED") for r in runs)
+    assert body["queued_executions"][0]["run_outcome"] == "NOT_FINISHED"
+    assert all(r["run_outcome"] == "SUCCEEDED" for r in body["recent_completed"] if r["status"] == "SUCCEEDED")
 
 
 def test_cc_abort_of_a_queued_run_cancels_it(cc, monkeypatch):

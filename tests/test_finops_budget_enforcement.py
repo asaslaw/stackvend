@@ -90,6 +90,18 @@ except ImportError:
     sys.modules["starlette.middleware"] = MagicMock()
     sys.modules["starlette.middleware.base"] = MagicMock()
 
+# The Control Center's routes import `google.cloud.logging_v2` at module level (routes/telemetry.py, P11-FD294), whose
+# `google.cloud._helpers` imports `google.auth.transport.requests`: they need the real `google.auth` and `google.cloud`
+# packages. Where nothing imported `google.auth` before this file is collected (the host and public CI; the sandbox's
+# test guard imports it at interpreter start), the fallback loop below replaced it with a MagicMock, tests/conftest.py's
+# per-module view re-applied that mock for this file's tests, and the three tests that import the routes failed with
+# `ModuleNotFoundError: ... 'google.auth' is not a package` (preview.11 release dry run, 2026-12-28). `google.cloud` is
+# real today only because an installed namespace-package .pth creates it at interpreter start. google-auth and the
+# google.cloud packages are installed in every test environment (CI constraints pin them): import the real packages
+# first, so this file runs in the same state everywhere.
+import google.auth  # noqa: E402,F401
+import google.cloud  # noqa: E402,F401
+
 for mod in [
     "google", "google.auth", "google.oauth2", "google.cloud",
     "google.cloud.firestore", "google.cloud.storage", "google.cloud.pubsub_v1",
@@ -645,6 +657,20 @@ class TestFinOpsBudgetEnforcement(unittest.TestCase):
             self.assertEqual(res["status"], "QUARANTINE_EXECUTED")
             self.assertEqual(res["product_id"], "cart-service")
             mock_enforcer.quarantine_workload.assert_called_once()
+
+
+def test_google_auth_and_google_cloud_are_the_real_packages_in_this_files_view():
+    """Preview.11 dry run regression: this file's tests must see the installed `google.auth` and `google.cloud`
+    packages, not MagicMocks from the fallback loop (they break every real `google.cloud` import made by the Control
+    Center routes). Guards the host and public CI: in the sandbox the test guard imports `google.auth` at interpreter
+    start, so this passes there with or without the fix."""
+    import importlib.util
+
+    for name in ("google.auth", "google.cloud"):
+        mod = sys.modules[name]
+        assert mod.__spec__ is not None and mod.__spec__.submodule_search_locations is not None, name
+    assert sys.modules["google.auth"].__spec__.origin is not None
+    assert importlib.util.find_spec("google.auth.transport.requests") is not None
 
 
 if __name__ == "__main__":

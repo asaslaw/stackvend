@@ -32,7 +32,7 @@ def _aar(error_class, error="Terraform deployment failed: X (operator action req
     from routes import telemetry
     return telemetry.synthesize_after_action_report(
         trace_id="t1", product_id="shop", status="FAILED", harvested_interventions=[], error_message=error,
-        stages_dict={"terraform": {"status": "FAILED"}}, outputs_dict={}, cloud_logs=[], failed_stage="terraform",
+        stages_dict={"terraform": {"status": "FAILED"}}, outputs_dict={}, failed_stage="terraform",
         error_class=error_class)
 
 

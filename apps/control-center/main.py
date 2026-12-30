@@ -229,7 +229,6 @@ sync_workload_spend = finops.sync_workload_spend
 
 # Telemetry
 diagram_engine = telemetry.diagram_engine
-fetch_workload_logs_from_cloud_logging = telemetry.fetch_workload_logs_from_cloud_logging
 fetch_trace_logs_from_cloud_logging = telemetry.fetch_trace_logs_from_cloud_logging
 get_castor_agent_roster = telemetry.get_castor_agent_roster
 get_castor_tool_servers_roster = telemetry.get_castor_tool_servers_roster

@@ -19,6 +19,27 @@ Changes that are not released yet are listed under `## [Unreleased]`, directly a
 
 ## [Unreleased]
 
+## [0.9.1-preview.11] - 2026-12-29
+
+The workload page's log stream now works, and a Mission Debrief & After-Action Report is now built from the run's own record, only once the run has finished. A workload that does not exist now gets "not found" instead of an invented page, and every run screen shows the same outcome for a run, so a completed Express run is a success everywhere.
+
+**requires apply.sh: no**
+
+**Upgrading:** no platform Terraform change. On `0.9.1-preview.2` to `0.9.1-preview.10`, **Update StackVend** (Settings ▸ Upgrades) installs this release: it rebuilds every service and job from the signed release tag and moves them to the new version. By default an administrator then approves the build in the Google Cloud console (Cloud Build ▸ History) within 60 minutes; approve only the build whose `_REQUEST_ID` substitution matches your request (the card links to it). New workload runs are refused until the update ends (runs already started continue). Without the button, run `PROJECT_ID=<id> bash scripts/upgrade.sh v0.9.1-preview.11` from the checkout you installed from.
+
+On `0.9.0-preview` or `0.9.1-preview.1` the button cannot install it (`TAG_UNRESOLVED`), and this release needs `0.9.1-preview.2`'s platform Terraform. Follow the **Upgrading** instructions of the `0.9.1-preview.2` section below (start no workload, check the tag, run `upgrade.sh`) with `v0.9.1-preview.11` in place of `v0.9.1-preview.2`; there `PROJECT_ID=<id> bash scripts/upgrade.sh v0.9.1-preview.11` runs `apply.sh apply` and then `deploy-services.sh --all-jobs`. Its Security notes (first-run sign-in client, upstream sync) apply to you too.
+
+### Changed
+
+- **Mission Debrief & After-Action Report** is built from the run's own record (its stages, error and outputs), no longer from Cloud Logging, for a finished run of any age. A run that has not finished gets `AAR_RUN_NOT_FINISHED` (HTTP 409) and nothing is written; a failed run whose deploy dispatch outcome is unknown counts as unfinished until its build reports back. A completed Express run (`COMPLETED`) is reported as a success. Its self-healing list names only the plan repair recorded during the architect stage; repairs found only in logs are no longer listed. Reports already stored are unchanged.
+- **Run screens show one outcome per run.** The Historical Mission Run picker, the report strip, and the Flight Deck's run history and report card now show the outcome the Control Center works out for each run (`run_outcome` in `GET /api/workloads/<id>/executions`, `GET /api/pipeline/executions/active` and `GET /api/pipeline/executions/<trace_id>`): succeeded, failed, stopped, outcome unknown or in progress. A completed Express run is a success everywhere (it showed "Mission Failed"). An aborted run, or one a person rejected at the plan, quota or release approval, reads "Mission Stopped" (amber) and its report shows the root cause without a Relaunch button. A run still going reads "Mission In Progress" and offers no **Generate** button. The Flight Deck shows the report card for every finished run and stops refreshing a run that is no longer in progress. `SUCCEEDED` and plain `FAILED` runs look as before.
+- The workload page's log stream and the Flight Deck's live logs show the last 24 hours, as before; the window is now stated in the response's `log_filter` and documented. Older entries are in Cloud Logging ([Known limitations](documentation/known-limitations.md)).
+
+### Fixed
+
+- **The workload page's log stream now loads.** In every earlier release, `GET /api/workloads/<id>/logs`, the platform's own log view and every new After-Action Report answered 502 `LOGS_UNAVAILABLE` for every workload. Logs now load, newest first. Anyone who can view a workload, its Viewers included, now sees its full runtime and request logs (end-user IP addresses, URLs with their query strings, user agents). *Platform pipeline* lines are matched by the workload name they carry, so they can include text the platform did not write ([Known limitations](documentation/known-limitations.md)).
+- **A workload that does not exist is no longer shown with invented details.** `GET /api/workloads/<id>/details` answered 200 for any id, with a made-up status, the host project, a made-up repository, a $40 budget and zero spend. It now answers 404 `WORKLOAD_NOT_FOUND`, or 503 `WORKLOAD_RECORD_UNREADABLE` when the record cannot be read. The workload page then clears and shows the error with a **Retry** button, instead of keeping the previous workload's details. The platform's own entries (`project-castor`) answer 404 too unless their record exists.
+
 ## [0.9.1-preview.10] - 2026-12-24
 
 A Pub/Sub push now reaches a Private (IAP) app through its own internal push receiver, and the Control Center's light theme meets WCAG AA contrast. An answer cut off at a model's output limit is no longer used: the stage stops with `MODEL_OUTPUT_TRUNCATED`, or the budget card shows no recommendation. **Roll back services** keeps each service and the job that runs its image on one image, and the Control Center loads without script errors.

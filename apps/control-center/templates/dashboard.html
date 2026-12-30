@@ -349,6 +349,10 @@
             background-image: none !important;
             background-color: var(--sv-rose-tint) !important;
         }
+        html.theme-light :is(.from-amber-950\/30, .from-amber-950\/40) {   /* P11-FD301: the stopped-run strip */
+            background-image: none !important;
+            background-color: var(--sv-amber-tint) !important;
+        }
 
         /* Hover surfaces: every hover is darker than what it sits on */
         html.theme-light :is(.hover\:bg-slate-600, .hover\:bg-slate-700):hover {
@@ -607,7 +611,8 @@
             .bg-cyan-950\/40, .bg-cyan-950\/50, .bg-rose-900\/60, .bg-rose-950\/20, .bg-rose-950\/30,
             .bg-rose-950\/40, .bg-rose-950\/60, .bg-rose-950\/90, .bg-sky-950\/40, .bg-orange-950\/40,
             .bg-red-950\/30, .bg-zinc-800, .from-slate-900, .from-emerald-950\/30, .from-emerald-950\/40,
-            .from-indigo-950\/40, .from-indigo-950\/90, .from-rose-950\/30, .from-rose-950\/40, .bg-white)) {
+            .from-indigo-950\/40, .from-indigo-950\/90, .from-rose-950\/30, .from-rose-950\/40, .from-amber-950\/30,
+            .from-amber-950\/40, .bg-white)) {
             color: var(--sv-text-on-fill) !important;
         }
         html.theme-light .bg-indigo-600.hover\:bg-indigo-500:not(:disabled):hover {
@@ -2410,6 +2415,14 @@
                     Reading and decoding Terraform state assets...
                 </div>
 
+                <!-- P11-FD297: the details could not be loaded (the dialog said why): try again in place -->
+                <div x-show="!isDetailsLoading && !workloadDetails && !!selectedWorkloadId" data-testid="workload-details-unloaded"
+                     class="p-12 text-center text-slate-400 text-xs space-y-3">
+                    <p>This workload's details are not loaded.</p>
+                    <button type="button" @click="loadWorkloadDetails()"
+                            class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-xs transition">Retry</button>
+                </div>
+
                 <div x-show="!isDetailsLoading && workloadDetails" class="space-y-6">
                     <!-- Decommissioned Banner (if applicable) -->
                     <template x-if="workloadDetails?.status === 'DECOMMISSIONED'">
@@ -2676,7 +2689,7 @@
                                             class="bg-slate-950 border border-slate-700 hover:border-slate-500 text-slate-200 text-xs font-mono rounded-lg px-3 py-1.5 focus:outline-none focus:border-indigo-500 shadow-inner">
                                         <template x-for="(run, idx) in workloadExecutionRuns" :key="run.trace_id">
                                             <option :value="run.trace_id"
-                                                    x-text="(run.status === 'SUCCEEDED' ? '🟢 ' : (run.status === 'FAILED' ? '🔴 ' : '🟡 ')) + (idx === 0 ? '[LATEST] ' : '') + run.trace_id + (run.outcome_type ? ' (' + run.outcome_type.replace(/_/g, ' ') + ')' : '') + (run.started_at ? ' · ' + run.started_at.substring(5, 16).replace('T', ' ') + ' UTC' : '')">
+                                                    x-text="runIcon(run, false) + (idx === 0 ? '[LATEST] ' : '') + run.trace_id + (run.outcome_type ? ' (' + run.outcome_type.replace(/_/g, ' ') + ')' : '') + (run.started_at ? ' · ' + run.started_at.substring(5, 16).replace('T', ' ') + ' UTC' : '')">
                                             </option>
                                         </template>
                                     </select>
@@ -2684,7 +2697,7 @@
                                           x-text="workloadExecutionRuns.length + (workloadExecutionRuns.length === 1 ? ' Run' : ' Runs Recorded')"></span>
                                 </div>
                                 <div class="flex items-center gap-2">
-                                    <template x-if="selectedWorkloadTraceId && !workloadDetailsAAR && !isWorkloadAARLoading">
+                                    <template x-if="selectedWorkloadTraceId && !workloadDetailsAAR && !isWorkloadAARLoading && outcomeFinished(workloadDetailsLatestOutcome)">
                                         <button @click="generateWorkloadAAR(selectedWorkloadTraceId)"
                                                 class="px-2.5 py-1 bg-indigo-600/20 hover:bg-indigo-600/40 text-indigo-300 hover:text-white border border-indigo-500/30 rounded-lg text-xs font-semibold transition flex items-center gap-1">
                                             <span>⚡ Synthesize Debrief</span>
@@ -2705,7 +2718,7 @@
                                 </div>
                                 <div>
                                     <h4 class="text-xs font-bold text-white">Synthesizing Mission Debrief & Autonomous Self-Healing Ledger...</h4>
-                                    <p class="text-[11px] text-indigo-300">Auditing pipeline execution logs, OpenTofu outputs, and platform interventions via Gemini Flash.</p>
+                                    <p class="text-[11px] text-indigo-300">Summarizing the run's recorded stages, error and outputs with the Control Center Assistant Model.</p>
                                 </div>
                             </div>
                             <span class="text-xs font-mono text-indigo-400">Processing...</span>
@@ -2714,30 +2727,31 @@
                         <!-- Prompt / Un-analyzed State -->
                         <div x-show="!isWorkloadAARLoading && !workloadDetailsAAR && (selectedWorkloadTraceId || workloadDetailsLatestTraceId)"
                              class="border rounded-2xl p-5 shadow-xl flex flex-col md:flex-row md:items-center justify-between gap-4 transition"
-                             :class="workloadDetailsLatestStatus === 'SUCCEEDED' ? 'bg-gradient-to-r from-emerald-950/30 via-slate-900 to-slate-900 border-emerald-500/30' : 'bg-gradient-to-r from-rose-950/30 via-slate-900 to-slate-900 border-rose-500/30'">
+                             :class="runStripBox(workloadDetailsLatestOutcome, false)">
                             <div class="flex items-start md:items-center gap-3.5">
                                 <div class="w-11 h-11 rounded-xl flex items-center justify-center text-2xl flex-shrink-0 shadow-inner"
-                                     :class="workloadDetailsLatestStatus === 'SUCCEEDED' ? 'bg-emerald-500/20 border border-emerald-500/40 text-emerald-400' : 'bg-rose-500/20 border border-rose-500/40 text-rose-400'">
-                                    <span x-text="workloadDetailsLatestStatus === 'SUCCEEDED' ? '🛡️' : '🚨'"></span>
+                                     :class="runStripIconBox(workloadDetailsLatestOutcome)">
+                                    <span x-text="runStrip(workloadDetailsLatestOutcome, 'icon')"></span>
                                 </div>
                                 <div>
                                     <div class="flex items-center gap-2 flex-wrap">
                                         <span class="px-2 py-0.5 text-[10px] font-bold rounded-full font-mono uppercase tracking-wider"
-                                              :class="workloadDetailsLatestStatus === 'SUCCEEDED' ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40' : 'bg-rose-500/20 text-rose-300 border border-rose-500/40'"
-                                              x-text="workloadDetailsLatestStatus === 'SUCCEEDED' ? 'Mission Succeeded' : 'Mission Failed'"></span>
+                                              :class="runStripBadge(workloadDetailsLatestOutcome)"
+                                              x-text="runStrip(workloadDetailsLatestOutcome, 'badge', selectedWorkloadRun()?.status)"></span>
                                         <span class="text-xs text-slate-400 font-mono" x-text="'Trace: ' + (selectedWorkloadTraceId || workloadDetailsLatestTraceId)"></span>
                                     </div>
                                     <h3 class="text-sm font-bold text-white mt-1"
-                                        x-text="workloadDetailsLatestStatus === 'SUCCEEDED' ? 'Autonomous Mission Debrief & Self-Healing Ledger Available' : 'Incident After-Action Report (AAR) & Post-Mortem Available'"></h3>
+                                        x-text="runStrip(workloadDetailsLatestOutcome, 'heading')"></h3>
                                     <p class="text-xs text-slate-400 mt-0.5"
-                                       x-text="workloadDetailsLatestStatus === 'SUCCEEDED' ? 'Review self-healing interventions, deployed service endpoints (not health-probed), and platform deliverables.' : 'Inspect root-cause failure analysis, blast radius, and one-click recommended recovery mode.'"></p>
+                                       x-text="runStrip(workloadDetailsLatestOutcome, 'body')"></p>
                                 </div>
                             </div>
                             <div class="flex items-center gap-2.5 w-full md:w-auto justify-end shrink-0">
                                 <button @click="generateWorkloadAAR(selectedWorkloadTraceId)"
+                                        x-show="outcomeFinished(workloadDetailsLatestOutcome)"
                                         :disabled="isWorkloadAARLoading"
                                         class="w-full md:w-auto px-4 py-2 rounded-xl font-bold text-xs shadow-lg transition flex items-center justify-center gap-2 disabled:opacity-50"
-                                        :class="workloadDetailsLatestStatus === 'SUCCEEDED' ? 'bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-400 hover:to-teal-500 text-slate-950 shadow-emerald-500/20' : 'bg-gradient-to-r from-rose-500 to-rose-600 hover:from-rose-400 hover:to-rose-500 text-white shadow-rose-500/20'">
+                                        :class="runStripButton(workloadDetailsLatestOutcome)">
                                     <span>📜 Generate Mission Debrief & AAR</span>
                                 </button>
                                 <button @click="flightDeckActiveTraceId = (selectedWorkloadTraceId || workloadDetailsLatestTraceId); activeTab = 'flightdeck'; fetchFlightDeckTelemetry(flightDeckActiveTraceId)"
@@ -2751,20 +2765,20 @@
                         <!-- Analyzed State / Full Report Card -->
                         <div x-show="!isWorkloadAARLoading && workloadDetailsAAR" 
                              class="bg-slate-900 border rounded-2xl p-6 shadow-2xl space-y-5"
-                             :class="workloadDetailsAAR?.status === 'SUCCEEDED' ? 'border-emerald-500/40' : 'border-rose-500/40'">
+                             :class="aarSucceeded(workloadDetailsAAR) ? 'border-emerald-500/40' : 'border-rose-500/40'">
                             <!-- Top Header -->
                             <div class="flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-slate-800 pb-4">
                                 <div class="flex items-center gap-3">
                                     <div class="w-10 h-10 rounded-xl flex items-center justify-center text-xl shadow-inner"
-                                         :class="workloadDetailsAAR?.status === 'SUCCEEDED' ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40' : 'bg-rose-500/20 text-rose-400 border border-rose-500/40'">
-                                        <span x-text="workloadDetailsAAR?.status === 'SUCCEEDED' ? '🛡️' : '🚨'"></span>
+                                         :class="aarSucceeded(workloadDetailsAAR) ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40' : 'bg-rose-500/20 text-rose-400 border border-rose-500/40'">
+                                        <span x-text="aarSucceeded(workloadDetailsAAR) ? '🛡️' : '🚨'"></span>
                                     </div>
                                     <div>
                                         <div class="flex items-center gap-2 flex-wrap">
                                             <span class="text-sm font-bold text-white tracking-tight"
-                                                  x-text="workloadDetailsAAR?.status === 'SUCCEEDED' ? 'Mission Flight Debrief & Self-Healing Ledger' : 'Incident After-Action Report (AAR)'"></span>
+                                                  x-text="aarSucceeded(workloadDetailsAAR) ? 'Mission Flight Debrief & Self-Healing Ledger' : 'Incident After-Action Report (AAR)'"></span>
                                             <span class="px-2 py-0.5 text-[9px] font-bold font-mono rounded-full uppercase"
-                                                  :class="workloadDetailsAAR?.outcome_type === 'SUCCESS_WITH_HEALING' ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40' : (workloadDetailsAAR?.status === 'SUCCEEDED' ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40' : 'bg-rose-500/20 text-rose-300 border border-rose-500/40')"
+                                                  :class="workloadDetailsAAR?.outcome_type === 'SUCCESS_WITH_HEALING' ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40' : (aarSucceeded(workloadDetailsAAR) ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40' : 'bg-rose-500/20 text-rose-300 border border-rose-500/40')"
                                                   x-text="workloadDetailsAAR?.outcome_type?.replace(/_/g, ' ')"></span>
                                         </div>
                                         <p class="text-xs text-slate-400 mt-0.5 font-mono">
@@ -2823,7 +2837,7 @@
                             </template>
 
                             <!-- Root Cause & Blast Radius & Action (When FAILED) -->
-                            <template x-if="workloadDetailsAAR?.status === 'FAILED'">
+                            <template x-if="reportShowsFailure(workloadDetailsAAR, workloadDetailsLatestOutcome)">
                                 <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
                                     <!-- Root Cause -->
                                     <div class="p-4 bg-slate-950/90 border border-rose-500/30 rounded-xl space-y-2">
@@ -2858,7 +2872,7 @@
                                             </span>
                                             <p class="text-xs text-slate-300 leading-normal" x-text="workloadDetailsAAR?.remediation?.immediate_action"></p>
                                         </div>
-                                        <template x-if="workloadDetailsAAR?.remediation?.recommended_mode">
+                                        <template x-if="workloadDetailsAAR?.remediation?.recommended_mode && workloadDetailsLatestOutcome !== 'STOPPED'">
                                             <button @click="openAARRelaunchModal()"
                                                     class="w-full py-2 px-3 bg-gradient-to-r from-indigo-500 to-indigo-600 hover:from-indigo-400 hover:to-indigo-500 text-white font-bold text-xs rounded-xl shadow-lg shadow-indigo-500/20 transition flex items-center justify-center gap-1.5">
                                                 <span>⚡ Relaunch with</span>
@@ -2870,7 +2884,7 @@
                             </template>
 
                             <!-- Live Endpoints (When SUCCEEDED) -->
-                            <template x-if="workloadDetailsAAR?.status === 'SUCCEEDED' && workloadDetailsAAR?.live_service_urls && workloadDetailsAAR.live_service_urls.length > 0">
+                            <template x-if="aarSucceeded(workloadDetailsAAR) && workloadDetailsAAR?.live_service_urls && workloadDetailsAAR.live_service_urls.length > 0">
                                 <div class="p-3 bg-slate-950 border border-emerald-500/20 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs">
                                     <div class="flex items-center gap-2">
                                         <span class="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse"></span>
@@ -3980,10 +3994,10 @@
                                     </template>
                                     <optgroup label="🏁 Recent Completed Missions (Last 10)">
                                         <template x-for="ex in (recentCompletedExecutions || []).slice(0, 10)" :key="ex.trace_id">
-                                            <option :value="ex.trace_id" x-text="(ex.status === 'SUCCEEDED' ? '✅ ' : (ex.status === 'FAILED' ? '❌ ' : '🏁 ')) + ex.trace_id + ' (' + ex.product_id + ')'"></option>
+                                            <option :value="ex.trace_id" x-text="runIcon(ex, true) + ex.trace_id + ' (' + ex.product_id + ')'"></option>
                                         </template>
                                         <template x-if="(!recentCompletedExecutions || recentCompletedExecutions.length === 0) && latestCompletedExecution">
-                                            <option :value="latestCompletedExecution.trace_id" x-text="'🏁 ' + latestCompletedExecution.trace_id + ' (' + latestCompletedExecution.product_id + ')'"></option>
+                                            <option :value="latestCompletedExecution.trace_id" x-text="runIcon(latestCompletedExecution, true) + latestCompletedExecution.trace_id + ' (' + latestCompletedExecution.product_id + ')'"></option>
                                         </template>
                                     </optgroup>
                                 </select>
@@ -4090,35 +4104,35 @@
                 </template>
 
                 <!-- Autonomous Mission Debrief & Self-Healing Ledger (AAR) Card -->
-                <template x-if="flightDeckExecution && ['SUCCEEDED', 'FAILED'].includes(flightDeckExecution.status)">
+                <template x-if="flightDeckExecution && runFinished(flightDeckExecution)">
                     <div class="space-y-4">
                         <!-- Unanalyzed State / Call-to-Action Strip -->
                         <div x-show="!currentAAR" 
                              class="rounded-2xl p-5 border shadow-xl flex flex-col md:flex-row items-center justify-between gap-4 transition-all"
-                             :class="flightDeckExecution.status === 'SUCCEEDED' ? 'bg-gradient-to-r from-emerald-950/40 via-slate-900 to-slate-900 border-emerald-500/30' : 'bg-gradient-to-r from-rose-950/40 via-slate-900 to-slate-900 border-rose-500/30'">
+                             :class="runStripBox(runOutcome(flightDeckExecution), true)">
                             <div class="flex items-center gap-4">
                                 <div class="w-12 h-12 rounded-xl flex items-center justify-center text-2xl flex-shrink-0 shadow-inner"
-                                     :class="flightDeckExecution.status === 'SUCCEEDED' ? 'bg-emerald-500/20 border border-emerald-500/40 text-emerald-400' : 'bg-rose-500/20 border border-rose-500/40 text-rose-400'">
-                                    <span x-text="flightDeckExecution.status === 'SUCCEEDED' ? '🛡️' : '🚨'"></span>
+                                     :class="runStripIconBox(runOutcome(flightDeckExecution))">
+                                    <span x-text="runStrip(runOutcome(flightDeckExecution), 'icon')"></span>
                                 </div>
                                 <div>
                                     <div class="flex items-center gap-2 flex-wrap">
                                         <span class="px-2 py-0.5 text-[10px] font-bold rounded-full font-mono uppercase tracking-wider"
-                                              :class="flightDeckExecution.status === 'SUCCEEDED' ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40' : 'bg-rose-500/20 text-rose-300 border border-rose-500/40'"
-                                              x-text="flightDeckExecution.status === 'SUCCEEDED' ? 'Mission Succeeded' : 'Mission Failed'"></span>
+                                              :class="runStripBadge(runOutcome(flightDeckExecution))"
+                                              x-text="runStrip(runOutcome(flightDeckExecution), 'badge', flightDeckExecution.status)"></span>
                                         <span class="text-xs text-slate-400 font-mono" x-text="'Trace: ' + flightDeckActiveTraceId"></span>
                                     </div>
                                     <h3 class="text-sm font-bold text-white mt-1"
-                                        x-text="flightDeckExecution.status === 'SUCCEEDED' ? 'Autonomous Mission Debrief & Self-Healing Ledger Available' : 'Incident After-Action Report (AAR) & Post-Mortem Available'"></h3>
+                                        x-text="runStrip(runOutcome(flightDeckExecution), 'heading')"></h3>
                                     <p class="text-xs text-slate-400 mt-0.5"
-                                       x-text="flightDeckExecution.status === 'SUCCEEDED' ? 'Review self-healing interventions, deployed service endpoints (not health-probed), and platform deliverables.' : 'Inspect root-cause failure analysis, blast radius, and one-click recommended recovery mode.'"></p>
+                                       x-text="runStrip(runOutcome(flightDeckExecution), 'body')"></p>
                                 </div>
                             </div>
                             <div class="flex items-center gap-3 w-full md:w-auto justify-end shrink-0">
                                 <button @click="generateAAR(flightDeckActiveTraceId)"
                                         :disabled="isAARLoading"
                                         class="w-full md:w-auto px-5 py-2.5 rounded-xl font-bold text-xs shadow-lg transition flex items-center justify-center gap-2 disabled:opacity-50"
-                                        :class="flightDeckExecution.status === 'SUCCEEDED' ? 'bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-400 hover:to-teal-500 text-slate-950 shadow-emerald-500/20' : 'bg-gradient-to-r from-rose-500 to-rose-600 hover:from-rose-400 hover:to-rose-500 text-white shadow-rose-500/20'">
+                                        :class="runStripButton(runOutcome(flightDeckExecution))">
                                     <span x-show="!isAARLoading">📜 Generate Mission Debrief & AAR</span>
                                     <span x-show="isAARLoading">Synthesizing Debrief...</span>
                                 </button>
@@ -4128,20 +4142,20 @@
                         <!-- Analyzed State / Full Report Card -->
                         <div x-show="currentAAR" 
                              class="bg-slate-900 border rounded-2xl p-6 shadow-2xl space-y-5"
-                             :class="currentAAR?.status === 'SUCCEEDED' ? 'border-emerald-500/40' : 'border-rose-500/40'">
+                             :class="aarSucceeded(currentAAR) ? 'border-emerald-500/40' : 'border-rose-500/40'">
                             <!-- Top Header -->
                             <div class="flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-slate-800 pb-4">
                                 <div class="flex items-center gap-3">
                                     <div class="w-10 h-10 rounded-xl flex items-center justify-center text-xl shadow-inner"
-                                         :class="currentAAR?.status === 'SUCCEEDED' ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40' : 'bg-rose-500/20 text-rose-400 border border-rose-500/40'">
-                                        <span x-text="currentAAR?.status === 'SUCCEEDED' ? '🛡️' : '🚨'"></span>
+                                         :class="aarSucceeded(currentAAR) ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40' : 'bg-rose-500/20 text-rose-400 border border-rose-500/40'">
+                                        <span x-text="aarSucceeded(currentAAR) ? '🛡️' : '🚨'"></span>
                                     </div>
                                     <div>
                                         <div class="flex items-center gap-2 flex-wrap">
                                             <span class="text-sm font-bold text-white tracking-tight"
-                                                  x-text="currentAAR?.status === 'SUCCEEDED' ? 'Mission Flight Debrief & Self-Healing Ledger' : 'Incident After-Action Report (AAR)'"></span>
+                                                  x-text="aarSucceeded(currentAAR) ? 'Mission Flight Debrief & Self-Healing Ledger' : 'Incident After-Action Report (AAR)'"></span>
                                             <span class="px-2 py-0.5 text-[9px] font-bold font-mono rounded-full uppercase"
-                                                  :class="currentAAR?.outcome_type === 'SUCCESS_WITH_HEALING' ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40' : (currentAAR?.status === 'SUCCEEDED' ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40' : 'bg-rose-500/20 text-rose-300 border border-rose-500/40')"
+                                                  :class="currentAAR?.outcome_type === 'SUCCESS_WITH_HEALING' ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40' : (aarSucceeded(currentAAR) ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40' : 'bg-rose-500/20 text-rose-300 border border-rose-500/40')"
                                                   x-text="currentAAR?.outcome_type?.replace(/_/g, ' ')"></span>
                                         </div>
                                         <p class="text-xs text-slate-400 mt-0.5 font-mono">
@@ -4195,7 +4209,7 @@
                             </template>
 
                             <!-- Root Cause & Blast Radius & Action (When FAILED) -->
-                            <template x-if="currentAAR?.status === 'FAILED'">
+                            <template x-if="reportShowsFailure(currentAAR, runOutcome(flightDeckExecution))">
                                 <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
                                     <!-- Root Cause -->
                                     <div class="p-4 bg-slate-950/90 border border-rose-500/30 rounded-xl space-y-2">
@@ -4230,7 +4244,7 @@
                                             </span>
                                             <p class="text-xs text-slate-300 leading-normal" x-text="currentAAR?.remediation?.immediate_action"></p>
                                         </div>
-                                        <template x-if="currentAAR?.remediation?.recommended_mode">
+                                        <template x-if="currentAAR?.remediation?.recommended_mode && runOutcome(flightDeckExecution) !== 'STOPPED'">
                                             <button @click="openRelaunchModal({request_id: flightDeckExecution?.request_id, title: flightDeckExecution?.feature_title, mode: currentAAR.remediation.recommended_mode})"
                                                     class="w-full py-2 px-3 bg-gradient-to-r from-indigo-500 to-indigo-600 hover:from-indigo-400 hover:to-indigo-500 text-white font-bold text-xs rounded-xl shadow-lg shadow-indigo-500/20 transition flex items-center justify-center gap-1.5">
                                                 <span>⚡ Relaunch with</span>
@@ -4242,7 +4256,7 @@
                             </template>
 
                             <!-- Live Endpoints (When SUCCEEDED) -->
-                            <template x-if="currentAAR?.status === 'SUCCEEDED' && currentAAR?.live_service_urls && currentAAR.live_service_urls.length > 0">
+                            <template x-if="aarSucceeded(currentAAR) && currentAAR?.live_service_urls && currentAAR.live_service_urls.length > 0">
                                 <div class="p-3 bg-slate-950 border border-emerald-500/20 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs">
                                     <div class="flex items-center gap-2">
                                         <span class="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse"></span>
@@ -4683,8 +4697,8 @@
                                         @click="openFlightDeck(item.trace_id)">
                                         <td class="py-2.5 px-3 font-sans">
                                             <span class="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider border"
-                                                  :class="item.status === 'ACTIVE' ? 'bg-cyan-500/10 text-cyan-300 border-cyan-500/30 animate-pulse' : (item.status === 'SUCCEEDED' ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30' : (item.status === 'FAILED' ? 'bg-rose-500/10 text-rose-300 border-rose-500/30' : 'bg-slate-800 text-slate-400 border-slate-700'))"
-                                                  x-text="(item.status === 'ACTIVE' ? '⚡ ' : (item.status === 'SUCCEEDED' ? '✅ ' : (item.status === 'FAILED' ? '❌ ' : '🏁 '))) + item.status"></span>
+                                                  :class="item.status === 'ACTIVE' ? 'bg-cyan-500/10 text-cyan-300 border-cyan-500/30 animate-pulse' : runHistoryClass(item)"
+                                                  x-text="(item.status === 'ACTIVE' ? '⚡ ' : runIcon(item, true)) + item.status"></span>
                                         </td>
                                         <td class="py-2.5 px-3 font-bold text-cyan-300" x-text="item.trace_id"></td>
                                         <td class="py-2.5 px-3 text-indigo-300" x-text="item.product_id"></td>
@@ -10563,7 +10577,7 @@
                 isAARLoading: false,
                 workloadDetailsAAR: null,
                 workloadDetailsLatestTraceId: null,
-                workloadDetailsLatestStatus: null,
+                workloadDetailsLatestOutcome: 'NOT_FINISHED',   // P11-FD301: the selected run's run_outcome
                 workloadExecutionRuns: [],
                 selectedWorkloadTraceId: null,
                 isWorkloadAARLoading: false,
@@ -10797,6 +10811,113 @@
                     return { action: action, target: target || '', status: 0, code: '', guide: null, body: null,
                              detail: 'No answer from the Control Center (' + ((e && e.message) || 'network error') +
                                      '). The action may still have run: reload the page and check before trying again.' };
+                },
+
+                // P11-FD294: a report's own verdict (the server maps run statuses to success, incl. Express COMPLETED)
+                aarSucceeded(aar) {
+                    return ['SUCCESS_CLEAN', 'SUCCESS_WITH_HEALING'].includes(aar?.outcome_type);
+                },
+
+                // P11-FD301 (register RUN-OUTCOME-DISPLAY): a run's outcome is the server's run_outcome (SUCCEEDED,
+                // FAILED, STOPPED, UNCONFIRMED, NOT_FINISHED); the page never re-lists run statuses. A missing or
+                // unknown value counts as not finished: no report button and no outcome claimed.
+                runOutcome(run) {
+                    const o = run?.run_outcome;
+                    return ['SUCCEEDED', 'FAILED', 'STOPPED', 'UNCONFIRMED'].includes(o) ? o : 'NOT_FINISHED';
+                },
+
+                outcomeFinished(outcome) {
+                    return ['SUCCEEDED', 'FAILED', 'STOPPED'].includes(outcome);
+                },
+
+                runFinished(run) {
+                    return this.outcomeFinished(this.runOutcome(run));
+                },
+
+                // A report's failure details show only for a run that failed or was stopped: an old cached report
+                // written while its run was still going (before P11-FD294) stays closed on a run that then succeeded.
+                reportShowsFailure(report, outcome) {
+                    return !!report && !this.aarSucceeded(report) && ['FAILED', 'STOPPED'].includes(outcome);
+                },
+
+                selectedWorkloadRun() {
+                    const tId = this.selectedWorkloadTraceId || this.workloadDetailsLatestTraceId;
+                    return (this.workloadExecutionRuns || []).find(r => r.trace_id === tId) || null;
+                },
+
+                runIcon(run, onDeck) {
+                    const icons = onDeck
+                        ? {SUCCEEDED: '✅ ', FAILED: '❌ ', STOPPED: '⏹ ', UNCONFIRMED: '❔ ', NOT_FINISHED: '🏁 '}
+                        : {SUCCEEDED: '🟢 ', FAILED: '🔴 ', STOPPED: '⏹ ', UNCONFIRMED: '❔ ', NOT_FINISHED: '🟡 '};
+                    return icons[this.runOutcome(run)];
+                },
+
+                runHistoryClass(run) {
+                    return {SUCCEEDED: 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30',
+                            FAILED: 'bg-rose-500/10 text-rose-300 border-rose-500/30',
+                            STOPPED: 'bg-amber-500/10 text-amber-300 border-amber-500/30'}[this.runOutcome(run)]
+                        || 'bg-slate-800 text-slate-400 border-slate-700';
+                },
+
+                // The report strip's classes per outcome, one function per part and written out in full (no composed class
+                // names) so the light theme and tests/cc_contrast_audit.py see each. SUCCEEDED and FAILED are exactly the two
+                // strips the page had before P11-FD301.
+                stripOutcome(outcome) {
+                    return ['SUCCEEDED', 'FAILED', 'STOPPED', 'UNCONFIRMED'].includes(outcome) ? outcome : 'NOT_FINISHED';
+                },
+
+                runStripBox(outcome, onDeck) {
+                    return {SUCCEEDED: onDeck ? 'bg-gradient-to-r from-emerald-950/40 via-slate-900 to-slate-900 border-emerald-500/30' : 'bg-gradient-to-r from-emerald-950/30 via-slate-900 to-slate-900 border-emerald-500/30',
+                            FAILED: onDeck ? 'bg-gradient-to-r from-rose-950/40 via-slate-900 to-slate-900 border-rose-500/30' : 'bg-gradient-to-r from-rose-950/30 via-slate-900 to-slate-900 border-rose-500/30',
+                            STOPPED: onDeck ? 'bg-gradient-to-r from-amber-950/40 via-slate-900 to-slate-900 border-amber-500/30' : 'bg-gradient-to-r from-amber-950/30 via-slate-900 to-slate-900 border-amber-500/30',
+                            UNCONFIRMED: onDeck ? 'bg-gradient-to-r from-slate-900 via-slate-900 to-slate-900 border-slate-500/30' : 'bg-gradient-to-r from-slate-900 via-slate-900 to-slate-900 border-slate-500/30',
+                            NOT_FINISHED: onDeck ? 'bg-gradient-to-r from-slate-900 via-slate-900 to-slate-900 border-slate-500/30' : 'bg-gradient-to-r from-slate-900 via-slate-900 to-slate-900 border-slate-500/30'}[this.stripOutcome(outcome)];
+                },
+
+                runStripIconBox(outcome) {
+                    return {SUCCEEDED: 'bg-emerald-500/20 border border-emerald-500/40 text-emerald-400',
+                            FAILED: 'bg-rose-500/20 border border-rose-500/40 text-rose-400',
+                            STOPPED: 'bg-amber-500/20 border border-amber-500/40 text-amber-400',
+                            UNCONFIRMED: 'bg-slate-800 border border-slate-700 text-slate-400',
+                            NOT_FINISHED: 'bg-slate-800 border border-slate-700 text-slate-400'}[this.stripOutcome(outcome)];
+                },
+
+                runStripBadge(outcome) {
+                    return {SUCCEEDED: 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40',
+                            FAILED: 'bg-rose-500/20 text-rose-300 border border-rose-500/40',
+                            STOPPED: 'bg-amber-500/20 text-amber-300 border border-amber-500/40',
+                            UNCONFIRMED: 'bg-slate-800 text-slate-400 border border-slate-700',
+                            NOT_FINISHED: 'bg-slate-800 text-slate-400 border border-slate-700'}[this.stripOutcome(outcome)];
+                },
+
+                runStripButton(outcome) {
+                    return {SUCCEEDED: 'bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-400 hover:to-teal-500 text-slate-950 shadow-emerald-500/20',
+                            FAILED: 'bg-gradient-to-r from-rose-500 to-rose-600 hover:from-rose-400 hover:to-rose-500 text-white shadow-rose-500/20',
+                            STOPPED: 'bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 shadow-amber-500/20',
+                            UNCONFIRMED: 'bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700',
+                            NOT_FINISHED: 'bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700'}[this.stripOutcome(outcome)];
+                },
+
+                // The report strip's texts per outcome.
+                runStrip(outcome, part, statusWord) {
+                    const o = this.stripOutcome(outcome);
+                    const view = {
+                        icon: {SUCCEEDED: '🛡️', FAILED: '🚨', STOPPED: '⏹', UNCONFIRMED: '❔', NOT_FINISHED: '⏳'}[o],
+                        badge: {SUCCEEDED: 'Mission Succeeded', FAILED: 'Mission Failed',
+                                STOPPED: 'Mission Stopped' + (statusWord && statusWord !== 'FAILED' ? ' · ' + statusWord : ''),
+                                UNCONFIRMED: 'Outcome Unknown', NOT_FINISHED: 'Mission In Progress'}[o],
+                        heading: {SUCCEEDED: 'Autonomous Mission Debrief & Self-Healing Ledger Available',
+                                  FAILED: 'Incident After-Action Report (AAR) & Post-Mortem Available',
+                                  STOPPED: 'After-Action Report available for the stopped run',
+                                  UNCONFIRMED: "This run's outcome is unknown",
+                                  NOT_FINISHED: 'This run has not finished'}[o],
+                        body: {SUCCEEDED: 'Review self-healing interventions, deployed service endpoints (not health-probed), and platform deliverables.',
+                               FAILED: 'Inspect root-cause failure analysis, blast radius, and one-click recommended recovery mode.',
+                               STOPPED: 'Inspect where the run stopped and why.',
+                               UNCONFIRMED: "The re-apply's build event may not have been sent, so this run's outcome is unknown. The deployment lock expires 15 minutes after the attempt.",
+                               NOT_FINISHED: 'The report can be written when the run has finished. Press 🔄 to refresh.'}[o],
+                    };
+                    return view[part];
                 },
 
                 showActionError(err) {
@@ -11055,7 +11176,7 @@
                                 this.flightDeckExecution = await bRes.json();
                             }
                         }
-                        if (this.flightDeckExecution && ['SUCCEEDED', 'FAILED', 'CANCELLED', 'ABORTED'].includes(this.flightDeckExecution.status)) {
+                        if (this.flightDeckExecution && this.runFinished(this.flightDeckExecution)) {   // P11-FD301
                             await this.fetchAAR(traceId);
                         } else {
                             this.currentAAR = null;
@@ -11102,11 +11223,11 @@
                                 this.showToast('Mission Debrief & Self-Healing Ledger generated!', 'success');
                             }
                         } else {
-                            const err = await res.json().catch(() => ({ detail: 'Failed to generate AAR' }));
-                            this.showToast(err.detail || 'Failed to generate AAR', 'error');
+                            // P11-FD294: a typed answer (e.g. 409 AAR_RUN_NOT_FINISHED) is shown readably, never [object Object]
+                            this.showActionError(await this.describeActionError(res, 'Generate report', tId));
                         }
                     } catch (e) {
-                        this.showToast('Failed to generate AAR: ' + e.message, 'error');
+                        this.showActionError(this.networkActionError(e, 'Generate report', tId));
                     } finally {
                         this.isAARLoading = false;
                     }
@@ -11141,7 +11262,7 @@
                     this.selectedWorkloadTraceId = tId;
                     const runMeta = (this.workloadExecutionRuns || []).find(r => r.trace_id === tId);
                     this.workloadDetailsLatestTraceId = tId;
-                    this.workloadDetailsLatestStatus = runMeta ? runMeta.status : 'UNKNOWN';
+                    this.workloadDetailsLatestOutcome = this.runOutcome(runMeta);   // P11-FD301: a missing run is not finished
                     try {
                         const res = await fetch(`/api/pipeline/executions/${encodeURIComponent(tId)}/aar`);
                         if (res.ok) {
@@ -11181,11 +11302,11 @@
                                 this.showToast('Mission Debrief & Self-Healing Ledger generated!', 'success');
                             }
                         } else {
-                            const err = await res.json().catch(() => ({ detail: 'Failed to generate AAR' }));
-                            this.showToast(err.detail || 'Failed to generate AAR', 'error');
+                            // P11-FD294: a typed answer (e.g. 409 AAR_RUN_NOT_FINISHED) is shown readably, never [object Object]
+                            this.showActionError(await this.describeActionError(res, 'Generate report', tId));
                         }
                     } catch (e) {
-                        this.showToast('Failed to generate AAR: ' + e.message, 'error');
+                        this.showActionError(this.networkActionError(e, 'Generate report', tId));
                     } finally {
                         this.isWorkloadAARLoading = false;
                     }
@@ -11198,7 +11319,8 @@
                         if (document.visibilityState !== 'visible') return;
                         if (this.activeTab === 'flightdeck' && this.flightDeckActiveTraceId === traceId) {
                             await this.fetchFlightDeckTelemetry(traceId);
-                            if (this.flightDeckExecution && ['SUCCEEDED', 'FAILED', 'CANCELLED', 'ABORTED'].includes(this.flightDeckExecution.status)) {
+                            // P11-FD301: stop once the run is not in progress (finished, or its outcome is unknown)
+                            if (this.flightDeckExecution && this.runOutcome(this.flightDeckExecution) !== 'NOT_FINISHED') {
                                 this.stopFlightDeckPolling();
                             }
                         } else {
@@ -12281,11 +12403,18 @@
                             await this.fetchWorkloadPlans();
                             await this.fetchWorkloadExecutions(this.selectedWorkloadId);
                         } else {
-                            this.showToast('Could not load workload details', 'error');
+                            // P11-FD297: the typed answer (WORKLOAD_NOT_FOUND / WORKLOAD_RECORD_UNREADABLE), and no earlier
+                            // workload's facts left on the page; a late answer for an earlier selection changes nothing.
+                            const err = await this.describeActionError(res, 'Load workload details', requestedId);
+                            if (requestedId !== this.selectedWorkloadId) return;
+                            this.workloadDetails = null;
+                            this.showActionError(err);
                         }
                     } catch (e) {
                         console.error('Failed to load workload details:', e);
-                        this.showToast('Network error loading details', 'error');
+                        if (requestedId !== this.selectedWorkloadId) return;
+                        this.workloadDetails = null;
+                        this.showActionError(this.networkActionError(e, 'Load workload details', requestedId));
                     } finally {
                         if (requestedId === this.selectedWorkloadId) this.isDetailsLoading = false;
                     }

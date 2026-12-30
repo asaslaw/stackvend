@@ -664,3 +664,423 @@ def test_an_upgrade_answers_in_its_own_dialog(html, tmp_path, case):
     drift, history = "/api/workloads/wl-a/iac-drift-status", "/api/workloads/wl-a/iac-upgrades"
     assert reads == {"success": [drift, history], "refused": [history], "network error": []}[case]
     assert busy is False
+
+
+# ------------------------------------------------------------------------------- P11-FD294: the two report cards
+def _p11_handler(html, name):
+    start = html.index(f"                async {name}(")
+    return html[start:html.index("\n                },\n", start)]
+
+
+def test_p11_fd294_generate_handlers_show_the_typed_answer(html):
+    for name in ("generateAAR", "generateWorkloadAAR"):
+        body = _p11_handler(html, name)
+        assert "this.showActionError(await this.describeActionError(res, 'Generate report', tId))" in body, name
+        assert "this.showActionError(this.networkActionError(e, 'Generate report', tId))" in body, name
+        assert "err.detail" not in body and "res.json().catch" not in body, name
+
+
+def test_p11_fd294_report_cards_read_the_reports_verdict_not_its_status(html):
+    assert "workloadDetailsAAR?.status === 'SUCCEEDED'" not in html
+    assert "currentAAR?.status === 'SUCCEEDED'" not in html
+    assert html.count("aarSucceeded(workloadDetailsAAR)") == 6 and html.count("aarSucceeded(currentAAR)") == 6
+    assert "return ['SUCCESS_CLEAN', 'SUCCESS_WITH_HEALING'].includes(aar?.outcome_type);" in html
+    assert "Auditing pipeline execution logs" not in html
+    assert ("Summarizing the run's recorded stages, error and outputs with the Control Center Assistant Model."
+            in html)
+
+
+def _report_patch(status, outcome, run_outcome=None):
+    """P11-FD301: the run's own outcome is set too (the failure grid needs a FAILED or STOPPED run)."""
+    run_outcome = run_outcome or ("SUCCEEDED" if outcome.startswith("SUCCESS") else "FAILED")
+    report = json.dumps({"trace_id": "t1", "product_id": "shop", "status": status, "outcome_type": outcome,
+                         "executive_summary": "x", "self_healing_interventions": [],
+                         "root_cause": None if outcome.startswith("SUCCESS") else {"failure_class": "X"},
+                         "remediation": {"recommended_mode": "AUTO", "immediate_action": "fix it"},
+                         "live_service_urls": ["https://shop.run.app"], "generated_at": "t", "model_used": "m"})
+    return (f"state.workloadDetailsAAR = {report}; state.currentAAR = {report};\n"
+            f"state.workloadDetailsLatestOutcome = '{run_outcome}';\n"
+            f"state.flightDeckExecution = {{status: 'X', run_outcome: '{run_outcome}', stages: {{}}}};\n")
+
+
+# P11-FD301: the failure grid opens on the report's verdict AND the run's outcome; Relaunch is hidden on a stopped run.
+GRID = {"workloadDetailsAAR": "reportShowsFailure(workloadDetailsAAR, workloadDetailsLatestOutcome)",
+        "currentAAR": "reportShowsFailure(currentAAR, runOutcome(flightDeckExecution))"}
+RELAUNCH = {"workloadDetailsAAR": "workloadDetailsAAR?.remediation?.recommended_mode && "
+                                  "workloadDetailsLatestOutcome !== 'STOPPED'",
+            "currentAAR": "currentAAR?.remediation?.recommended_mode && runOutcome(flightDeckExecution) !== 'STOPPED'"}
+
+
+def _card(seen, var):
+    icon = seen[_key("span", "x-text", f"aarSucceeded({var}) ? '🛡️' : '🚨'")]
+    title = seen[_key("span", "x-text", f"aarSucceeded({var}) ? 'Mission Flight Debrief & Self-Healing Ledger' : "
+                                        "'Incident After-Action Report (AAR)'")]
+    endpoints = seen[_key("template", "x-if", f"aarSucceeded({var}) && {var}?.live_service_urls && "
+                                              f"{var}.live_service_urls.length > 0")]
+    failure_grid = seen[_key("template", "x-if", GRID[var])]
+    return icon, title, endpoints, failure_grid
+
+
+SUCCESS_CARD = ("🛡️", "Mission Flight Debrief & Self-Healing Ledger", "true", "false")
+
+
+@pytest.mark.parametrize("status", ["COMPLETED", "SUCCEEDED"])
+def test_p11_fd294_a_success_report_renders_as_a_success_in_both_cards(html, tmp_path, status):
+    """Owner decision 4: an Express run's COMPLETED report (and an old cached SUCCEEDED one) shows as a success."""
+    got = _load(html, tmp_path, patch=_report_patch(status, "SUCCESS_CLEAN"))
+    for var in ("workloadDetailsAAR", "currentAAR"):
+        assert _card(got["seen"], var) == SUCCESS_CARD, var
+    assert not [e for e in got["errors"] if "AAR" in e["value"] or "aarSucceeded" in e["value"]]
+
+
+def test_p11_fd294_negative_a_failed_report_renders_as_an_incident(html, tmp_path):
+    got = _load(html, tmp_path, patch=_report_patch("FAILED", "FAILURE_RECOVERABLE"))
+    for var in ("workloadDetailsAAR", "currentAAR"):
+        assert _card(got["seen"], var) == ("🚨", "Incident After-Action Report (AAR)", "false", "true"), var
+
+
+# ---------------------------------------------------------------------- P11-FD297: workload details for a missing id
+def test_p11_fd297_details_loader_shows_the_typed_answer_after_the_stale_check(html):
+    body = _p11_handler(html, "loadWorkloadDetails")
+    failed = body[body.index("} else {"):body.index("} catch (e) {")]
+    order = ["const err = await this.describeActionError(res, 'Load workload details', requestedId);",
+             "if (requestedId !== this.selectedWorkloadId) return;", "this.workloadDetails = null;",
+             "this.showActionError(err);"]
+    assert [failed.index(s) for s in order] == sorted(failed.index(s) for s in order)
+    caught = body[body.index("} catch (e) {"):body.index("} finally {")]
+    order = ["if (requestedId !== this.selectedWorkloadId) return;", "this.workloadDetails = null;",
+             "this.showActionError(this.networkActionError(e, 'Load workload details', requestedId));"]
+    assert [caught.index(s) for s in order] == sorted(caught.index(s) for s in order)
+    assert "Could not load workload details" not in body and "Network error loading details" not in body
+
+
+DETAILS_RUN = r"""
+(async function () {
+    var state = controlCenterApp('ADMIN', 'op@example.com');
+    var calls = [];
+    function gate() { var g = {}; g.promise = new Promise(function (ok, no) { g.ok = ok; g.no = no; }); return g; }
+    globalThis.fetch = function (url, options) {
+        var call = {url: url, head: gate(), body: gate()};
+        calls.push(call);
+        return call.head.promise;
+    };
+    async function settle() { for (var i = 0; i < 20; i++) await null; }
+    async function head(call, status) {
+        call.head.ok({status: status, ok: status >= 200 && status < 300,
+                      text: function () { return call.body.promise; },
+                      json: function () { return call.body.promise.then(JSON.parse); }});
+        await settle();
+    }
+    async function answer(call, status, text) { await head(call, status); call.body.ok(text); await settle(); }
+    async function reject(call, message) { call.head.no(new TypeError(message)); await settle(); }
+    function view() {
+        var e = state.actionError;
+        return {details: state.workloadDetails && state.workloadDetails.product_id, loading: state.isDetailsLoading,
+                error: e && {action: e.action, target: e.target, status: e.status, code: e.code, detail: e.detail}};
+    }
+    function details(pid) { return calls.filter(function (c) { return c.url === '/api/workloads/' + pid + '/details'; })[0]; }
+    function open(pid) { state.selectedWorkloadId = pid; state.loadWorkloadDetails(); }
+    var out = [];
+    __SCENARIO__
+    return JSON.stringify(out);
+})()
+"""
+NOT_FOUND = json.dumps(json.dumps({"detail": {"error_class": "WORKLOAD_NOT_FOUND", "stage": "workload_details",
+                                              "product_id": "gone", "detail": "No workload with this id exists."}}))
+
+
+def _details_run(html, tmp_path, scenario):
+    return _node(PRELUDE + _scripts(html) + "\n" + DETAILS_RUN.replace("__SCENARIO__", scenario), tmp_path)
+
+
+def test_p11_fd297_a_missing_workload_clears_the_page_and_shows_why(html, tmp_path):
+    shown, gone = _details_run(html, tmp_path, f"""
+        open('wl-a'); await settle(); await answer(details('wl-a'), 200, '{{"product_id": "wl-a"}}'); out.push(view());
+        open('gone'); await settle(); await answer(details('gone'), 404, {NOT_FOUND}); out.push(view());""")
+    assert shown["details"] == "wl-a" and shown["error"] is None
+    assert gone["details"] is None and gone["loading"] is False
+    assert gone["error"] == {"action": "Load workload details", "target": "gone", "status": 404,
+                             "code": "WORKLOAD_NOT_FOUND", "detail": "No workload with this id exists."}
+
+
+def test_p11_fd297_no_answer_clears_the_page_and_says_so(html, tmp_path):
+    [got] = _details_run(html, tmp_path, """
+        open('wl-a'); await settle(); await answer(details('wl-a'), 200, '{"product_id": "wl-a"}');
+        open('wl-b'); await settle(); await reject(details('wl-b'), 'Failed to fetch'); out.push(view());""")
+    assert got["details"] is None and got["error"]["status"] == 0 and got["error"]["target"] == "wl-b"
+    assert got["error"]["detail"].startswith("No answer from the Control Center (Failed to fetch).")
+
+
+@pytest.mark.parametrize("late", [
+    "await answer(details('gone'), 404, %s);" % NOT_FOUND,
+    "details('gone').body.ok(%s); await settle();" % NOT_FOUND,
+    "await reject(details('gone'), 'Failed to fetch');"], ids=["refusal", "slow body", "no answer"])
+def test_p11_fd297_a_late_failure_for_an_earlier_selection_changes_nothing(html, tmp_path, late):
+    """'gone' is opened, then 'wl-b' is opened and answers; the earlier selection's failure lands afterwards."""
+    slow_body = "body.ok" in late
+    answered, after = _details_run(html, tmp_path, f"""
+        open('gone'); await settle(); {"await head(details('gone'), 404);" if slow_body else ""}
+        open('wl-b'); await settle(); await answer(details('wl-b'), 200, '{{"product_id": "wl-b"}}');
+        out.push(view()); {late} out.push(view());""")
+    assert answered["details"] == "wl-b" and answered["error"] is None
+    assert after == answered
+
+
+def test_p11_fd297_without_the_check_after_the_await_the_late_error_lands(html, tmp_path):
+    """Not vacuous: with the stale check moved before the body is read, the same slow-body scenario fails."""
+    old_branch = ("const err = await this.describeActionError(res, 'Load workload details', requestedId);\n"
+                  "                            if (requestedId !== this.selectedWorkloadId) return;")
+    assert old_branch in html
+    moved = html.replace(old_branch, "if (requestedId !== this.selectedWorkloadId) return;\n"
+                         "                            const err = await this.describeActionError(res, "
+                         "'Load workload details', requestedId);")
+    _, after = _details_run(moved, tmp_path, f"""
+        open('gone'); await settle(); await head(details('gone'), 404);
+        open('wl-b'); await settle(); await answer(details('wl-b'), 200, '{{"product_id": "wl-b"}}');
+        out.push(view()); details('gone').body.ok({NOT_FOUND}); await settle(); out.push(view());""")
+    assert after["error"] is not None and after["error"]["code"] == "WORKLOAD_NOT_FOUND"
+
+
+UNLOADED = "!isDetailsLoading && !workloadDetails && !!selectedWorkloadId"
+
+
+def test_p11_fd297_an_unloaded_workload_offers_a_retry(html, tmp_path):
+    got = _load(html, tmp_path, patch="state.activeTab = 'details'; state.selectedWorkloadId = 'gone';\n"
+                                      "state.isDetailsLoading = false; state.workloadDetails = null;\n")
+    assert got["seen"][_key("div", "x-show", UNLOADED)] == "true"
+    body = html[html.index('data-testid="workload-details-unloaded"'):]
+    assert body.index('@click="loadWorkloadDetails()"') < body.index("</div>")
+
+
+def test_p11_fd297_negative_a_loaded_workload_shows_no_retry(html, tmp_path):
+    got = _load(html, tmp_path, patch="state.activeTab = 'details'; state.selectedWorkloadId = 'shop';\n"
+                                      "state.isDetailsLoading = false; state.workloadDetails = {product_id: 'shop'};\n")
+    assert got["seen"][_key("div", "x-show", UNLOADED)] == "false"
+
+
+# ---------------------------------------------------------------------- P11-FD301: the run screens show run_outcome
+# Plan docs/planning/fd301-run-outcome-display-plan.md r2, register RUN-OUTCOME-DISPLAY. The server sends each run's
+# run_outcome; the page compares it to five constants and never re-lists run statuses.
+OLD_STATUS_BINDINGS = ("run.status === 'SUCCEEDED'", "ex.status === 'SUCCEEDED'", "item.status === 'SUCCEEDED'",
+                       "flightDeckExecution.status === 'SUCCEEDED'", "workloadDetailsLatestStatus",
+                       "['SUCCEEDED', 'FAILED'].includes(flightDeckExecution.status)",
+                       "workloadDetailsAAR?.status === 'FAILED'", "currentAAR?.status === 'FAILED'",
+                       "['SUCCEEDED', 'FAILED', 'CANCELLED', 'ABORTED']")
+
+
+def test_p11_fd301_no_run_screen_re_lists_statuses(html):
+    for old in OLD_STATUS_BINDINGS:
+        assert old not in html, old
+    assert "return ['SUCCEEDED', 'FAILED', 'STOPPED', 'UNCONFIRMED'].includes(o) ? o : 'NOT_FINISHED';" in html
+    assert "return ['SUCCEEDED', 'FAILED', 'STOPPED'].includes(outcome);" in html
+    assert ("return !!report && !this.aarSucceeded(report) && ['FAILED', 'STOPPED'].includes(outcome);" in html)
+    fetch, poll = _p11_handler(html, "fetchFlightDeckTelemetry"), html[html.index("startFlightDeckPolling(traceId) {"):]
+    assert "if (this.flightDeckExecution && this.runFinished(this.flightDeckExecution)) {" in fetch
+    assert "if (this.flightDeckExecution && this.runOutcome(this.flightDeckExecution) !== 'NOT_FINISHED') {" in poll[:900]
+
+
+def _strip(seen, deck):
+    outcome = "runOutcome(flightDeckExecution)" if deck else "workloadDetailsLatestOutcome"
+    word = "flightDeckExecution.status" if deck else "selectedWorkloadRun()?.status"
+    flag = "true" if deck else "false"
+    keys = {"box": ("div", ":class", "box"), "iconbox": ("div", ":class", "iconbox"), "icon": ("span", "x-text", "icon"),
+            "badgeclass": ("span", ":class", "badgeclass"), "heading": ("h3", "x-text", "heading"),
+            "body": ("p", "x-text", "body"), "button": ("button", ":class", "button")}
+    classes = {"box": f"runStripBox({outcome}, {flag})", "iconbox": f"runStripIconBox({outcome})",
+               "badgeclass": f"runStripBadge({outcome})", "button": f"runStripButton({outcome})"}
+    view = {name: seen.get(_key(tag, attr, classes[part] if attr == ":class" else f"runStrip({outcome}, '{part}')"))
+            for name, (tag, attr, part) in keys.items()}
+    view["badge"] = seen.get(_key("span", "x-text", f"runStrip({outcome}, 'badge', {word})"))
+    return view
+
+
+def _picked(seen, prefix):
+    [value] = [v for k, v in seen.items() if k.startswith(f"option|x-text|{prefix}")]
+    return value
+
+
+# Do No Harm: the two strips exactly as the template rendered them before P11-FD301 (main ccc243f6).
+OLD_SUCCESS_STRIP = {
+    "box": "bg-gradient-to-r from-emerald-950/30 via-slate-900 to-slate-900 border-emerald-500/30",
+    "iconbox": "bg-emerald-500/20 border border-emerald-500/40 text-emerald-400", "icon": "🛡️",
+    "badgeclass": "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40", "badge": "Mission Succeeded",
+    "heading": "Autonomous Mission Debrief & Self-Healing Ledger Available",
+    "body": "Review self-healing interventions, deployed service endpoints (not health-probed), and platform deliverables.",
+    "button": "bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-400 hover:to-teal-500 text-slate-950 "
+              "shadow-emerald-500/20"}
+OLD_FAILED_STRIP = {
+    "box": "bg-gradient-to-r from-rose-950/30 via-slate-900 to-slate-900 border-rose-500/30",
+    "iconbox": "bg-rose-500/20 border border-rose-500/40 text-rose-400", "icon": "🚨",
+    "badgeclass": "bg-rose-500/20 text-rose-300 border border-rose-500/40", "badge": "Mission Failed",
+    "heading": "Incident After-Action Report (AAR) & Post-Mortem Available",
+    "body": "Inspect root-cause failure analysis, blast radius, and one-click recommended recovery mode.",
+    "button": "bg-gradient-to-r from-rose-500 to-rose-600 hover:from-rose-400 hover:to-rose-500 text-white "
+              "shadow-rose-500/20"}
+TOOLBAR = ("selectedWorkloadTraceId && !workloadDetailsAAR && !isWorkloadAARLoading && "
+           "outcomeFinished(workloadDetailsLatestOutcome)")
+HISTORY_TEXT = "(item.status === 'ACTIVE' ? '⚡ ' : runIcon(item, true)) + item.status"
+HISTORY_CLASS = ("item.status === 'ACTIVE' ? 'bg-cyan-500/10 text-cyan-300 border-cyan-500/30 animate-pulse' : "
+                 "runHistoryClass(item)")
+
+
+def _run_patch(status, outcome, error_class=None):
+    run = json.dumps({"trace_id": "t1", "product_id": "shop", "status": status, "run_outcome": outcome,
+                      "error_class": error_class, "stages": {}})
+    return (f"var run = {run};\n"
+            "state.workloadExecutionRuns = [run]; state.selectedWorkloadTraceId = 't1';\n"
+            "state.workloadDetailsLatestTraceId = 't1'; state.workloadDetailsAAR = null; state.currentAAR = null;\n"
+            f"state.workloadDetailsLatestOutcome = state.runOutcome(run);\n"
+            "state.flightDeckExecution = run; state.flightDeckActiveTraceId = 't1';\n"
+            "state.recentCompletedExecutions = [run]; state.activeExecutions = [];\n")
+
+
+def _screens(html, tmp_path, status, outcome):
+    got = _load(html, tmp_path, patch=_run_patch(status, outcome))
+    seen = got["seen"]
+    return {"workload": _strip(seen, deck=False), "deck": _strip(seen, deck=True),
+            "generate": seen.get(_key("button", "x-show", "outcomeFinished(workloadDetailsLatestOutcome)")),
+            "toolbar": seen.get(_key("template", "x-if", TOOLBAR)),
+            "card": seen.get(_key("template", "x-if", "flightDeckExecution && runFinished(flightDeckExecution)")),
+            "picker": _picked(seen, "runIcon(run, false)"), "deck_picker": _picked(seen, "runIcon(ex, true)"),
+            "history": seen.get(_key("span", "x-text", HISTORY_TEXT)),
+            "history_class": seen.get(_key("span", ":class", HISTORY_CLASS)),
+            "errors": [e for e in got["errors"] if "run" in e["value"].lower() or "outcome" in e["value"].lower()]}
+
+
+def _deck(strip):
+    return dict(strip, box=strip["box"].replace("-950/30 ", "-950/40 "))
+
+
+def test_p11_fd301_negative_a_succeeded_run_looks_as_before(html, tmp_path):
+    got = _screens(html, tmp_path, "SUCCEEDED", "SUCCEEDED")
+    assert got["workload"] == OLD_SUCCESS_STRIP and got["deck"] == _deck(OLD_SUCCESS_STRIP)
+    assert (got["generate"], got["toolbar"], got["card"]) == ("true", "true", "true")
+    assert got["picker"].startswith("🟢 [LATEST] t1") and got["deck_picker"] == "✅ t1 (shop)"
+    assert got["history"] == "✅ SUCCEEDED"
+    assert got["history_class"] == "bg-emerald-500/10 text-emerald-300 border-emerald-500/30"
+    assert got["errors"] == []
+
+
+def test_p11_fd301_negative_a_failed_run_looks_as_before(html, tmp_path):
+    got = _screens(html, tmp_path, "FAILED", "FAILED")
+    assert got["workload"] == OLD_FAILED_STRIP and got["deck"] == _deck(OLD_FAILED_STRIP)
+    assert (got["generate"], got["toolbar"], got["card"]) == ("true", "true", "true")
+    assert got["picker"].startswith("🔴 [LATEST] t1") and got["deck_picker"] == "❌ t1 (shop)"
+    assert got["history"] == "❌ FAILED" and got["history_class"] == "bg-rose-500/10 text-rose-300 border-rose-500/30"
+    assert got["errors"] == []
+
+
+def test_p11_fd301_a_completed_express_run_is_a_success_everywhere(html, tmp_path):
+    got = _screens(html, tmp_path, "COMPLETED", "SUCCEEDED")
+    assert got["workload"] == OLD_SUCCESS_STRIP and got["deck"] == _deck(OLD_SUCCESS_STRIP)
+    assert got["card"] == "true" and got["picker"].startswith("🟢 ") and got["deck_picker"].startswith("✅ ")
+    assert got["history"] == "✅ COMPLETED"
+
+
+@pytest.mark.parametrize("status", ["ABORTED", "CANCELLED", "REJECTED", "FAILED"])
+def test_p11_fd301_a_stopped_run_reads_mission_stopped(html, tmp_path, status):
+    got = _screens(html, tmp_path, status, "STOPPED")
+    for side in ("workload", "deck"):
+        strip = got[side]
+        badge = "Mission Stopped" if status == "FAILED" else f"Mission Stopped · {status}"   # no "· FAILED"
+        assert strip["badge"] == badge and strip["icon"] == "⏹"
+        assert strip["heading"] == "After-Action Report available for the stopped run"
+        assert "amber" in strip["box"] and "amber" in strip["button"]
+    assert (got["generate"], got["toolbar"], got["card"]) == ("true", "true", "true")
+    assert got["picker"].startswith("⏹ ") and got["deck_picker"].startswith("⏹ ")
+    assert got["history"] == f"⏹ {status}" and "amber" in got["history_class"]
+    assert got["errors"] == []
+
+
+@pytest.mark.parametrize("status,outcome,badge,body,icons,history,history_tone", [
+    ("ACTIVE", "NOT_FINISHED", "Mission In Progress",
+     "The report can be written when the run has finished. Press 🔄 to refresh.", ("🟡 ", "🏁 "), "⚡ ACTIVE", "cyan"),
+    ("RUNNING", "NOT_FINISHED", "Mission In Progress",
+     "The report can be written when the run has finished. Press 🔄 to refresh.", ("🟡 ", "🏁 "), "🏁 RUNNING",
+     "slate"),
+    ("FAILED", "UNCONFIRMED", "Outcome Unknown",
+     "The re-apply's build event may not have been sent, so this run's outcome is unknown. The deployment lock "
+     "expires 15 minutes after the attempt.", ("❔ ", "❔ "), "❔ FAILED", "slate"),
+])
+def test_p11_fd301_an_unfinished_run_offers_no_report(html, tmp_path, status, outcome, badge, body, icons, history,
+                                                      history_tone):
+    got = _screens(html, tmp_path, status, outcome)
+    assert got["picker"].startswith(icons[0] + "[LATEST] t1") and got["deck_picker"] == icons[1] + "t1 (shop)"
+    assert got["history"] == history and history_tone in got["history_class"]
+    if status == "ACTIVE":
+        assert "animate-pulse" in got["history_class"]
+    strip = got["workload"]
+    assert strip["badge"] == badge and strip["body"] == body and "slate" in strip["box"]
+    assert strip["button"].startswith("bg-slate-800 ")     # neutral; the button is hidden
+    assert (got["generate"], got["toolbar"], got["card"]) == ("false", "false", "false")
+    assert all(v is None for v in got["deck"].values())       # no report card on the Flight Deck
+    assert got["errors"] == []
+
+
+def test_p11_fd301_a_run_without_the_field_counts_as_not_finished(html, tmp_path):
+    got = _load(html, tmp_path, patch=_run_patch("SUCCEEDED", None).replace('"run_outcome": null, ', ""))
+    seen = got["seen"]
+    assert seen[_key("template", "x-if", TOOLBAR)] == "false"
+    assert seen[_key("template", "x-if", "flightDeckExecution && runFinished(flightDeckExecution)")] == "false"
+    assert _picked(seen, "runIcon(run, false)").startswith("🟡 ")
+
+
+# the failure grid: the report's verdict AND the run's outcome (review r1 finding 1)
+@pytest.mark.parametrize("report_status,verdict,run_outcome,grid,relaunch", [
+    ("FAILED", "FAILURE_RECOVERABLE", "FAILED", "true", "true"),
+    ("ABORTED", "FAILURE_RECOVERABLE", "STOPPED", "true", "false"),       # owner Q1b: no Relaunch on a stop
+    ("ACTIVE", "FAILURE_RECOVERABLE", "SUCCEEDED", "false", None),        # old cached report, run then succeeded
+    ("ACTIVE", "FAILURE_RECOVERABLE", "NOT_FINISHED", "false", None),     # old cached report, run still going
+    ("COMPLETED", "FAILURE_RECOVERABLE", "SUCCEEDED", "false", None),     # pre-P11-FD294 Express report
+    ("SUCCEEDED", "SUCCESS_CLEAN", "SUCCEEDED", "false", None),
+])
+def test_p11_fd301_the_failure_grid_needs_a_failed_or_stopped_run(html, tmp_path, report_status, verdict,
+                                                                  run_outcome, grid, relaunch):
+    got = _load(html, tmp_path, patch=_report_patch(report_status, verdict, run_outcome))
+    for var in ("workloadDetailsAAR", "currentAAR"):
+        want = grid
+        if var == "currentAAR" and run_outcome == "NOT_FINISHED":
+            want = None                     # the Flight Deck shows no report card at all for an unfinished run
+        assert got["seen"].get(_key("template", "x-if", GRID[var])) == want, var
+        assert got["seen"].get(_key("template", "x-if", RELAUNCH[var])) == relaunch, var
+
+
+def test_p11_fd301_no_report_keeps_the_grid_closed(html, tmp_path):
+    got = _load(html, tmp_path, patch=_run_patch("FAILED", "FAILED"))
+    for var in ("workloadDetailsAAR", "currentAAR"):
+        assert got["seen"].get(_key("template", "x-if", GRID[var])) in (None, "false"), var
+
+
+POLL_RUN = r"""
+(async function () {
+    var state = controlCenterApp('ADMIN', 'op@example.com');
+    var ticks = [], calls = [];
+    setInterval = function (fn) { ticks.push(fn); return 7; };
+    document.visibilityState = 'visible';
+    var EXEC = __EXEC__;
+    globalThis.fetch = async function (url) {
+        calls.push(String(url));
+        if (String(url).endsWith('/telemetry')) {
+            return {ok: true, status: 200, json: async function () { return {execution: EXEC, live_logs: []}; }};
+        }
+        return {ok: true, status: 200, json: async function () { return {has_aar: false, aar: null}; }};
+    };
+    state.activeTab = 'flightdeck'; state.flightDeckActiveTraceId = 't1';
+    state.startFlightDeckPolling('t1');
+    await ticks[0]();
+    return JSON.stringify({polling: state.flightDeckPollingInterval, aar: calls.some(function (u) {
+        return u.indexOf('/aar') >= 0; })});
+})()
+"""
+
+
+@pytest.mark.parametrize("status,outcome,polling,aar", [
+    ("SUCCEEDED", "SUCCEEDED", None, True), ("COMPLETED", "SUCCEEDED", None, True),
+    ("FAILED", "FAILED", None, True), ("ABORTED", "STOPPED", None, True), ("REJECTED", "STOPPED", None, True),
+    ("FAILED", "UNCONFIRMED", None, False),      # polling stops, no report for a run that may still start
+    ("ACTIVE", "NOT_FINISHED", 7, False),        # still in progress: polling continues
+])
+def test_p11_fd301_polling_stops_once_the_run_is_not_in_progress(html, tmp_path, status, outcome, polling, aar):
+    exe = json.dumps({"trace_id": "t1", "status": status, "run_outcome": outcome, "stages": {}})
+    got = _node(PRELUDE + _scripts(html) + "\n" + POLL_RUN.replace("__EXEC__", exe), tmp_path)
+    assert got == {"polling": polling, "aar": aar}

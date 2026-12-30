@@ -37,7 +37,7 @@ def synthesize_after_action_report(**kw):
 def _aar(error="boom", stages=None, **kw):
     return synthesize_after_action_report(
         trace_id="t1", product_id="shop", status="FAILED", harvested_interventions=[], error_message=error,
-        stages_dict=stages if stages is not None else {}, outputs_dict={}, cloud_logs=[], **kw)
+        stages_dict=stages if stages is not None else {}, outputs_dict={}, **kw)
 
 
 def _text(aar):
@@ -106,7 +106,7 @@ def test_negative_a_terraform_failure_keeps_todays_text_exactly(kwargs, error, f
 def test_negative_a_succeeded_run_has_no_failure_sections():
     aar = synthesize_after_action_report(
         trace_id="t1", product_id="shop", status="SUCCEEDED", harvested_interventions=[], error_message=None,
-        stages_dict={}, outputs_dict={}, cloud_logs=[], failed_stage="qa", error_class="X")
+        stages_dict={}, outputs_dict={}, failed_stage="qa", error_class="X")
     assert aar.root_cause is None and aar.blast_radius is None and aar.remediation is None
 
 
@@ -119,7 +119,6 @@ def test_the_route_passes_the_runs_typed_fields(monkeypatch):
     doc_ref = db.collection.return_value.document.return_value
     doc_ref.get.return_value = doc
     monkeypatch.setattr(telemetry, "db", db)
-    monkeypatch.setattr(telemetry, "fetch_workload_logs_from_cloud_logging", lambda **_: ([], None))
     aar = telemetry.generate_execution_aar(trace_id="t1", request=None).aar
     assert "qa" in aar.root_cause.failing_component and aar.root_cause.failure_class == "QA_TESTS_FAILED"
     assert aar.remediation.recommended_mode == "AUTO"
